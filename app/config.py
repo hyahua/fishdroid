@@ -116,6 +116,21 @@ class ConfigMixin:
 
     def _init_config(self, conf: JsonConfig | None) -> None:
         self.conf = conf
+        if isinstance(conf, JsonConfig) and not conf.get("_offering_29_migrated"):
+            # 一次性重置。避免用损坏配置回退得到的默认值覆盖原文件。
+            if conf.path.exists():
+                try:
+                    if not isinstance(json.loads(conf.path.read_text("utf-8-sig")), dict):
+                        return
+                except (OSError, ValueError):
+                    return
+            conf["offering_min_stamina"] = 29
+            conf["_offering_29_migrated"] = True
+            try:
+                conf.save_config()
+            except OSError:
+                conf.pop("_offering_29_migrated", None)
+                logger.exception("[献祭] 阈值迁移保存失败，下次启动重试")
 
     def _get(self, key: str, default: Any) -> Any:
         if self.conf is None:

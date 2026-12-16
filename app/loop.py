@@ -490,6 +490,9 @@ class LoopMixin:
                 await self._handle_bite_timeout(waited)
             return
 
+        if self._pending_charm():
+            return
+
         if self._state.get("giant_wave_cleanse_inflight"):
             if await self._send_rare_effect_cleanse():
                 return

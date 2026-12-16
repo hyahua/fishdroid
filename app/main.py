@@ -16,6 +16,7 @@ from .modes import ModesMixin
 from .records import RecordsMixin
 from .stamina import StaminaMixin
 from .items import ItemsMixin
+from .item_policy import CharmDiscardMixin
 from .logutil import diag, logger
 from .offering import OfferingMixin
 from .onebot import OneBotHub
@@ -24,10 +25,10 @@ from .sender import SenderMixin
 from .state import StateMixin
 from .rare_effects import RareEffectsMixin
 
-VERSION = "5.23.7"
+VERSION = "5.23.8"
 
 
-class Main(RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
+class Main(CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
              CastingMixin, StaminaMixin, RecordsMixin, MessagesMixin, ProfitMixin,
              LoopMixin, OfferingMixin, ConsoleMixin, CommandMixin):
     VERSION = VERSION
@@ -38,6 +39,8 @@ class Main(RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, M
     )
 
     def __init__(self, hubs: dict[str, OneBotHub], conf: JsonConfig | None = None):
+        self._charm_requests = {}
+        self._discard_busy = set()
         self._rare_images = {}
         self._rare_tasks = set()
         self.hubs = hubs
@@ -176,7 +179,18 @@ class Main(RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, M
 
         last_exc: Exception | None = None
         for attempt in range(20):
-            runner = web.AppRunner(webui.build_app(self))
+            app = webui.build_app(self)
+            # 5.23.7 的安装器保留平台原有的 item-list.js。由签名包提供新资源。
+            from pathlib import Path
+            asset = Path(__file__).resolve().parents[1] / "web/assets/item-list-5238.js"
+            if asset.is_file():
+                @web.middleware
+                async def item_list(request, handler):
+                    if request.path == "/assets/item-list.js" and request.method in ("GET", "HEAD"):
+                        return web.FileResponse(asset, headers={"Cache-Control": "no-cache"})
+                    return await handler(request)
+                app.middlewares.append(item_list)
+            runner = web.AppRunner(app)
             try:
                 await runner.setup()
                 site = web.TCPSite(runner, self.webui_host, self.webui_port)

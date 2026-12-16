@@ -518,7 +518,7 @@
   "offering_min_stamina": {
     "description": "献祭最低回复体力阈值（0=不限）",
     "type": "int",
-    "default": 0,
+    "default": 29,
     "hint": "全局设置。大于 0 时，当天候选按当日最高体力过滤；当天不达标才用最近 7 天平均最高且达标的词尝试；历史也不达标才用随机词。0 = 保持现有逻辑。"
   },
   "pond_upgrade_enable": {

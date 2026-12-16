@@ -115,16 +115,16 @@
         var isCharm = r.category === "charm";
         var hard = !!r.hard_locked;
         var discardChecked = r.mode === "discard";
-        var offChecked = isCharm || r.mode === "blocked" ||
+        var offChecked = (isCharm && !discardChecked) || r.mode === "blocked" ||
           (r.mode === "off" && !hard);
-        var disableDisabled = isCharm;
-        var discardDisabled = isCharm || (r.bait_slot > 0 && !r.bait_empty);
-        var source = isCharm ? "仅展示，不自动使用/丢弃" :
+        var disableDisabled = false;
+        var discardDisabled = (r.bait_slot > 0 && !r.bait_empty);
+        var source = isCharm ? ((discardChecked ? "自动确认分解为鲛珠" : "默认禁用，不自动使用") + (r.source === "account" ? " · 账号覆盖" : " · 全局")) :
           hard ? (r.mode === "blocked" ? "已禁用，手动也禁止" :
             r.mode === "discard" ? "仅丢弃，不自动使用" : "仅手动，自动永不使用") :
           r.source === "account" ? "账号覆盖" :
           r.source === "global" ? "全局" : r.source === "hard" ? "硬锁" : "默认";
-        var inherit = scope === "account" && r.source === "account" && !isCharm
+        var inherit = scope === "account" && r.source === "account"
           ? '<small><button class="il-inherit" data-role="inherit" data-id="' + r.id + '">恢复继承</button></small>' : "";
         html += '<tr data-id="' + r.id + '">' +
           '<td class="il-id">' + r.id + "</td>" +
@@ -212,6 +212,12 @@
     }
 
     async function save() {
+      var charms = rows.filter(function (r) {
+        return r.category === "charm" && changed[String(r.id)] && r.mode === "discard";
+      });
+      if (charms.length && !confirm((scope === "default" ? "所有继承全局设置的账号" : "当前账号") +
+          "将自动丢弃并回复「是」分解以下护符，无法撤销。确认保存吗？\n" +
+          charms.map(function (r) { return r.name; }).join("、"))) return;
       var payload = {
         scope: scope,
         uin: scope === "default" ? "*" : uin,
@@ -257,7 +263,7 @@
         var iid = t.getAttribute("data-id");
         changed[iid] = {mode: "inherit"};
         var row = rows.filter(function (r) { return String(r.id) === String(iid); })[0];
-        if (row) row.mode = "off";
+        if (row) { row.mode = row.inherited_mode || "off"; row.source = "global"; }
         render();
         return;
       }
@@ -276,7 +282,8 @@
       if (!row) return;
       if (t.getAttribute("data-role") === "disable") {
         if (row.category === "charm") {
-          t.checked = true;
+          setMode(row, "off");
+          render();
           return;
         }
         // 普通道具：勾=off（不自动用，手动仍可用）；手动项：勾=blocked（手动也禁）
@@ -285,7 +292,7 @@
         var discard = mask.querySelector('input[data-role="discard"][data-id="' + id + '"]');
         if (discard) discard.checked = false;
       } else if (t.getAttribute("data-role") === "discard") {
-        if (row.category === "charm" || (row.bait_slot > 0 && !row.bait_empty)) {
+        if (row.bait_slot > 0 && !row.bait_empty) {
           t.checked = false;
           return;
         }

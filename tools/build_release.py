@@ -166,6 +166,8 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         "web/assets/update-check.js",
         "web/cloud-update.html",
     }
+    pc["web/assets/item-list-5238.js"] = pc["web/assets/item-list.js"]
+    shared.add("web/assets/item-list-5238.js")
     android = {"fish-new/" + n: pc[n] for n in sorted(shared)}
     packages = {
         "pc": (f"fish-meow-core-{version}.zip", pc),

@@ -261,7 +261,7 @@ class CastingMixin:
     async def cmd_cast(self, reason: str = "cast", action: str | None = None) -> bool:
         """发送抛竿；编织按内部阶段发编织/普通竿，丰收变体成功后落 CD 排期。"""
         updater = getattr(self, "cloud_updater", None)
-        if updater and updater.draining:
+        if self._pending_charm() or (updater and updater.draining):
             return False
         mode = self.fishing_mode()
         if await self._send_rare_effect_cleanse():
