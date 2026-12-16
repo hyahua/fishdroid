@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>云端更新</title>
+<style>
+  body { color-scheme: light dark; font: 16px system-ui; margin: 2rem auto; padding: 0 1rem; max-width: 34rem; }
+  label { display: block; margin: 1rem 0; }
+  input[type=password] { box-sizing: border-box; width: 100%; padding: .6rem; }
+  button { padding: .55rem .9rem; margin: .2rem .2rem .2rem 0; }
+  output { display: block; margin-top: 1rem; min-height: 3em; }
+</style>
+<h1>云端更新</h1>
+<p id="version"></p>
+<form id="settings">
+  <label><input id="enabled" type="checkbox"> 收竿后自动安装</label>
+  <label>GitHub 只读凭据
+    <input id="credential" type="password" autocomplete="off" placeholder="留空保留已保存的凭据">
+  </label>
+  <button>保存设置</button>
+  <button id="clear" type="button">清除凭据</button>
+</form>
+<p><button id="check">检查更新</button><button id="install">下载并安装</button></p>
+<output id="status" aria-live="polite"></output>
+<script>
+const key = new URLSearchParams(location.search).get("token") || "";
+const headers = { "Content-Type": "application/json", "X-Token": key };
+const byId = id => document.getElementById(id);
+const states = { idle: "", checking: "正在检查", current: "当前已是最新版", available: "发现新版",
+  downloading: "正在下载", waiting: "等待当前各账号收竿", installing: "正在安装",
+  failed: "更新失败", deferred: "更新延期" };
+async function call(command) {
+  const options = command ? { method: "POST", headers, body: JSON.stringify(command) } : { headers };
+  const response = await fetch("/api/update/cloud", options);
+  if (!response.ok) throw new Error("更新接口未就绪（" + response.status + "）");
+  return response.json();
+}
+function render(data, settings) {
+  if (settings) byId("enabled").checked = data.enabled;
+  byId("version").textContent = "当前版本 " + data.current + (data.configured ? " · 已配置凭据" : " · 未配置凭据");
+  const last = data.last_result;
+  byId("status").textContent = [states[data.state], data.detail,
+    last?.state === "failed" ? "上次回滚 " + last.version : ""].filter(Boolean).join(" · ");
+}
+async function send(command, settings) {
+  try { render(await call(command), settings); }
+  catch (error) { byId("status").textContent = error.message; }
+}
+byId("settings").onsubmit = event => {
+  event.preventDefault();
+  const input = byId("credential");
+  const command = { action: "settings", enabled: byId("enabled").checked };
+  if (input.value.trim()) command.github_token = input.value.trim();
+  input.value = "";
+  send(command, true);
+};
+byId("clear").onclick = () => send({ action: "settings", enabled: false, github_token: "" }, true);
+byId("check").onclick = () => send({ action: "check" });
+byId("install").onclick = () => send({ action: "install" });
+send(null, true);
+setInterval(() => send(null), 4000);
+</script>

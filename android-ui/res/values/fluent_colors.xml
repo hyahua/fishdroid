@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="flBg">#F3F3F3</color>
+    <color name="flCard">#FFFFFF</color>
+    <color name="flInk">#1B1B1F</color>
+    <color name="flInk2">#5A5A66</color>
+    <color name="flLine">#E3E3E6</color>
+    <color name="flAccent">#005FB8</color>
+    <color name="flAccentInk">#FFFFFF</color>
+    <color name="flAccentSoft">#E8F1FB</color>
+    <color name="flWarn">#9D5D00</color>
+    <color name="flWarnBg">#FFF4CE</color>
+    <color name="flDanger">#B3261E</color>
+    <color name="flLogBg">#FAFAFB</color>
+</resources>

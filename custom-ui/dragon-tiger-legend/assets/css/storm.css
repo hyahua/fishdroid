@@ -1,0 +1,104 @@
+/* 龙虎雷潮 · FishDroid */
+:root {
+  color-scheme: dark;
+  --bg:#111317; --bg-elev:#1b1b20; --bg-sunken:#141519;
+  --text:#fbecd2; --text-2:#ccbdab; --text-3:#a99b8d;
+  --brand:#ecc683; --brand-press:#ffdc96; --brand-soft:#38291d;
+  --ok:#91d2ad; --ok-soft:#203229; --warn:#efc185; --warn-soft:#3b2c22;
+  --danger:#ffa199; --danger-soft:#382322; --line:#322c29; --line-strong:#524238;
+  --fill-1:#242123; --fill-2:#2d2623;
+  --tile:#2b2320; --tile-fg:#e6c088;
+  --tile-blue:#222d3b; --tile-blue-fg:#9fc9ff;
+  --tile-green:#242f27; --tile-green-fg:#9bd0a8;
+  --tile-cyan:#222e35; --tile-cyan-fg:#9acbd7;
+  --tile-orange:#38281d; --tile-orange-fg:#efbd80;
+  --tile-pink:#34262a; --tile-pink-fg:#e5a2ad;
+  --tile-purple:#302a39; --tile-purple-fg:#c1b2de;
+  --tile-slate:#29282b; --tile-slate-fg:#c2b8ab;
+  --r-s:5px; --r-m:7px; --r-l:9px; --r-xl:12px;
+  --sh-1:0 10px 28px #08070a57; --sh-2:0 14px 38px #08070aab; --sh-3:0 26px 80px #070709d6;
+  --display-font:"Noto Serif SC","Noto Serif CJK SC","Songti SC",SimSun,serif;
+  --metal:linear-gradient(180deg,#ffe9b2 1%,#e8ba73 53%,#af7436 100%);
+}
+
+body {
+  background:radial-gradient(ellipse at 16% 0%,#1000231655,transparent 48%),
+             radial-gradient(ellipse at 100% 26%,#142c4b44,transparent 50%), var(--bg);
+}
+.btn, .icon-btn, .input, .chip-acc, .seg-chip { border-radius:6px; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline:2px solid #ffe3a6; outline-offset:3px;
+}
+.btn-primary, .seg-chip.active, .chip-acc.active {
+  color:#211508; background:var(--metal); border-color:#e3b372; box-shadow:0 4px 18px #d8883222; font-weight:750;
+}
+.btn-ghost { background:linear-gradient(180deg,#272326,#1c1a1d); color:var(--text); border-color:var(--line-strong); }
+.btn-ghost:hover, .seg-chip:not(.active):hover, .chip-acc:not(.active):hover { border-color:#a77c50; }
+.btn-primary:active { color:#211508; }
+.brand-mark, .gate-logo {
+  background:var(--metal); color:#23160f; border:1px solid #e4b67a; border-radius:5px;
+  font:900 23px var(--display-font); box-shadow:0 0 24px #e1954a24;
+}
+.avatar, .brand-actions .avatar, .ah-ava, .acc-ava {
+  background:linear-gradient(150deg,#77512d,#342521); box-shadow:none; color:#ffdfac;
+}
+.topbar {
+  align-self:stretch; width:100%; max-width:none; margin:0;
+  border-bottom:1px solid #9d734635; background:#121318f2; backdrop-filter:none;
+  -webkit-backdrop-filter:none; padding-inline:max(16px,calc((100% - 1220px)/2));
+}
+.brand-line { font:900 19px var(--display-font); letter-spacing:.07em; }
+.brand-line small, .gate-edition {
+  color:#d6a76a; font:700 9px/1.6 Georgia,serif; letter-spacing:.19em;
+}
+.brand-sub { color:var(--text-2); font-size:11px; }
+.brand-actions .btn { border-radius:5px; color:#e2bd86; background:#28201e; border-color:#62482f; }
+.brand-actions .btn[data-level="off"] { color:var(--text-3); background:#1b1b20; }
+.page-head { margin:11px 0 3px; }
+.page-head h1 { font:800 23px/1.2 var(--display-font); letter-spacing:.08em; }
+.live-clock { color:var(--text-3); white-space:nowrap; font:11px ui-monospace,monospace; }
+.live-clock em { font-style:normal; }
+.page-head .dot { border:1px solid currentColor; background:transparent; border-radius:4px; transform:none; }
+.page-head .dot-on { color:#96d5ac; }
+.page-head .dot-demo { color:#efc185; }
+.tabbar { background:#14151bf7; border-color:#6e513c; backdrop-filter:none; -webkit-backdrop-filter:none; }
+.tab { border-radius:5px; color:#b9a894; }
+.tab.active { background:linear-gradient(#382a22,#211b1b); color:#f4ce8e; box-shadow:inset 0 -2px #c18d52; }
+.tab svg { width:19px; height:19px; }
+.body { max-width:1260px; padding:0 18px; }
+.main { max-width:none; padding-inline:0; overflow-x:hidden; scrollbar-width:thin; scrollbar-color:#66482c transparent; }
+.page { padding-top:9px; }
+.card-head h3, .stat-head h3 { color:#edc792; font:800 16px/1.4 var(--display-font); letter-spacing:.06em; }
+.group, .ringcard, .stat-tile, .acc-card, .sheet-panel, .dialog-box {
+  border:1px solid var(--line-strong); background:linear-gradient(145deg,#242024,#191a1f 74%);
+  box-shadow:var(--sh-1);
+}
+.card .group .group { box-shadow:none; }
+.stat-tile, .stat-tile.mini { border-radius:5px; }
+.st-label, .st-sub { color:var(--text-2); }
+.st-value, .stam-nums-row b { color:#f8ddab; }
+.ah-chip.ok { color:#a2dcb4; }
+.stam-bar { height:10px; background:#302321; border:1px solid #6e352b; }
+.stam-bar i {
+  background:linear-gradient(90deg,#af3527,#db6532 75%,#ffb253);
+  box-shadow:0 0 14px #dd692aab; border-radius:3px;
+}
+.switch input:checked+i { background:#ad7944 !important; border-color:#dbaf72 !important; }
+
+.gate {
+  background:linear-gradient(0deg,#0e1016e8,#11141c4a 55%,#10141c26),
+             url(../art/dragon-tiger.webp) center 32%/cover no-repeat, #111419;
+  overflow-y:auto;
+}
+.gate-card {
+  max-width:410px; padding:27px 26px 26px; border:1px solid #a07950;
+  background:linear-gradient(145deg,#1c1616f7,#10141cf7); box-shadow:0 16px 80px #07080ac7;
+  text-align:center; border-radius:9px;
+}
+.gate-logo { margin:0 auto 12px; width:42px; height:42px; }
+.gate-card h1 { font:900 39px/1.18 var(--display-font); letter-spacing:.12em; margin:2px 0 6px; color:#f4d197; }
+.gate-card .gate-sub { margin-bottom:20px; }
+.gate-field, .gate-remember { text-align:left; }
+.gate-field input { border-color:var(--line-strong); border-radius:5px; }
+.gate-tip:empty { min-height:6px; }
+#btnDemo { color:#ecc683; }

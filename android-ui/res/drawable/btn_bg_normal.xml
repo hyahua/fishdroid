@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 普通按钮：chip 底 + 墨细边 + 右下切角；按下黄底（擦入简化为整块替换） -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true">
+        <vector android:width="100dp" android:height="44dp"
+            android:viewportWidth="100" android:viewportHeight="44">
+            <path android:fillColor="#FFFA00" android:strokeColor="#161616" android:strokeWidth="1.5"
+                android:pathData="M0,0 H100 V44 H10 L0,34 Z"/>
+        </vector>
+    </item>
+    <item android:state_enabled="false">
+        <vector android:width="100dp" android:height="44dp"
+            android:viewportWidth="100" android:viewportHeight="44">
+            <path android:fillColor="#E4E4E0"
+                android:pathData="M0,0 H100 V44 H10 L0,34 Z"/>
+            <path android:strokeColor="#161616" android:strokeAlpha="0.22" android:strokeWidth="1.2"
+                android:pathData="M-8,52 L52,-8 M8,60 L68,0 M24,60 L84,0 M40,60 L100,0"/>
+        </vector>
+    </item>
+    <item>
+        <vector android:width="100dp" android:height="44dp"
+            android:viewportWidth="100" android:viewportHeight="44">
+            <path android:fillColor="#E4E4E0" android:strokeColor="#161616" android:strokeWidth="1.2"
+                android:pathData="M0,0 H100 V44 H10 L0,34 Z"/>
+        </vector>
+    </item>
+</selector>

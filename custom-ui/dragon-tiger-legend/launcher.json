@@ -1,0 +1,13 @@
+{
+  "name": "龙虎雷潮 · 烈焰主城",
+  "bg": "#180E10",
+  "card": "#281719",
+  "ink": "#FFF0CA",
+  "ink2": "#D9AB7B",
+  "line": "#663E25",
+  "accent": "#FFB63A",
+  "accentInk": "#2C120A",
+  "logBg": "#1D1013",
+  "cardRadius": 6,
+  "btnRadius": 4
+}

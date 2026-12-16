@@ -1,0 +1,13 @@
+{
+  "name": "hyperos",
+  "bg": "#F2F3F8",
+  "card": "#FFFFFF",
+  "ink": "#111318",
+  "ink2": "#6F7684",
+  "line": "#E5E7EE",
+  "accent": "#2F6DF6",
+  "accentInk": "#FFFFFF",
+  "logBg": "#FFFFFF",
+  "cardRadius": 22,
+  "btnRadius": 14
+}

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>自定义界面 · FishDroid</title>
+<style>
+  :root { --ink:#141414; --ink2:#5b5b5b; --paper:#f4f2ec; --line:#d8d4c8; --acid:#d8ff3e; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:24px 18px 60px; background:var(--paper); color:var(--ink);
+         font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+  h1 { font-size:20px; letter-spacing:.04em; margin:0 0 6px; }
+  p.hint { color:var(--ink2); margin:0 0 18px; }
+  .card { background:#fff; border:1px solid var(--line); padding:16px; margin:0 0 14px; }
+  label { display:block; font-weight:600; margin:0 0 6px; }
+  input[type=text], input[type=file] { width:100%; padding:10px; border:1px solid var(--line);
+         background:#fff; margin:0 0 10px; font:inherit; }
+  button { padding:10px 16px; border:1px solid var(--ink); background:var(--ink); color:#fff;
+           font:inherit; cursor:pointer; margin:0 8px 8px 0; }
+  button.ghost { background:#fff; color:var(--ink); }
+  button.acid { background:var(--acid); color:var(--ink); border-color:var(--ink); }
+  ul { list-style:none; margin:0; padding:0; }
+  li { display:flex; align-items:center; gap:10px; padding:10px 0; border-top:1px solid var(--line); }
+  li:first-child { border-top:0; }
+  .id { font-weight:600; flex:1; word-break:break-all; }
+  .meta { color:var(--ink2); font-size:12px; }
+  .tag { font-size:11px; padding:2px 6px; background:var(--acid); border:1px solid var(--ink); }
+  #msg { min-height:20px; color:var(--ink2); margin-top:8px; white-space:pre-wrap; }
+  a.back { color:var(--ink); }
+</style>
+</head>
+<body>
+  <h1>自定义界面</h1>
+  <p class="hint">导入一个静态 UI zip（必须含 index.html），启用后首页会进入该界面；删除后回退内置 Fluent。仅支持静态资源，不执行服务端代码。</p>
+
+  <div class="card">
+    <label for="id">界面 ID（可选，小写字母/数字/-/_）</label>
+    <input id="id" type="text" placeholder="例如 my-ui" autocomplete="off">
+    <label for="file">UI zip（≤20MB）</label>
+    <input id="file" type="file" accept=".zip,application/zip">
+    <button class="acid" id="upload">导入</button>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+      <strong>已导入</strong>
+      <button class="ghost" id="refresh">刷新</button>
+    </div>
+    <ul id="list"></ul>
+    <div id="msg"></div>
+    <p><a class="back" href="/">← 返回控制台</a></p>
+  </div>
+
+<script>
+(function () {
+  var q = new URLSearchParams(location.search);
+  var token = q.get('token') || localStorage.getItem('fishdroid.token') || '';
+  if (q.get('token')) localStorage.setItem('fishdroid.token', q.get('token'));
+  function api(path, opts) {
+    opts = opts || {};
+    var url = path + (path.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(token);
+    return fetch(url, opts).then(function (r) { return r.json(); });
+  }
+  function msg(t) { document.getElementById('msg').textContent = t || ''; }
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) {
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+
+  function load() {
+    api('/api/ui/list').then(function (d) {
+      var list = document.getElementById('list');
+      list.innerHTML = '';
+      if (!d.ok) { msg(d.error || '读取失败'); return; }
+      if (!d.items.length) { list.innerHTML = '<li class="meta">还没有自定义界面</li>'; }
+      d.items.forEach(function (it) {
+        var li = document.createElement('li');
+        li.innerHTML = '<span class="id">' + esc(it.id) + '</span>' +
+          (it.active ? '<span class="tag">使用中</span>' : '') +
+          '<span class="meta">' + Math.ceil(it.size / 1024) + 'KB</span>';
+        var act = document.createElement('button');
+        act.className = 'ghost';
+        act.textContent = it.active ? '取消启用' : '启用';
+        act.onclick = function () {
+          api('/api/ui/activate', { method:'POST', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({ id: it.active ? '' : it.id }) })
+            .then(function (r) { msg(r.ok ? '已切换' : (r.error || '失败')); load(); });
+        };
+        var del = document.createElement('button');
+        del.className = 'ghost';
+        del.textContent = '删除';
+        del.onclick = function () {
+          if (!confirm('删除 ' + it.id + '？')) return;
+          api('/api/ui/' + encodeURIComponent(it.id) + '/delete', { method:'POST' })
+            .then(function (r) { msg(r.ok ? '已删除' : (r.error || '失败')); load(); });
+        };
+        li.appendChild(act); li.appendChild(del);
+        list.appendChild(li);
+      });
+    });
+  }
+
+  document.getElementById('upload').onclick = function () {
+    var f = document.getElementById('file').files[0];
+    if (!f) { msg('先选择一个 zip'); return; }
+    var fd = new FormData();
+    fd.append('file', f);
+    var id = document.getElementById('id').value.trim();
+    if (id) fd.append('id', id);
+    msg('导入中…');
+    api('/api/ui/import', { method:'POST', body: fd })
+      .then(function (r) { msg(r.ok ? ('已导入 ' + r.id) : (r.error || '导入失败')); load(); });
+  };
+  document.getElementById('refresh').onclick = load;
+  load();
+})();
+</script>
+</body>
+</html>

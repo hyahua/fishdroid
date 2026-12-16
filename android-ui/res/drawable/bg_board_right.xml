@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 看板（右）：白板 + 顶边粗墨页签 + 朝中心的角切掉 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="100dp" android:height="100dp"
+    android:viewportWidth="100" android:viewportHeight="100">
+    <path android:fillColor="#FFFFFF" android:pathData="M0,7 H100 V100 H14 L0,87 Z"/>
+    <path android:fillColor="#161616" android:pathData="M0,0 H100 V7 H0 Z"/>
+</vector>

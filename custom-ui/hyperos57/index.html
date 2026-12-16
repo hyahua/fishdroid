@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#f2f3f8">
+<!-- FishDroid · HYPEROS 风格自定义 UI（结构与官方 UI 包一致，可直接导入） -->
+<title>FishDroid 控制台</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/css/app.css">
+</head>
+<body>
+
+<!-- 连接页 -->
+<div id="gate" class="gate">
+  <div class="gate-card">
+    <div class="gate-logo">
+      <svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M12 2C7.6 2 4 5.1 4 9c0 2.2 1.1 4.1 2.9 5.4L4 20l4.6-1.2c1 .3 2.2.5 3.4.5 4.4 0 8-3.1 8-7s-3.6-7.3-8-7.3Zm-3.2 7.3a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5Zm6.4 0a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5Z"/></svg>
+    </div>
+    <h1>FishDroid 控制台</h1>
+    <p class="gate-sub">从启动器「网页」入口打开会自动携带 token；也可手动填写</p>
+    <label class="gate-field">
+      <span>接口地址</span>
+      <input id="inBase" type="url" placeholder="留空 = 当前页面同源" autocomplete="off" spellcheck="false">
+    </label>
+    <label class="gate-field">
+      <span>访问令牌 token</span>
+      <input id="inToken" type="password" placeholder="plugin.json 里的 webui_token" autocomplete="off" spellcheck="false">
+    </label>
+    <label class="gate-remember"><input id="inRemember" type="checkbox" checked><span>记住本机（存于 localStorage）</span></label>
+    <div class="gate-tip" id="gateTip"></div>
+    <button class="btn btn-primary btn-block" id="btnConnect">连接</button>
+    <button class="btn btn-ghost btn-block" id="btnDemo">先看离线演示（不联网）</button>
+    <p class="gate-foot">token 只保存在本机浏览器，请求同时带 <code>?token=</code> 与 <code>X-Token</code></p>
+  </div>
+  <div class="ui-sign">HYPEROS · FISHDROID UI</div>
+</div>
+
+<!-- 主界面 -->
+<div id="app" class="app hidden">
+
+  <header class="topbar">
+    <div class="brandbar">
+      <div class="brand-mark">F</div>
+      <div class="brand-info">
+        <div class="brand-line"><span id="brandTime">--:--</span><span>·</span><span>运行 <em id="brandUptime">—</em></span></div>
+        <div class="brand-sub"><span id="brandOnline">连接中…</span></div>
+      </div>
+      <div class="brand-actions">
+        <button class="btn" id="btnTheme">深浅</button>
+        <button class="icon-btn" id="btnAvatar" aria-label="连接设置"><span class="avatar" id="avatarText">F</span></button>
+      </div>
+    </div>
+
+    <div class="page-head">
+      <h1 id="pageTitle">总览</h1>
+      <span class="page-sub" id="pageSub">运行状态与今日概览</span>
+      <span id="connState" class="dot dot-off">未连接</span>
+    </div>
+
+    <div class="segbar" id="accSeg" hidden>
+      <button class="seg-chip active" data-seg="accounts">账号</button>
+      <button class="seg-chip" data-seg="global">配置</button>
+      <button class="seg-chip" data-seg="template">模板</button>
+      <button class="seg-chip" data-seg="reel">词库</button>
+      <button class="seg-chip" data-seg="commands">指令</button>
+      <button class="seg-chip" data-seg="api">调试</button>
+    </div>
+
+    <div class="searchbar" id="searchWrap" hidden>
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 5L20.5 19l-5-5Zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1-9.5 4.5Z"/></svg>
+      <input id="globalSearch" type="search" placeholder="搜索设置项" autocomplete="off" spellcheck="false">
+    </div>
+  </header>
+
+  <div class="body">
+    <main class="main">
+      <!-- 总览 -->
+      <section class="page active" data-page="overview">
+        <div class="ringcard acc-hero-card" id="staminaCard">
+          <div class="ah-top">
+            <div class="ah-ava" id="stamAvatar">—</div>
+            <div class="ah-id">
+              <div class="ah-line1"><b id="stamName">—</b></div>
+              <div class="ah-uin" id="stamUin">UIN —</div>
+            </div>
+          </div>
+          <div class="ah-chips" id="stamChips"></div>
+          <div class="stam-nums-row"><span>体力</span><b id="staminaNow">—</b><small id="staminaMax">—</small></div>
+          <div class="stam-bar"><i id="stamBarFill"></i></div>
+          <div class="stat-grid mini-grid" id="staminaRows"></div>
+        </div>
+        <div class="stat-block">
+          <div class="stat-head"><h3>运行状态</h3><span class="chip" id="runChip">—</span></div>
+          <div class="stat-grid" id="ovStatGrid"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>快捷操作</h3><div class="quick-head"><span class="mono act-uin" id="ovActUin"></span><button id="moreAct" class="chip" aria-expanded="false">更多</button></div></div>
+          <div class="group"><div class="pad">
+            <div class="acc-chips in-card" id="ovChips"></div>
+            <div class="act-grid" id="ovActGrid"></div>
+            <button class="btn btn-ghost btn-sm btn-block" id="clearShade" hidden>解除幽影等待</button>
+          </div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>献祭 · 今日</h3><button class="btn btn-ghost btn-sm" data-goto="offerings">查看</button></div>
+          <div class="group"><div class="pad"><div class="sum-grid" id="ovOfferSum"></div></div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>最近事件</h3><span class="chip" id="ovEvtHint">当前账号</span></div>
+          <div class="group"><div class="pad"><div class="evt-list" id="ovEvents"></div></div></div>
+        </div>
+      </section>
+
+      <!-- 账号（含 账号/配置/模板/词库/指令/调试 分段） -->
+      <section class="page" data-page="accounts">
+        <div class="toolbar">
+          <input id="accSearch" class="input" type="search" placeholder="搜索账号 / QQ 号" autocomplete="off">
+          <select id="accFilter" class="input select">
+            <option value="all">全部</option>
+            <option value="enabled">已启用</option>
+            <option value="disabled">已停用</option>
+            <option value="dry">干跑中</option>
+            <option value="overridden">有覆盖</option>
+          </select>
+          <button class="btn btn-primary btn-sm" id="btnAddAccount">新建</button>
+        </div>
+        <div id="accList" class="acc-grid"></div>
+      </section>
+
+      <!-- 账号模板 -->
+      <section class="page" data-page="template">
+        <div class="toolbar toolbar-sticky">
+          <div class="seg" id="tplFilter">
+            <button class="seg-btn active" data-f="all">全部</button>
+            <button class="seg-btn" data-f="changed">已改</button>
+            <button class="seg-btn" data-f="run">运行</button>
+            <button class="seg-btn" data-f="stamina">体力</button>
+            <button class="seg-btn" data-f="mode">模式</button>
+          </div>
+          <div class="grow"></div>
+          <button class="btn btn-ghost btn-sm" id="btnResetTpl">还原本页</button>
+          <button class="btn btn-primary btn-sm" id="btnSaveTpl">保存账号模板</button>
+        </div>
+        <div id="tplHost" class="card-grid"></div>
+      </section>
+
+      <!-- 全局配置 -->
+      <section class="page" data-page="global">
+        <div class="toolbar toolbar-sticky">
+          <span class="muted sm" id="globalCount"></span>
+          <div class="grow"></div>
+          <button class="btn btn-ghost btn-sm" id="btnResetGlobal">还原本页</button>
+          <button class="btn btn-primary btn-sm" id="btnSaveGlobal">保存全局配置</button>
+        </div>
+        <div id="globalHost"></div>
+      </section>
+
+      <!-- 收竿词库 -->
+      <section class="page" data-page="reel">
+        <div class="card">
+          <div class="card-head"><h3>收竿随机词</h3><span class="chip" id="reelCount">0 条</span></div>
+          <div class="group"><div class="pad">
+            <p class="muted sm">账号编辑里可分别开启「自定义词库」「随机钓鱼词」，都开时各 50%。词库为空时仍发默认「收竿」。</p>
+            <textarea id="reelText" class="input textarea mono" rows="5" spellcheck="false" placeholder="一行一个词，可批量粘贴"></textarea>
+            <div class="chip-actions">
+              <button class="btn btn-ghost btn-sm" id="btnReelAdd">添加一条</button>
+              <button class="btn btn-ghost btn-sm" id="btnReelBulk">批量添加</button>
+              <button class="btn btn-ghost btn-sm" id="btnReelImport">导入文件</button>
+              <button class="btn btn-ghost btn-sm danger-text" id="btnReelClear">清空</button>
+            </div>
+            <input type="file" id="reelFile" accept=".json,.txt,text/plain,application/json" class="hidden" />
+            <div class="list-title" id="reelListTitle">当前词库 0 条（可删除单条）</div>
+            <div class="item-list" id="reelList"></div>
+            <div class="toggles" id="reelToggles"></div>
+            <div class="row-actions">
+              <button class="btn btn-ghost btn-sm" id="btnReelReset">还原</button>
+              <button class="btn btn-primary btn-sm" id="btnReelSave">保存词库</button>
+            </div>
+          </div></div>
+        </div>
+      </section>
+
+      <!-- 群指令 -->
+      <section class="page" data-page="commands">
+        <div class="card">
+          <div class="card-head"><h3>群指令</h3><span class="chip" id="cmdCount">0 条</span></div>
+          <div class="group"><div class="pad">
+            <p class="muted sm">一行一个指令；指令词是群里要发的话，对应指令支持 发送/切换/fish/收益/祭品；回复内容可留空。回复由触发这条消息的账号发出。</p>
+            <div class="fld-stack">
+              <label class="fld-label" for="cmdKey">指令词</label>
+              <input class="input" id="cmdKey" type="text" placeholder="例如：沉睡吧，我期待与你的再见" spellcheck="false" />
+            </div>
+            <div class="fld-stack">
+              <label class="fld-label" for="cmdCmd">对应指令</label>
+              <input class="input" id="cmdCmd" type="text" placeholder="例如：切换 @s 倒转 关、/发送 111,222" spellcheck="false" />
+            </div>
+            <div class="fld-stack">
+              <label class="fld-label" for="cmdReply">回复内容</label>
+              <input class="input" id="cmdReply" type="text" placeholder="可留空；留空默认不额外回复" spellcheck="false" />
+            </div>
+            <button class="btn btn-primary" id="btnCmdAdd">添加指令</button>
+            <div class="item-list cmd-list" id="cmdList"></div>
+            <div class="row-actions">
+              <button class="btn btn-ghost btn-sm" id="btnCmdReset">还原</button>
+            </div>
+          </div></div>
+        </div>
+      </section>
+
+      <!-- 接口调试 -->
+      <section class="page" data-page="api">
+        <div class="card">
+          <div class="card-head"><h3>连接信息</h3><span class="chip" id="chipMode">在线</span></div>
+          <div class="group"><div class="pad"><div class="kv" id="connInfo"></div></div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>配置来源分布</h3></div>
+          <div class="group"><div class="pad">
+            <p class="muted sm">统计各账号字段有多少走全局模板、多少被账号覆盖。</p>
+            <div id="sourceBar" class="source-bar"></div>
+          </div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>请求参数</h3><span class="chip">/api/config</span></div>
+          <div class="group"><div class="pad">
+            <div class="field-inline">
+              <select id="apiMethod" class="input select"><option>GET</option><option>POST</option></select>
+              <input id="apiPath" class="input mono grow" value="/api/config" spellcheck="false">
+              <button class="btn btn-primary btn-sm" id="btnApiSend">发送</button>
+            </div>
+            <textarea id="apiBody" class="input textarea mono" rows="6" spellcheck="false" placeholder='POST 请求体，例如：{"accounts":{"1000487195":{"fishing_mode":"weave"}}}'></textarea>
+            <div class="field-inline">
+              <span class="muted sm">响应</span><div class="grow"></div>
+              <button class="btn btn-ghost btn-sm" id="btnApiCopy">复制</button>
+            </div>
+            <pre id="apiOut" class="pre">—</pre>
+          </div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>维护</h3></div>
+          <div class="group"><div class="pad">
+            <div class="env-line"><span id="envMode">在线</span> · <span id="envTarget">—</span></div>
+            <p class="muted sm" style="margin:8px 0 12px">schema 以服务端为准，离线时用内置兜底。</p>
+            <button class="btn btn-ghost btn-sm" id="btnDisconnect">断开连接</button>
+          </div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>常见错误自查</h3></div>
+          <div class="group"><ol class="tips">
+            <li>把 account_template 当账号保存：模板键必须放顶层。</li>
+            <li>只提交覆盖项就以为会继承：要继承必须用 account_reset 删除覆盖。</li>
+            <li>空数字提交成 0：数字输入为空时应跳过该键。</li>
+            <li>把 sources 写回：它是只读诊断字段。</li>
+            <li>后台轮询重建表单：会清空输入，只在打开/保存后重建。</li>
+            <li>保存后不重新 GET：sources 与生效值仍是旧的。</li>
+            <li>改了 webui_token 不更新本地：后续请求会 403。</li>
+          </ol></div>
+        </div>
+      </section>
+
+      <!-- 日志 -->
+      <section class="page" data-page="message">
+        <div class="card">
+          <div class="card-head"><h3>发送账号</h3><button class="chip" id="msgAll">全选</button></div>
+          <div class="group"><div class="pad" id="msgAccounts"></div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>发送到</h3><span class="chip" id="msgCount"></span></div>
+          <div class="group"><div class="pad manual-form">
+            <div class="variant-row" id="msgGroups">
+              <button data-group="a" class="vchip active">群 A</button><button data-group="b" class="vchip">群 B</button><button data-group="custom" class="vchip">指定群号</button>
+            </div>
+            <input id="msgNumber" type="text" class="input" inputmode="numeric" maxlength="15" placeholder="输入 5 至 15 位群号" aria-label="指定群号" hidden>
+            <label class="msg-at"><input type="checkbox" id="msgAt"> @ 游戏机器人</label>
+          </div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>消息内容</h3><span class="chip" id="msgLength">0 / 1000</span></div>
+          <div class="group"><div class="pad manual-form">
+            <textarea class="input textarea" id="msgText" aria-label="消息内容" placeholder="输入要发送的文字…"></textarea>
+            <button class="btn btn-primary btn-block" id="msgSubmit">发送消息</button>
+          </div></div>
+        </div>
+        <div class="card" id="msgResult" hidden aria-live="polite">
+          <div class="card-head"><h3>发送结果</h3><span class="chip" id="msgSent"></span></div>
+          <div class="group"><div class="pad kv-list" id="msgResults"></div></div>
+        </div>
+      </section>
+      <section class="page" data-page="logs">
+        <div class="log-tools">
+          <button class="btn btn-ghost" id="btnLogRefresh">刷新</button>
+          <button class="btn btn-primary" id="btnLogDownload">下载日志</button>
+          <input id="logFilter" class="input log-filter" type="search" placeholder="过滤：evt=offer / uin= / 关键词" autocomplete="off">
+          <select id="logLevel" class="input select">
+            <option value="key">仅关键</option>
+            <option value="all">全部</option>
+            <option value="WARN">警告及以上</option>
+            <option value="ERROR">仅错误</option>
+          </select>
+        </div>
+        <details class="card" id="incomePanel">
+          <summary class="card-head"><h3>历史收益</h3><span class="chip" id="incomeUin">展开查看</span></summary>
+          <div class="group"><div class="pad kv-list" id="incomeRows"></div></div>
+        </details>
+        <div class="log-box" id="logBox"></div>
+        <div class="log-more"><button class="btn btn-ghost btn-sm" id="btnLogMore">加载更多</button></div>
+      </section>
+
+      <!-- 献祭 -->
+      <section class="page" data-page="offerings">
+        <div class="card">
+          <div class="card-head"><h3>今日汇总</h3><span class="chip" id="offerDate">—</span></div>
+          <div class="group"><div class="pad"><div class="sum-grid dense" id="offerSum"></div></div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>今日供奉榜</h3><span class="chip" id="offerBoardChip">—</span></div>
+          <div class="group"><div class="pad" id="offerBoard"></div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>手动补录</h3><span class="chip">计入今日</span></div>
+          <div class="group"><div class="pad">
+            <div class="manual-form">
+              <label><span>今日献祭词</span><input id="mnAnswer" class="input" type="text" placeholder="例如 9" autocomplete="off"></label>
+              <div class="manual-grid">
+                <label><span>回复体力</span><input id="mnStamina" class="input" type="number" placeholder="可留空"></label>
+                <label><span>回复灵视</span><input id="mnSpirit" class="input" type="number" placeholder="可留空"></label>
+              </div>
+              <div><span class="mlabel">类型</span>
+                <div class="variant-row">
+                  <button class="vchip active" data-variant="fire">火精灵</button>
+                  <button class="vchip" data-variant="shade">幽影</button>
+                </div>
+              </div>
+              <button class="btn btn-primary btn-block" id="btnManualOffer">补录今日献祭</button>
+              <p class="muted sm">火精灵按体力、幽影按灵视；补录后立即刷新今日汇总与明细。</p>
+            </div>
+          </div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>今日明细</h3><span class="chip" id="offerRowCount">0 条</span></div>
+          <div class="group"><div class="pad"><div class="kv-list offer-rows" id="offerRows"></div><button class="btn btn-ghost btn-block btn-sm" id="offerMore" hidden>查看更多</button></div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>统计口径</h3><span class="chip">按账号开关</span></div>
+          <div class="group"><div class="pad"><div class="kv-list" id="offerScope"></div></div></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <nav class="tabbar" id="tabbar">
+    <button class="tab active" data-tab="overview">
+      <svg viewBox="0 0 24 24"><path d="M3 13h8V3H3v10Zm0 8h8v-6H3v6Zm10 0h8V11h-8v10Zm0-18v6h8V3h-8Z"/></svg><span>总览</span>
+    </button>
+    <button class="tab" data-tab="accounts">
+      <svg viewBox="0 0 24 24"><path d="M12 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10Zm0 2c-4 0-8 2-8 5v3h16v-3c0-3-4-5-8-5Z"/></svg><span>账号</span>
+    </button>
+    <button class="tab" data-tab="message">
+      <svg viewBox="0 0 24 24"><path fill-rule="evenodd" d="M5 3h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H9l-5.5 3v-3.4A3 3 0 0 1 2 16V6a3 3 0 0 1 3-3Zm1 5v2h12V8zm0 5v2h8v-2z"/></svg><span>消息</span>
+    </button>
+    <button class="tab" data-tab="logs">
+      <svg viewBox="0 0 24 24"><circle cx="4.4" cy="6.2" r="1.25"/><circle cx="4.4" cy="12" r="1.25"/><circle cx="4.4" cy="17.8" r="1.25"/><path d="M8 5.2h11.6v2H8v-2Zm0 5.8h11.6v2H8v-2Zm0 5.8h8.4v2H8v-2Z"/></svg><span>日志</span>
+    </button>
+    <button class="tab" data-tab="offerings">
+      <svg viewBox="0 0 24 24"><path d="M12 2c2 3 6 5 6 9a6 6 0 0 1-12 0c0-4 4-6 6-9Zm0 5c-1 2-3 3-3 5a3 3 0 0 0 6 0c0-2-2-3-3-5Z"/></svg><span>献祭</span>
+    </button>
+  </nav>
+  <button class="to-top" id="btnToTop" aria-label="回到顶部">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M12 5.6 5.4 12.2l1.4 1.4L11 9.4V19h2V9.4l4.2 4.2 1.4-1.4L12 5.6Z"/></svg>
+  </button>
+</div>
+
+<!-- 账号编辑抽屉 -->
+<div class="sheet" id="accSheet" aria-hidden="true">
+  <div class="sheet-mask" data-close></div>
+  <div class="sheet-panel">
+    <div class="sheet-head">
+      <div>
+        <strong id="sheetTitle">编辑账号</strong>
+        <div class="muted sm mono" id="sheetUin">—</div>
+      </div>
+      <button class="icon-btn" data-close aria-label="关闭"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M19 6.4 17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 19 12 13.4 17.6 19 19 17.6 13.4 12 19 6.4Z"/></svg></button>
+    </div>
+    <div class="sheet-body" id="sheetBody"></div>
+    <div class="sheet-foot">
+      <button class="btn btn-ghost" data-close>取消</button>
+      <button class="btn btn-primary" id="btnSaveAccount">保存账号</button>
+    </div>
+  </div>
+</div>
+
+<!-- 确认弹窗 -->
+<div class="dialog" id="confirm" aria-hidden="true">
+  <div class="dialog-mask"></div>
+  <div class="dialog-box">
+    <h4 id="cfTitle">确认</h4>
+    <p id="cfText">确定继续？</p>
+    <div class="dialog-actions">
+      <button class="btn btn-ghost" id="cfNo">取消</button>
+      <button class="btn btn-primary" id="cfYes">确定</button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts" class="toasts"></div>
+
+<script src="assets/js/schema-data.js"></script>
+<script src="assets/js/schema-fallback.js"></script>
+<script src="assets/js/demo-data.js"></script>
+<script src="assets/js/api.js"></script>
+<script src="assets/js/ui.js"></script>
+<script src="assets/js/item-list.js"></script>
+<script src="assets/js/pages.js"></script>
+<script src="assets/js/app.js"></script>
+</body>
+</html>

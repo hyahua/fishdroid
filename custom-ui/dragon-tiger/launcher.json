@@ -1,0 +1,13 @@
+{
+  "name": "龙虎雷潮",
+  "bg": "#111317",
+  "card": "#1C1C21",
+  "ink": "#FAEFDA",
+  "ink2": "#BFB6A6",
+  "line": "#514237",
+  "accent": "#ECC683",
+  "accentInk": "#201209",
+  "logBg": "#131519",
+  "cardRadius": 10,
+  "btnRadius": 6
+}

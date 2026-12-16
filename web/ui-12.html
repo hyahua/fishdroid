@@ -1,0 +1,566 @@
+<!doctype html>
+<!--
+  UI 设计稿 12 / 12 —— fish-new 钓鱼控制台 · Fluent / WinUI 11
+  设计语言：Windows 11 Mica 浅灰底 + 左侧 NavigationView（窄屏折叠为顶部），
+           8px 圆角卡片、1px 细边、亚克力浮层、Win11 强调蓝、InfoBar 提示
+  字体：Segoe UI Variable / Segoe UI / 系统中文黑体
+  主视觉：ProgressRing 式体力环 + 卡片双列栅格（适合 PC 常开）
+  布局：桌面左导航 + 内容双列；窄屏导航折叠为顶栏
+  所有数字为示例数据，不连接任何 API。
+-->
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#f3f3f3" />
+    <title>钓鱼控制台 · Fluent</title>
+    <style>
+      :root {
+        --mica: #f3f3f3;
+        --card: #ffffff;
+        --layer: #fbfbfb;
+        --ink: #1a1a1a;
+        --sub: #5d5d5d;
+        --line: #e5e5e5;
+        --accent: #005fb8;
+        --accent-light: #0067c0;
+        --accent-fill: #cfe4f7;
+        --ok: #0f7b0f;
+        --warn: #9d5d00;
+        --warn-bg: #fff4ce;
+        --shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
+        --r: 8px;
+      }
+      :root[data-theme="dark"] {
+        --mica: #202020;
+        --card: #2b2b2b;
+        --layer: #272727;
+        --ink: #ffffff;
+        --sub: #a0a0a0;
+        --line: #3d3d3d;
+        --accent: #4cc2ff;
+        --accent-light: #4cc2ff;
+        --accent-fill: #003a5c;
+        --ok: #6ccb5f;
+        --warn: #fce100;
+        --warn-bg: #4d3c00;
+        --shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+      }
+      * { box-sizing: border-box; }
+      html { -webkit-text-size-adjust: 100%; scrollbar-width: none; -ms-overflow-style: none; }
+      ::-webkit-scrollbar { width: 0; height: 0; display: none; }
+      body {
+        margin: 0; min-height: 100vh; color: var(--ink);
+        font: 14.5px/1.55 "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+        background:
+          linear-gradient(160deg, rgba(0, 103, 192, 0.045), transparent 42%),
+          var(--mica);
+        display: flex;
+      }
+      .view[hidden] { display: none; }
+
+      /* —— 左侧 NavigationView —— */
+      .nav {
+        width: 232px; flex: none; min-height: 100vh;
+        background: color-mix(in srgb, var(--mica) 72%, transparent);
+        border-right: 1px solid var(--line);
+        padding: 14px 10px; display: flex; flex-direction: column; gap: 4px;
+        position: sticky; top: 0; height: 100vh;
+      }
+      .nav .brand { display: flex; align-items: center; gap: 10px; padding: 6px 10px 14px; font-weight: 700; font-size: 15px; }
+      .nav .brand i {
+        width: 30px; height: 30px; border-radius: 7px; font-style: normal;
+        background: linear-gradient(140deg, var(--accent-light), #7cb8e8);
+        color: #fff; display: grid; place-items: center; font-weight: 800;
+      }
+      .nav a {
+        display: flex; align-items: center; gap: 12px; text-decoration: none;
+        color: var(--ink); font-size: 14px; font-weight: 500;
+        padding: 9px 12px; border-radius: 6px; position: relative;
+      }
+      .nav a svg { width: 18px; height: 18px; flex: none; }
+      .nav a:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); }
+      .nav a.active { background: color-mix(in srgb, var(--ink) 8%, transparent); font-weight: 700; }
+      .nav a.active::before {
+        content: ""; position: absolute; left: 0; top: 50%; transform: translateY(-50%);
+        width: 3px; height: 16px; border-radius: 2px; background: var(--accent);
+      }
+      .nav .foot { margin-top: auto; padding: 10px; font-size: 12px; color: var(--sub); line-height: 1.6; }
+      @media (max-width: 720px) {
+        body { flex-direction: column; }
+        .nav { width: 100%; min-height: 0; height: auto; position: static; flex-direction: row; align-items: center; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--line); padding: 8px 10px; }
+        .nav .brand { padding: 4px 8px 4px 4px; }
+        .nav a { flex: none; }
+        .nav .foot { display: none; }
+      }
+
+      /* —— 内容区 —— */
+      .main { flex: 1; min-width: 0; padding: 18px 22px 40px; max-width: 880px; }
+      .pagehead { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+      .pagehead h1 { margin: 0; font-size: 26px; font-weight: 650; font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif; }
+      .pagehead .meta { font-size: 12.5px; color: var(--sub); text-align: right; line-height: 1.5; }
+      .togglebtn {
+        appearance: none; cursor: pointer; border: 1px solid var(--line);
+        background: var(--card); color: var(--ink); font: 500 12.5px/1 inherit;
+        padding: 8px 14px; border-radius: 6px; box-shadow: var(--shadow);
+      }
+
+      .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); }
+      .card {
+        background: var(--card); border: 1px solid var(--line); border-radius: var(--r);
+        padding: 14px 16px; box-shadow: var(--shadow);
+      }
+      .card h2 { margin: 0 0 10px; font-size: 14.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+      .card h2 small { font-weight: 400; color: var(--sub); font-size: 12px; margin-left: auto; }
+
+      /* InfoBar */
+      .infobar {
+        display: flex; gap: 10px; align-items: center;
+        background: var(--warn-bg); color: var(--ink);
+        border: 1px solid var(--line); border-left: 3px solid var(--warn);
+        border-radius: var(--r); padding: 10px 14px; font-size: 13px; margin-bottom: 12px;
+      }
+
+      /* 环形读数 */
+      .ringrow { display: flex; gap: 16px; align-items: center; }
+      .ring { position: relative; width: 92px; height: 92px; flex: none; }
+      .ring svg { width: 100%; height: 100%; transform: rotate(-90deg); }
+      .ring .c { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; }
+      .ring .c b { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+      .ring .c span { font-size: 10.5px; color: var(--sub); }
+
+      /* 列表 */
+      .li { display: flex; align-items: center; gap: 10px; padding: 8px 0; font-size: 13.5px; border-top: 1px solid var(--line); }
+      .li:first-of-type { border-top: none; }
+      .li .v { margin-left: auto; color: var(--sub); font-size: 12.5px; text-align: right; font-variant-numeric: tabular-nums; }
+      .badge { font-size: 11.5px; font-weight: 600; padding: 3px 10px; border-radius: 4px; background: var(--accent-fill); color: var(--accent); }
+      :root[data-theme="dark"] .badge { color: #fff; }
+      .badge.gray { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--sub); }
+
+      /* 按钮 */
+      .acts { display: flex; flex-wrap: wrap; gap: 8px; }
+      .btn {
+        appearance: none; cursor: pointer; font: 600 13px/1 inherit;
+        padding: 9px 16px; border-radius: 6px; border: 1px solid var(--line);
+        background: var(--card); color: var(--ink); box-shadow: var(--shadow);
+      }
+      .btn:hover { background: var(--layer); }
+      .btn:active { background: color-mix(in srgb, var(--ink) 8%, var(--card)); }
+      .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      .btn.primary:hover { background: var(--accent-light); }
+      .btn.danger { color: #c42b1c; }
+      :root[data-theme="dark"] .btn.danger { color: #ff99a4; }
+
+      /* 分段（Fluent: 底边指示） */
+      .seg { display: flex; gap: 2px; background: color-mix(in srgb, var(--ink) 5%, transparent); padding: 3px; border-radius: 6px; }
+      .seg label { position: relative; flex: 1; }
+      .seg input { position: absolute; inset: 0; opacity: 0; }
+      .seg span {
+        display: block; text-align: center; padding: 7px 0; font-size: 12.5px; font-weight: 600;
+        color: var(--sub); border-radius: 4px; cursor: pointer;
+      }
+      .seg input:checked + span { background: var(--card); color: var(--ink); box-shadow: var(--shadow); }
+
+      /* 开关（Fluent） */
+      .switch { position: relative; width: 40px; height: 20px; flex: none; margin-left: auto; }
+      .switch input { position: absolute; inset: 0; opacity: 0; margin: 0; }
+      .switch i { position: absolute; inset: 0; border-radius: 999px; border: 1px solid var(--sub); background: transparent; transition: background 0.12s; }
+      .switch i::after {
+        content: ""; position: absolute; top: 50%; left: 3px; width: 12px; height: 12px; border-radius: 50%;
+        background: var(--sub); transform: translateY(-50%); transition: all 0.12s;
+      }
+      .switch input:checked + i { background: var(--accent); border-color: var(--accent); }
+      .switch input:checked + i::after { left: 23px; background: #fff; }
+
+      .field { display: block; margin-bottom: 10px; }
+      .field span { display: block; font-size: 12px; color: var(--sub); margin-bottom: 4px; }
+      .field input {
+        width: 100%; appearance: none; outline: none;
+        background: var(--card); border: none; border-bottom: 1px solid var(--sub);
+        color: var(--ink); padding: 7px 10px; font: 14px/1.3 inherit; border-radius: 4px 4px 0 0;
+      }
+      .field input:focus { border-bottom: 2px solid var(--accent); padding-bottom: 6px; }
+
+      table { width: 100%; border-collapse: collapse; font-size: 13px; }
+      th { text-align: left; font-size: 12px; color: var(--sub); font-weight: 600; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+      td { padding: 8px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+      .scroll { overflow-x: auto; }
+      .foot { color: var(--sub); font-size: 12px; padding: 12px 2px 0; }
+    </style>
+    <link rel="stylesheet" href="assets/base.css?v=20261121stats2">
+  <style>
+
+:root { --fd-accent:#005fb8; --fd-accent-ink:#fff; --fd-card:#fff; --fd-bg:#f3f3f3;
+        --fd-ink:#1b1b1f; --fd-ink2:#5a5a66; --fd-line:rgba(0,0,0,.12); }
+[data-theme="dark"] { --fd-card:#1f1f23; --fd-bg:#141418; --fd-ink:#f3f3f3;
+        --fd-ink2:#b8b8c0; --fd-line:rgba(255,255,255,.14); --fd-accent-ink:#fff; }
+.brand { justify-content: flex-start; }
+  </style>
+  <link rel="stylesheet" href="assets/pc.css?v=20261121stats2" />
+  <style>
+    .ui-12 .wide {grid-column:1/-1}
+    .ui-12 .grid {align-items:start}
+    .ui-12 .grid > * {min-width:0}
+    .ui-12 .fd-details {margin-top:12px}
+    .ui-12 .grid > .fd-details,.ui-12 .card > .fd-details:first-child {margin-top:0}
+    .ui-12 summary {padding:6px 0}
+    .ui-12 details[open] > summary {margin-bottom:10px}
+    .ui-12 .fd-subtabs {flex-wrap:wrap; margin-bottom:14px}
+    .ui-12 .fd-subtabs button {white-space:nowrap}
+    .ui-12 [data-settings-panel] > .card + .card {margin-top:12px}
+    .ui-12 [data-account-mode] {max-width:55%;color:var(--ink);background:var(--card);font:inherit}
+    .ui-12 .li .v {overflow-wrap:anywhere}
+    .ui-12 [data-view="overview"] .grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+    .ui-12 [data-list="events"] {max-height:220px;overflow:auto}
+    .ui-12 [data-view="settings"] input {max-width:100%}
+    @media(max-width:980px){
+      .ui-12 [data-view="overview"] .grid {grid-template-columns:minmax(0,1fr)}
+    }
+    @media(max-width:720px){
+      .ui-12 .main {padding:14px 12px 32px}
+      .ui-12 .nav {display:grid;grid-template-columns:repeat(5,1fr);gap:3px}
+      .ui-12 .nav .brand {display:none}
+      .ui-12 .nav a {flex-direction:column;padding:7px 0;gap:3px;font-size:12px}
+      .ui-12 .fd-subtabs {display:grid;grid-template-columns:1fr 1fr;width:100%}
+      .ui-12 .grid {grid-template-columns:minmax(0,1fr)}
+    }
+  </style>
+</head>
+  <body class="ui-12">
+
+    <aside class="nav">
+      <div class="brand"><i>F</i></div>
+      <a href="#overview" data-view-link="overview" class="active">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 20V9"/></svg>
+        总览
+      </a>
+      <a href="#accounts" data-view-link="accounts">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="8.5" r="3.4"/><path d="M5.4 19.2c1.6-3.2 4-4.7 6.6-4.7s5 1.5 6.6 4.7"/></svg>
+        账号
+      </a>
+      <a href="#offering" data-view-link="offering">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c2 3.5 5 5.5 5 9a5 5 0 0 1-10 0c0-3.5 3-5.5 5-9z"/><path d="M12 21v-3.5"/></svg>
+        献祭
+      </a>
+      <a href="#logs" data-view-link="logs">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 4h14v16H5z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
+        日志
+      </a>
+      <a href="#settings" data-view-link="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 7h5m4 0h9M3 17h10m4 0h4"/><circle cx="10" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>
+        设置
+      </a>
+      <div class="foot">FishMeow · <span data-bind="appVersion"></span></div>
+    </aside>
+
+    <main class="main">
+      <div class="pagehead">
+        <h1 class="brandicon"><i>F</i></h1>
+        <div class="meta"><b data-bind="clock"></b> · 运行 <span data-bind="uptime"></span><br /><span data-bind="onlineCount"></span> / <span data-bind="accountCount"></span> 个账号在线</div>
+        <div style="display:flex;gap:8px">
+
+          <button class="togglebtn" type="button" data-theme-toggle>切换主题</button>
+        </div>
+      </div>
+
+      <section class="view" data-view="overview">
+        <div class="pagehead"><h1>总览</h1></div>
+        <div style="margin-bottom:12px" data-list="account_tabs">
+          <template data-item="account_tabs"><button type="button" class="fd-tab" data-act="select_uin"><span data-bind="name"></span></button></template>
+        </div>
+
+        <div class="grid">
+          <div class="card">
+            <h2>体力 <small><span data-bind="modeText"></span> · <span data-bind="phaseText"></span></small></h2>
+            <div class="ringrow">
+              <div class="ring" role="img" aria-label="体力">
+                <svg viewBox="0 0 120 120" aria-hidden="true">
+                  <circle cx="60" cy="60" r="50" fill="none" stroke="var(--line)" stroke-width="10" />
+                  <circle data-ring cx="60" cy="60" r="50" fill="none" stroke="var(--accent)" stroke-width="10" stroke-linecap="round"
+                          stroke-dasharray="314.2" stroke-dashoffset="314.2" />
+                </svg>
+                <div class="c"><b data-bind="stamina"></b><span>/ <span data-bind="staminaMax"></span></span></div>
+              </div>
+              <div style="flex:1">
+                <div class="li"><span>下次抛竿</span><span class="v"><b style="color:var(--accent)" data-bind="nextCast"></b></span></div>
+                <div class="li"><span>总抛竿数</span><span class="v" data-bind="recordCasts"></span></div>
+
+                <div class="li"><span>丰收 CD</span><span class="v" data-bind="harvestCd"></span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>今日概况</h2>
+            <div class="li"><span>协议端</span><span class="badge" data-bind="hubText"></span></div>
+            <div class="li"><span>模拟运行</span><span class="v" data-bind="dryText"></span></div>
+            <div class="li"><span>献祭 · 今日</span><span class="v"><span data-bind="offeringToday"></span> 次 · <span data-bind="offeringGroups"></span> 群</span></div>
+            <div class="li"><span>今日抛竿数</span><span class="v" data-bind="todayCasts"></span></div>
+            <div class="li"><span>今日收益</span><span class="v" data-bind="todayIncome"></span></div>
+
+            <div class="li"><span style="white-space:nowrap">持续道具</span><span class="v" data-bind="persistent" style="white-space:pre-line"></span></div>
+          </div>
+
+          <div class="card">
+            <h2>快捷操作 <small><span data-bind="selectedUin"></span></small></h2>
+            <div class="acts">
+<button class="btn primary" data-run-toggle data-act="disable" type="button">暂停</button>
+<button class="btn" data-act="bag" type="button">查背包</button>
+<button class="btn" data-act="record" type="button">查记录</button>
+            </div>
+            <details class="fd-details"><summary>更多操作</summary><div class="acts">
+<button class="btn" data-act="cast" type="button">抛竿</button>
+<button class="btn" data-act="reel" type="button">收竿</button>
+<button class="btn" data-act="signin" type="button">签到</button>
+<button class="btn" data-act="offering" type="button">发祭品统计</button>
+<button class="btn" data-dry-toggle data-act="dry_on" type="button">开干跑</button></div>
+            </details>
+          </div>
+          <div class="card">
+            <h2>最近事件 <small>当前账号</small></h2>
+            <div data-list="events"><template data-item="events"><div class="li"><span class="k" data-bind="ts"></span><span class="v" data-bind="text"></span></div></template></div>
+          </div>
+          <details class="card fd-details wide">
+            <summary>发送消息 <small>可选择多个账号</small></summary>
+            <div class="fd-account-form" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr))">
+              <div class="fd-field" style="grid-column:1/-1">
+                <span class="fd-field-label">账号（可多选）</span>
+                <div data-send="uins" style="display:flex;flex-wrap:wrap;gap:6px 16px;padding:4px 0"></div>
+                <div class="acts" style="margin-top:2px">
+                  <button class="btn" type="button" data-act="send_all">全选</button>
+                  <button class="btn" type="button" data-act="send_none">全不选</button>
+                  <span class="foot" data-send="count"></span>
+                </div>
+              </div>
+              <label class="fd-field"><span class="fd-field-label">发送群</span><select data-send="group">
+                <option value="a">群 A（需 @）</option>
+                <option value="b">群 B（不需 @）</option>
+                <option value="custom">自定义群</option>
+              </select></label>
+              <label class="fd-field" data-send-row="custom" hidden><span class="fd-field-label">自定义群号</span><input type="text" data-send="custom_group" inputmode="numeric" placeholder="例如 123456789"></label>
+              <label class="fd-field"><span class="fd-field-label">开头 @ 机器人（可选）</span><input type="checkbox" class="fd-switch" data-send="with_at" checked></label>
+              <label class="fd-field" style="grid-column:1/-1"><span class="fd-field-label">内容</span><textarea data-send="text" rows="3" maxlength="1000" placeholder="输入要发送的内容；勾选 @ 时内容前不用再写 @"></textarea></label>
+            </div>
+            <div class="acts" style="margin-top:10px">
+              <button class="btn primary" type="button" data-act="send_manual">发送</button>
+              <span class="foot" data-bind="sendHint">群 A/群 B 按每个账号自己的配置解析；自定义群填数字群号。</span>
+            </div>
+            <div class="foot" data-send="result" style="margin-top:6px;line-height:1.7"></div>
+          </details>
+        </div>
+      </section>
+
+      <section class="view" data-view="accounts" hidden>
+        <div class="pagehead"><h1>账号</h1>
+            <div class="acts"><button class="btn primary" type="button" data-act="add_account">+ 添加账号</button></div>
+        </div>
+          <div class="grid" data-list="accounts"><template data-item="accounts">
+<div class="card">
+  <h2 class="fd-account-title"><span><span data-bind="name"></span> <small data-bind="uin"></small></span><small data-bind="stateText"></small></h2>
+  <label class="li"><span>钓鱼模式</span><select class="btn" data-account-mode aria-label="钓鱼模式">
+    <option value="invert">倒转</option><option value="rotate">轮转</option><option value="weave">编织</option>
+    <option value="starhole">星孔</option><option value="custom">自定义</option>
+  </select></label>
+  <div class="li"><span>当前阶段</span><span class="v" data-bind="phaseText"></span></div>
+  <div class="li"><span>体力</span><span class="v"><span data-bind="stamina"></span> / <span data-bind="staminaMax"></span> · 总抛竿 <span data-bind="recordCasts"></span></span></div>
+  <div class="li"><span>下次抛竿</span><span class="v" data-bind="nextCast"></span></div>
+
+  <div class="acts" style="margin-top:12px">
+
+    <button class="btn" data-act="edit_account" type="button">编辑</button>
+    <button class="btn" data-act="item_list" type="button">道具列表</button>
+    <button class="btn" data-act="bag" type="button">查背包</button>
+  </div>
+  <details class="fd-details" data-account-details>
+    <summary>账号详情与维护</summary>
+  <div class="li"><span>协议端</span><span class="v">外部 OneBot 11</span></div>
+  <div class="li"><span>反连端口</span><span class="v" data-bind="port"></span></div>
+  <div class="li"><span>群 A / 群 B</span><span class="v"><span data-bind="groupA"></span> / <span data-bind="groupB"></span></span></div>
+  <div class="li"><span>群内名称</span><span class="v"><span data-bind="groupCardA"></span> / <span data-bind="groupCardB"></span></span></div>
+  <div class="li"><span>钓鱼机器人</span><span class="v" data-bind="gameBot"></span></div>
+  <div class="li"><span>干跑</span><span class="v" data-bind="dryText"></span></div>
+  <div class="li"><span>跳过幽影</span><span class="v" data-bind="skipShade"></span></div>
+  <div class="li"><span>体力溢出</span><span class="v" data-bind="overflowText"></span></div>
+  <div class="acts" style="margin-top:12px">
+
+
+
+
+    <button class="btn danger" data-act="remove_account" type="button">移除账号</button>
+  </div>
+  </details>
+</div></template></div>
+      </section>
+
+      <section class="view" data-view="settings" hidden>
+        <div class="pagehead"><h1>设置</h1></div>
+        <div class="fd-subtabs" aria-label="设置分类">
+          <button type="button" data-settings-tab="defaults" class="on">钓鱼默认值</button>
+          <button type="button" data-settings-tab="messages">消息与指令</button>
+          <button type="button" data-settings-tab="system">系统配置</button>
+          <button type="button" data-settings-tab="maintenance">维护与界面</button>
+        </div>
+        <div class="card" data-settings-panel="defaults">
+          <p class="foot">所有账号共用这些默认值。单独修改过的账号保留自己的设置。</p>
+              <div data-list="account_template"></div>
+              <div class="acts" style="margin-top:12px"><button class="btn primary" type="button" data-act="save_account_template">保存默认值</button></div>
+        </div>
+        <div data-settings-panel="messages" hidden>
+          <div class="card" style="margin-top:12px">
+            <h2>收竿随机词 <small>自定义词库 + 随机钓鱼词</small></h2>
+            <p class="foot" style="margin:0 0 10px">账号编辑里可分别开启「自定义词库」「随机钓鱼词」；都开各 50%。词库为空时仍发默认「收竿」。</p>
+            <textarea id="reel-library-input" rows="5" placeholder="一行一个词，可批量粘贴"></textarea>
+            <div class="acts" style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn" type="button" data-act="reel_add_many">添加词条</button>
+              <button class="btn" type="button" data-act="reel_import">导入 JSON/TXT</button>
+              <button class="btn danger" type="button" data-act="reel_clear">清空词库</button>
+            </div>
+            <input type="file" id="reel-import-file" accept=".json,.txt" style="display:none">
+            <div id="reel-library-list" style="margin-top:10px"></div>
+          </div>
+
+          <div class="card" style="margin-top:12px">
+            <h2>群指令 <small>一行一个指令；回复由触发消息的账号发出</small></h2>
+            <div data-list="commands_config"></div>
+          </div>
+        </div>
+        <div data-settings-panel="system" hidden>
+          <div class="card" id="global-config-card" style="margin-top:12px">
+          <h2>系统配置</h2>
+            <div data-list="global_config"></div>
+            <div class="acts" style="margin-top:12px"><button class="btn primary" type="button" data-act="save_global">保存配置</button></div>
+          </div>
+        </div>
+        <div data-settings-panel="maintenance" hidden>
+          <div class="card"><div class="li"><span>当前版本 <b data-bind="appVersion"></b></span>
+            <button type="button" class="btn" data-act="cloud_update">云端更新</button>
+            <button type="button" class="btn" data-act="import_update">导入更新</button></div></div>
+          <div class="card">
+            <h2>存储 <small>当前机器磁盘</small></h2>
+            <div class="li"><span>已用 / 总容量</span><span class="v"><span data-bind="storageUsed"></span> / <span data-bind="storageTotal"></span></span></div>
+            <div class="li"><span>使用率</span><span class="v" data-bind="storagePercent"></span></div>
+            <div class="li"><span>剩余</span><span class="v" data-bind="storageFree"></span></div>
+            <div class="li"><span>FishMeow data/logs</span><span class="v" data-bind="storageFm"></span></div>
+            <div class="li"><span>快照</span><span class="v" data-bind="storageSnapshots"></span></div>
+            <div class="li"><span>QQ 缓存/内存</span><span class="v" data-bind="storageQq"></span></div>
+            <div class="acts" style="margin-top:8px">
+              <button class="btn" type="button" data-act="local_cleanup">立即清理本地缓存</button>
+              <button class="btn" type="button" data-act="qq_media_cleanup">清理 QQ 缓存/内存</button>
+              <button class="btn danger" type="button" data-act="deep_cleanup">深度清理 QQ</button>
+            </div>
+          </div>
+          <div class="card" style="margin-top:12px">
+            <h2>界面 <small>内置 Fluent 12；可导入自定义 UI</small></h2>
+            <p class="foot" style="margin:0 0 10px">自定义 UI 是纯静态页面（zip 里必须有 index.html），会用你的登录态调用本机接口——只装可信来源。</p>
+            <div class="acts" style="gap:8px;flex-wrap:wrap">
+              <input type="text" id="ui-id" placeholder="可选：UI 名称（小写字母/数字/-）" style="min-width:220px">
+              <input type="file" id="ui-zip" accept=".zip">
+              <button class="btn" type="button" data-act="import_ui">导入 UI</button>
+              <button class="btn" type="button" data-act="reset_ui">恢复内置</button>
+            </div>
+            <div data-list="custom_uis"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" data-view="logs" hidden>
+        <div class="pagehead"><h1>日志</h1><div class="meta">后端日志 · 最近 800 行</div></div>
+        <div class="card">
+          <div class="acts" style="margin-bottom:10px">
+            <button class="btn" type="button" data-act="refresh">刷新</button>
+            <button class="btn primary" type="button" data-act="download_logs">下载日志</button>
+            <button class="btn primary" type="button" data-act="daily_stats">历史收益记录</button>
+            <input type="search" data-log-filter placeholder="过滤：evt=offer / uin= / 幽影" style="flex:2;min-width:160px;padding:8px 10px;border-radius:8px;border:1px solid #ccc">
+            <select data-log-source style="padding:8px 10px;border-radius:8px;border:1px solid #ccc">
+              <option value="backend">其余日志（1小时）</option>
+              <option value="profit">收益日志（永久）</option>
+              <option value="offering">献祭日志（7天）</option>
+            </select>
+            <select data-log-preset style="padding:8px 10px;border-radius:8px;border:1px solid #ccc">
+              <option value="key">仅关键</option>
+              <option value="all">全部（详细）</option>
+              <option value="local">本地账号</option>
+              <option value="remote">其他玩家</option>
+              <option value="unknown">归属未知</option>
+              <option value="offer">仅献祭</option>
+              <option value="identity">仅身份识别</option>
+              <option value="send">仅发送</option>
+              <option value="error">仅错误</option>
+            </select>
+          </div>
+          <div style="color:#6b7280;font-size:12px;margin:0 0 10px">筛选仅影响当前显示。</div>
+<div class="fd-daily-stats" data-list="daily_stats" hidden></div>
+<ul class="fd-log-list" data-list="logs">
+  <template data-item="logs"><li><span class="fd-log-ts" data-bind="ts"></span><span class="fd-log-text" data-bind="text"></span></li></template>
+</ul>
+        </div>
+      </section>
+
+      <section class="view" data-view="offering" hidden>
+        <div class="pagehead"><h1>献祭</h1></div>
+        <div class="grid">
+          <div class="card wide">
+            <h2>今日汇总</h2>
+            <div class="li"><span>次数</span><span class="v"><b style="color:var(--accent)" data-bind="offTotal"></b></span></div>
+            <div class="li"><span>火精灵</span><span class="v" data-bind="offFire"></span></div>
+            <div class="li"><span>幽影</span><span class="v" data-bind="offShade"></span></div>
+            <div class="li"><span>群数</span><span class="v" data-bind="offGroups"></span></div>
+            <div class="li"><span>手动录入</span><span class="v" data-bind="offManual"></span></div>
+          </div>
+          <div class="card wide">
+            <details class="fd-details"><summary>补录今日献祭词</summary>
+            <div class="fd-account-form" style="grid-template-columns:repeat(auto-fill,minmax(160px,1fr))">
+              <label class="fd-field"><span class="fd-field-label">献祭词</span><input type="text" data-off="answer" maxlength="200" placeholder="例如：9" autocomplete="off"></label>
+              <label class="fd-field"><span class="fd-field-label">回复体力</span><input type="number" data-off="stamina" value="0" step="1"></label>
+              <label class="fd-field"><span class="fd-field-label">回复灵视</span><input type="number" data-off="spirit" value="0" step="1"></label>
+              <label class="fd-field"><span class="fd-field-label">类型：精灵 / 幽影</span><select data-off="variant"><option value="fire">精灵（火精灵，按体力）</option><option value="shade">幽影（按灵视）</option></select></label>
+            </div>
+            <div class="acts" style="margin-top:10px"><button class="btn primary" type="button" data-act="add_offering_manual">添加今日献祭词</button></div>
+            <p class="foot">按今天日期写入，不带群号，参与所有群合计、今日/历史排名和自动选词；不需要机器人再结算。</p>
+          </details><details class="fd-details"><summary>统计说明</summary>
+            <div class="li"><span>类型分布</span><span class="v">真 @ / 纯文字 / 无 @ 分列统计</span></div>
+            <div class="li"><span>统计范围</span><span class="v">所有采集群 + 手动录入</span></div>
+            <div class="li"><span>自动选词</span><span class="v">仅已知类型参与，旧记录只统计</span></div>
+            <div class="li"><span>第二名保险</span><span class="v">未达最高超过 40% 且最低值低于第二名时启用</span></div>
+          </details></div>
+          <div class="card" style="grid-column:1/-1">
+            <h2>排行榜</h2>
+            <div class="scroll">
+              <table>
+                <thead><tr><th>榜单</th><th>名次</th><th>供奉词</th><th>回复</th><th>次数</th></tr></thead>
+                <tbody data-list="offeringRank">
+                  <template data-item="offeringRank"><tr><td data-bind="board"></td><td data-bind="rank"></td><td data-bind="answer"></td><td data-bind="value"></td><td data-bind="n"></td></tr></template>
+                </tbody>
+              </table>
+            </div>
+            <p class="foot">今日/历史分开统计；火精灵按体力、幽影按灵视。旧记录类型未知只参与合计，不参与自动选词。</p>
+          </div>
+          <div class="card" style="grid-column:1/-1">
+            <h2>最近献祭记录 <small>最近 50 条，含缺答案记录</small></h2>
+            <div class="scroll">
+              <table>
+                <thead><tr><th>时间</th><th>群</th><th>账号</th><th>类型</th><th>供奉词</th><th>类型</th><th>体力/灵视</th><th>档位</th></tr></thead>
+                <tbody data-list="offeringRows">
+                  <template data-item="offeringRows"><tr><td data-bind="time"></td><td data-bind="group"></td><td data-bind="uin"></td><td data-bind="variant"></td><td data-bind="answer"></td><td data-bind="kind"></td><td data-bind="value"></td><td data-bind="tier"></td></tr></template>
+                </tbody>
+              </table>
+            </div>
+            <p class="foot">「缺答案」表示只看到结算、没配上供奉词；可直接在上方手动补录。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script>
+      document.querySelectorAll('[data-theme-toggle]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var h = document.documentElement;
+          h.dataset.theme = h.dataset.theme === 'dark' ? 'light' : 'dark';
+        });
+      });
+    </script>
+
+<script src="assets/item-list.js?v=20261126blasphemy1"></script>
+<script src="assets/console-pc.js?v=5.22.25&amp;layout=2"></script>
+</body>
+</html>

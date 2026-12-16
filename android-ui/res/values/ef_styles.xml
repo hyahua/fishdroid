@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="EfEyebrow">
+        <item name="android:fontFamily">@font/saira</item>
+        <item name="android:fontVariationSettings">\'wdth\' 125, \'wght\' 600</item>
+        <item name="android:textSize">10sp</item>
+        <item name="android:letterSpacing">0.14</item>
+        <item name="android:textAllCaps">true</item>
+        <item name="android:textColor">@color/efInk2</item>
+    </style>
+    <style name="EfField">
+        <item name="android:fontFamily">@font/saira</item>
+        <item name="android:fontVariationSettings">\'wdth\' 112</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:fontFeatureSettings">tnum</item>
+    </style>
+    <style name="EfBig">
+        <item name="android:fontFamily">@font/saira</item>
+        <item name="android:fontVariationSettings">\'wdth\' 112, \'wght\' 700</item>
+        <item name="android:autoSizeTextType">uniform</item>
+        <item name="android:autoSizeMinTextSize">14sp</item>
+        <item name="android:autoSizeMaxTextSize">22sp</item>
+    </style>
+</resources>

@@ -1,0 +1,234 @@
+/* 龙虎雷潮 · FishDroid */
+:root {
+  color-scheme: dark;
+  --bg:#111317; --bg-elev:#1b1b20; --bg-sunken:#141519;
+  --text:#fbecd2; --text-2:#ccbdab; --text-3:#a99b8d;
+  --brand:#ecc683; --brand-press:#ffdc96; --brand-soft:#38291d;
+  --ok:#91d2ad; --ok-soft:#203229; --warn:#efc185; --warn-soft:#3b2c22;
+  --danger:#ffa199; --danger-soft:#382322; --line:#322c29; --line-strong:#524238;
+  --fill-1:#242123; --fill-2:#2d2623;
+  --tile:#2b2320; --tile-fg:#e6c088;
+  --tile-blue:#222d3b; --tile-blue-fg:#9fc9ff;
+  --tile-green:#242f27; --tile-green-fg:#9bd0a8;
+  --tile-cyan:#222e35; --tile-cyan-fg:#9acbd7;
+  --tile-orange:#38281d; --tile-orange-fg:#efbd80;
+  --tile-pink:#34262a; --tile-pink-fg:#e5a2ad;
+  --tile-purple:#302a39; --tile-purple-fg:#c1b2de;
+  --tile-slate:#29282b; --tile-slate-fg:#c2b8ab;
+  --r-s:5px; --r-m:7px; --r-l:9px; --r-xl:12px;
+  --sh-1:0 10px 28px #08070a57; --sh-2:0 14px 38px #08070aab; --sh-3:0 26px 80px #070709d6;
+  --display-font:"Noto Serif SC","Noto Serif CJK SC","Songti SC",SimSun,serif;
+  --metal:linear-gradient(180deg,#ffe9b2 1%,#e8ba73 53%,#af7436 100%);
+}
+
+body {
+  background:radial-gradient(ellipse at 16% 0%,#1000231655,transparent 48%),
+             radial-gradient(ellipse at 100% 26%,#142c4b44,transparent 50%), var(--bg);
+}
+.btn, .icon-btn, .input, .chip-acc, .seg-chip { border-radius:6px; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline:2px solid #ffe3a6; outline-offset:3px;
+}
+.btn-primary, .seg-chip.active, .chip-acc.active {
+  color:#211508; background:var(--metal); border-color:#e3b372; box-shadow:0 4px 18px #d8883222; font-weight:750;
+}
+.btn-ghost { background:linear-gradient(180deg,#272326,#1c1a1d); color:var(--text); border-color:var(--line-strong); }
+.btn-ghost:hover, .seg-chip:not(.active):hover, .chip-acc:not(.active):hover { border-color:#a77c50; }
+.btn-primary:active { color:#211508; }
+.brand-mark, .gate-logo {
+  background:var(--metal); color:#23160f; border:1px solid #e4b67a; border-radius:5px;
+  font:900 23px var(--display-font); box-shadow:0 0 24px #e1954a24;
+}
+.avatar, .brand-actions .avatar, .ah-ava, .acc-ava {
+  background:linear-gradient(150deg,#77512d,#342521); box-shadow:none; color:#ffdfac;
+}
+.topbar {
+  align-self:stretch; width:100%; max-width:none; margin:0;
+  border-bottom:1px solid #9d734635; background:#121318f2; backdrop-filter:none;
+  -webkit-backdrop-filter:none; padding-inline:max(16px,calc((100% - 1220px)/2));
+}
+.brand-line { font:900 19px var(--display-font); letter-spacing:.07em; }
+.brand-line small, .gate-edition {
+  color:#d6a76a; font:700 9px/1.6 Georgia,serif; letter-spacing:.19em;
+}
+.brand-sub { color:var(--text-2); font-size:11px; }
+.brand-actions .btn { border-radius:5px; color:#e2bd86; background:#28201e; border-color:#62482f; }
+.brand-actions .btn[data-level="off"] { color:var(--text-3); background:#1b1b20; }
+.page-head { margin:11px 0 3px; }
+.page-head h1 { font:800 23px/1.2 var(--display-font); letter-spacing:.08em; }
+.live-clock { color:var(--text-3); white-space:nowrap; font:11px ui-monospace,monospace; }
+.live-clock em { font-style:normal; }
+.page-head .dot { border:1px solid currentColor; background:transparent; border-radius:4px; transform:none; }
+.page-head .dot-on { color:#96d5ac; }
+.page-head .dot-demo { color:#efc185; }
+.tabbar { background:#14151bf7; border-color:#6e513c; backdrop-filter:none; -webkit-backdrop-filter:none; }
+.tab { border-radius:5px; color:#b9a894; }
+.tab.active { background:linear-gradient(#382a22,#211b1b); color:#f4ce8e; box-shadow:inset 0 -2px #c18d52; }
+.tab svg { width:19px; height:19px; }
+.body { max-width:1260px; padding:0 18px; }
+.main { max-width:none; padding-inline:0; overflow-x:hidden; scrollbar-width:thin; scrollbar-color:#66482c transparent; }
+.page { padding-top:9px; }
+.card-head h3, .stat-head h3 { color:#edc792; font:800 16px/1.4 var(--display-font); letter-spacing:.06em; }
+.group, .ringcard, .stat-tile, .acc-card, .sheet-panel, .dialog-box {
+  border:1px solid var(--line-strong); background:linear-gradient(145deg,#242024,#191a1f 74%);
+  box-shadow:var(--sh-1);
+}
+.card .group .group { box-shadow:none; }
+.stat-tile, .stat-tile.mini { border-radius:5px; }
+.st-label, .st-sub { color:var(--text-2); }
+.st-value, .stam-nums-row b { color:#f8ddab; }
+.ah-chip.ok { color:#a2dcb4; }
+.stam-bar { height:10px; background:#302321; border:1px solid #6e352b; }
+.stam-bar i {
+  background:linear-gradient(90deg,#af3527,#db6532 75%,#ffb253);
+  box-shadow:0 0 14px #dd692aab; border-radius:3px;
+}
+.switch input:checked+i { background:#ad7944 !important; border-color:#dbaf72 !important; }
+
+.gate {
+  background:linear-gradient(0deg,#0e1016e8,#11141c4a 55%,#10141c26),
+             url(../art/dragon-tiger.webp) center 32%/cover no-repeat, #111419;
+  overflow-y:auto;
+}
+.gate-card {
+  max-width:410px; padding:27px 26px 26px; border:1px solid #a07950;
+  background:linear-gradient(145deg,#1c1616f7,#10141cf7); box-shadow:0 16px 80px #07080ac7;
+  text-align:center; border-radius:9px;
+}
+.gate-logo { margin:0 auto 12px; width:42px; height:42px; }
+.gate-card h1 { font:900 39px/1.18 var(--display-font); letter-spacing:.12em; margin:2px 0 6px; color:#f4d197; }
+.gate-card .gate-sub { margin-bottom:20px; }
+.gate-field, .gate-remember { text-align:left; }
+.gate-field input { border-color:var(--line-strong); border-radius:5px; }
+.gate-tip:empty { min-height:6px; }
+#btnDemo { color:#ecc683; }
+
+/* 龙与虎的场景、边框及法术控件 */
+.storm {
+  position:relative; isolation:isolate; display:flex; align-items:center; justify-content:center; overflow:hidden;
+  min-height:320px; height:clamp(316px,30vw,395px); margin-bottom:15px;
+  border:1px solid #ac8051; border-radius:8px; background:#141820;
+  box-shadow:0 16px 40px #090b10d9,0 0 25px #ae742123;
+}
+.storm-art {
+  position:absolute; z-index:-3; inset:0;
+  background:
+    linear-gradient(0deg,#0b0c13e8,transparent 27%),
+    radial-gradient(ellipse at center,#0a0c145e 11%,transparent 56%),
+    url(../art/arena.webp) center 53%/cover no-repeat;
+}
+.storm::before {
+  content:""; position:absolute; inset:-20%; z-index:-2; pointer-events:none;
+  background:radial-gradient(ellipse at 18% 70%,#df72132d,transparent 42%),
+             radial-gradient(ellipse at 82% 15%,#388dfc32,transparent 34%);
+  animation:breathing-light 9s ease-in-out infinite alternate;
+}
+@keyframes breathing-light { from { opacity:.45; transform:translateX(-3%); } to { opacity:1; transform:translateX(3%); } }
+#stormCanvas { position:absolute; z-index:-1; inset:0; width:100%; height:100%; pointer-events:none; }
+.storm-frame { position:absolute; inset:7px; border:1px solid #f3c38743; pointer-events:none; }
+.storm-frame i { position:absolute; width:23px; height:23px; border:solid #e3ac67; border-width:2px 0 0 2px; }
+.storm-frame i:nth-child(1) { left:-1px; top:-1px; }
+.storm-frame i:nth-child(2) { right:-1px; top:-1px; rotate:90deg; }
+.storm-frame i:nth-child(3) { right:-1px; bottom:-1px; rotate:180deg; }
+.storm-frame i:nth-child(4) { left:-1px; bottom:-1px; rotate:270deg; }
+.storm-content { text-align:center; padding:16px 8px; transform:translateY(12px); }
+.storm-inscription { display:flex; justify-content:center; align-items:center; gap:10px; color:#ebc98f; font-size:12px; }
+.storm-inscription i { width:46px; height:1px; background:linear-gradient(90deg,transparent,#f3c58b); }
+.storm-inscription i:last-child { transform:rotate(180deg); }
+.storm h2 {
+  margin:8px 0 0; text-indent:.12em; letter-spacing:.12em; font:900 clamp(55px,7.5vw,98px)/1.07 var(--display-font);
+  color:#f5cc86; background:var(--metal); background-clip:text; -webkit-background-clip:text;
+  -webkit-text-fill-color:transparent; filter:drop-shadow(0 4px 1px #281407) drop-shadow(0 0 12px #a7673755);
+}
+.storm-content p { text-indent:.42em; letter-spacing:.42em; color:#ffecce; font-size:14px; font-weight:650; text-shadow:0 2px 5px #000; }
+.storm-controls { display:flex; justify-content:center; gap:12px; margin-top:22px; }
+.storm-controls button {
+  cursor:pointer; min-width:100px; min-height:38px; border:1px solid #c18b54; border-radius:4px;
+  background:linear-gradient(#3d2519ed,#1b1518ed); color:#ffdb9d; font-weight:700;
+  transition:box-shadow .24s, transform .24s;
+}
+.storm-controls button[data-storm="bolt"] { color:#c3e1ff; border-color:#729ac1; background:linear-gradient(#24364ce8,#141e32ed); }
+.storm-controls button span { display:inline-block; margin-right:5px; }
+.storm-controls button:hover { box-shadow:0 0 18px color-mix(in srgb,currentColor 40%,transparent); transform:translateY(-1px); }
+.storm-controls button:active { transform:translateY(1px); }
+.storm-controls button:disabled { opacity:.5; cursor:default; }
+#storm[data-effects="off"]::before, #storm[data-effects="low"]::before { animation:none; }
+
+.overview-panels { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }
+.overview-panels > * { margin:0; min-width:0; }
+.overview-panels > .ringcard { padding:14px 16px; }
+.overview-panels .card-head, .overview-panels .stat-head { padding:3px 1px 8px; }
+.overview-panels .stat-grid { gap:8px; }
+.overview-panels .stat-tile { min-height:76px; }
+.overview-panels .stat-tile.mini { min-height:0; }
+.overview-panels .field-offering .sum-cell b { color:#edc896; }
+
+@media (min-width:910px) {
+  .brandbar { max-width:none; }
+  .tabbar {
+    position:fixed; top:calc(10px + env(safe-area-inset-top,0px)); bottom:auto; left:50%; right:auto;
+    width:min(46%,570px); transform:translateX(-50%); padding:2px 4px; gap:4px;
+    border:1px solid #b3855445; border-radius:6px; background:#18171b;
+  }
+  .tab { flex-direction:row; justify-content:center; padding:8px 4px; gap:6px; }
+  .tab svg { width:15px; height:15px; }
+  .main { padding-bottom:36px !important; }
+  .overview-panels { grid-template-columns:minmax(0,.94fr) minmax(0,1.06fr) minmax(0,1fr); align-items:start; }
+  .field-offering { grid-column:1; }
+  .field-events { grid-column:2 / 4; }
+}
+@media (max-width:650px) {
+  .body { padding-inline:11px; }
+  .topbar { padding-inline:12px; }
+  .page-head { gap:7px; }
+  .page-head h1 { font-size:21px; }
+  .page-sub, .live-clock, .brand-line small { display:none; }
+  .storm { height:clamp(225px,72vw,315px); min-height:0; margin-bottom:11px; }
+  .storm-art { background-position:center,center,center 24%; }
+  .storm h2 { font-size:clamp(41px,13vw,65px); }
+  .storm-content { transform:translateY(14px); }
+  .storm-content p { font-size:12px; }
+  .storm-controls { margin-top:17px; gap:8px; }
+  .storm-controls button { min-width:83px; min-height:34px; }
+  .gate { padding-inline:14px; background-position:center,center top; }
+  .gate-card { padding-inline:18px; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .storm::before { animation:none; }
+  .main { scroll-behavior:auto; }
+}
+
+/* Skill sprites keep their aspect ratio through the flight and impact. */
+.spell-stage { position:absolute; inset:0; z-index:2; pointer-events:none; }
+.spell-spirit {
+  position:absolute; width:min(66%,740px); height:auto; bottom:-13%;
+  opacity:0; will-change:transform,opacity;
+}
+.dragon-spirit { left:-3%; filter:drop-shadow(0 0 16px #e579274d); }
+.tiger-spirit { right:-3%; filter:drop-shadow(0 0 16px #5791dc57); }
+.storm-content { position:relative; z-index:3; }
+.spell-caption {
+  pointer-events:none; position:absolute; z-index:4; bottom:13px; left:0; right:0;
+  text-align:center; letter-spacing:.24em; text-indent:.24em;
+  font:900 clamp(20px,3.3vw,31px)/1.2 var(--display-font); opacity:0;
+  color:#ffce81; text-shadow:0 2px #10070a,0 0 12px #ff9a45;
+}
+.spell-caption[data-spell="bolt"] { color:#d7edff; text-shadow:0 2px #0e1b30,0 0 13px #60a8ff; }
+.claw-marks { position:absolute; left:18%; top:35%; width:36%; height:28%; opacity:0; rotate:-28deg; }
+.claw-marks i {
+  display:block; height:6px; width:90%; margin:10px 0;
+  background:linear-gradient(90deg,transparent,#81b5ff,#e9fcff,transparent);
+  clip-path:polygon(0 50%,89% 0,100% 50%,15% 100%);
+  filter:drop-shadow(0 0 12px #69a7ff);
+}
+.claw-marks i:nth-child(2) { margin-left:7%; width:85%; }
+.claw-marks i:nth-child(3) { margin-left:15%; width:75%; }
+.storm-controls button { min-width:116px; }
+.storm-controls button span { font-size:11px; }
+@media (max-width:650px) {
+  .spell-spirit { width:84%; bottom:-6%; }
+  .storm-controls button { min-width:91px; padding:0 8px; font-size:12px; }
+  .storm-content { transform:translateY(4px); }
+  .spell-caption { bottom:17px; }
+  .claw-marks i { margin-block:5px; height:4px; }
+}

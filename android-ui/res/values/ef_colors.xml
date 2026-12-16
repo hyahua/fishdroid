@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Endfield 风格 token（endfield-ui skill / assets/tokens.json，light 主题） -->
+<resources>
+    <color name="efPaper">#F4F4F2</color>
+    <color name="efPanel">#FFFFFF</color>
+    <color name="efInk">#161616</color>
+    <color name="efInk2">#5C5C5C</color>
+    <color name="efRule">#D9D9D6</color>
+    <color name="efChip">#E4E4E0</color>
+    <color name="efSignal">#FFFA00</color>
+    <color name="efOnSignal">#161616</color>
+    <color name="efTagBg">#161616</color>
+    <color name="efTagFg">#FFFFFF</color>
+    <color name="efCmdInk">#EDEDED</color>
+    <color name="efInk12">#1F161616</color>
+    <color name="triA">#FF00F0</color>
+    <color name="triB">#FFFA00</color>
+    <color name="triC">#00FFA2</color>
+</resources>

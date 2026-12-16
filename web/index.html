@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>钓鱼控制台</title>
+</head>
+<body>
+  <p>正在打开控制台…如果没有自动跳转，<a id="go" href="/ui-12.html">点这里</a>。</p>
+  <script>
+    (function () {
+      var u = new URL(location.href);
+      u.pathname = '/ui-12.html';
+      location.replace(u.toString());
+    })();
+  </script>
+</body>
+</html>

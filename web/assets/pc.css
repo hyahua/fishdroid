@@ -1,0 +1,141 @@
+/* Desktop adaptation for the four alternative UIs.
+   Phone layout is untouched; these rules start at 1100px. */
+
+/* 05 的全局配置卡片原本没有 padding，输入框会贴边 */
+.ui-05 [data-list="global_config"] { padding: 14px 16px 4px; }
+
+@media (min-width: 1100px) {
+  /* Fluent 12: the 880px content column was the main source of empty space. */
+  .ui-12 .nav { width: 244px; }
+  .ui-12 .main {
+    max-width: none; width: 100%;
+    padding: 26px 36px 64px;
+  }
+  .ui-12 .grid {
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 16px;
+  }
+  .ui-12 [data-view="overview"] .grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .ui-12 .grid[data-list="accounts"],
+  .ui-12 [data-view="accounts"] [data-list="global_config"] {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  .ui-12 [data-view="accounts"] [data-list="global_config"] { gap: 18px 26px; }
+  .ui-12 .pagehead h1 { font-size: 30px; }
+
+  /* Apple 05 + Material 07: turn the bottom bar into a left rail and use the width. */
+  .ui-05, .ui-07 { padding-left: 232px; padding-bottom: 48px; }
+  .ui-05 .tabbar,
+  .ui-07 .nav {
+    position: fixed; left: 0; top: 0; right: auto; bottom: 0;
+    width: 232px; height: 100vh; z-index: 30;
+    padding: 22px 12px;
+    border-top: 0;
+    border-right: 1px solid var(--sep, var(--outline-variant));
+    background: var(--bg, var(--surface));
+  }
+  .ui-05 .tabbar-inner,
+  .ui-07 .nav-inner {
+    max-width: none;
+    display: flex; flex-direction: column; align-items: stretch;
+    gap: 4px; padding: 0;
+  }
+  .ui-05 .tabbar a,
+  .ui-07 .nav a {
+    flex: none; flex-direction: row; justify-content: flex-start;
+    gap: 12px; padding: 12px 14px; border-radius: 12px;
+    white-space: nowrap;
+  }
+  .ui-05 .tabbar a.active { background: var(--fill); }
+
+  .ui-05 .nav-inner, .ui-05 .wrap,
+  .ui-07 .topbar, .ui-07 .wrap { max-width: 1560px; }
+  .ui-05 .nav-inner { padding: 14px 28px 10px; }
+  .ui-05 .wrap, .ui-07 .wrap { padding: 0 28px 64px; }
+  .ui-07 .topbar { padding: 18px 28px 12px; }
+
+  .ui-05 [data-view="overview"]:not([hidden]),
+  .ui-07 [data-view="overview"]:not([hidden]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+    gap: 16px; align-items: start;
+  }
+  .ui-05 [data-view="overview"] > [data-list="account_tabs"],
+  .ui-07 [data-view="overview"] > [data-list="account_tabs"] {
+    grid-column: 1 / -1; margin: 0;
+  }
+  .ui-05 [data-view="overview"] > .card,
+  .ui-07 [data-view="overview"] > .card { margin-top: 0; }
+  /* Keep the short quick-action card and the tall event log on full-width rows. */
+  .ui-05 [data-view="overview"] > .card:nth-child(n+4),
+  .ui-07 [data-view="overview"] > .card:nth-child(n+4) {
+    grid-column: 1 / -1;
+  }
+  .ui-05 [data-list="events"] .li,
+  .ui-07 [data-list="events"] .li,
+  .ui-12 [data-list="events"] .li { align-items: flex-start; }
+  .ui-05 [data-list="events"] .k,
+  .ui-05 [data-list="events"] .v,
+  .ui-07 [data-list="events"] .k,
+  .ui-07 [data-list="events"] .v,
+  .ui-12 [data-list="events"] .v {
+    min-width: 0; white-space: normal; overflow-wrap: anywhere;
+  }
+  .ui-05 [data-list="events"] .v,
+  .ui-07 [data-list="events"] .v { text-align: right; }
+
+  .ui-05 [data-list="accounts"],
+  .ui-07 [data-list="accounts"] {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  .ui-05 [data-list="accounts"] .card,
+  .ui-07 [data-list="accounts"] .card { margin-top: 0; }
+
+  .ui-05 [data-list="global_config"],
+  .ui-07 [data-list="global_config"] {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px 26px;
+  }
+  .ui-07 .fab { right: 28px; bottom: 28px; }
+
+  /* Bento 09: wider canvas; the 6-column overview starts on real desktop widths. */
+  .ui-09 .wrap { max-width: 1560px; padding: 0 28px 64px; }
+  .ui-09 .top { padding: 16px 0 12px; }
+  .ui-09 [data-view="accounts"] [data-list="accounts"] {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .ui-09 [data-view="accounts"] .panel [data-list="global_config"] {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px 26px;
+  }
+}
+
+@media (min-width: 1400px) {
+  .ui-09 [data-view="overview"] .bento {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 14px;
+  }
+  /* Karma tile + wide quick actions + account tile share row two;
+     the event log becomes a full-width row so the lower-left is not blank. */
+  .ui-09 [data-view="overview"] .bento > .tile:nth-child(8) {
+    grid-column: span 4;
+  }
+  .ui-09 [data-view="overview"] .bento > .tile:nth-child(9) {
+    grid-column: 1 / -1;
+    grid-row: 3;
+  }
+  .ui-09 [data-view="overview"] .bento > .tile:nth-child(10) {
+    grid-column: 6;
+    grid-row: 2;
+  }
+}

@@ -1,0 +1,433 @@
+"""抛收竿域：查询/抛竿/收竿/签到/升塘指令与每日任务。
+
+自 fishing.py 拆出（2026-11-01 总分重构）。
+"""
+
+from __future__ import annotations
+
+import time
+
+from datetime import datetime
+
+from .state import PHASE_COOLDOWN, new_account_state
+from .modes import HARVEST_MIN_GAP
+
+
+class CastingMixin:
+
+
+    async def send_record_now(self, uin: str | None = None) -> bool:
+        """手动给指定账号发一次「钓鱼记录」。"""
+        target = str(uin or self._default_uin or "").strip()
+        if not target:
+            return False
+        self._accounts.setdefault(target, new_account_state())
+        token = self._UIN.set(target)
+        try:
+            ok = await self.cmd_record(reason="manual.record")
+            self._log_event(f"[手动] {target} 查一次钓鱼记录 -> {'已发送' if ok else '未发出'}")
+            return ok
+        finally:
+            self._UIN.reset(token)
+
+
+
+    async def send_bag_now(self, uin: str | None = None) -> bool:
+        """手动给指定账号发一次「背包」。"""
+        target = str(uin or self._default_uin or "").strip()
+        if not target:
+            return False
+        self._accounts.setdefault(target, new_account_state())
+        token = self._UIN.set(target)
+        try:
+            ok = await self.cmd_bag(reason="manual.bag")
+            self._log_event(f"[手动] {target} 查一次背包 -> {'已发送' if ok else '未发出'}")
+            return ok
+        finally:
+            self._UIN.reset(token)
+
+
+
+    async def cmd_bag(self, reason: str = "query.bag") -> bool:
+        # 先记下「已请求」，避免等回执期间并发的决策又发一次。
+        # 注意：last_bag_ts 只在背包图片真正解析完成后更新，请求时间不算快照时间。
+        self._state["bag_asked_ts"] = time.time()
+        self._save_state()
+        ok = await self._send(self.group_a, "背包", with_at=True, reason=reason)
+        if ok or (self.enabled and self.dry_run):
+            self._expect = "bag"
+        return ok
+
+
+
+    async def cmd_record(self, reason: str = "query.record") -> bool:
+        self._state["record_ask_ts"] = time.time()
+        ok = await self._send(self.group_a, "钓鱼记录", with_at=True, reason=reason)
+        if ok or (self.enabled and self.dry_run):
+            self._expect = "record"
+        return ok
+
+
+
+    async def cmd_signin(self, reason: str = "signin") -> bool:
+        return await self._send(self.group_b, "签到", with_at=False, reason=reason)
+
+
+
+    async def cmd_starhole_charm(self, target: str) -> bool:
+        """星孔：在需要 @ 的群发送「@bot 护符 <参数>」切换阶段。"""
+        target = "rotate" if target == "rotate" else "invert"
+        text = self.starhole_charm_command(target)
+        self._log_event(
+            f"[星孔] 发送护符切 {target}：{text}",
+            evt="starhole.charm.send",
+            uin=str(self._UIN.get() or self._default_uin or ""),
+            target=target,
+            charm=text,
+        )
+        ok = await self._send(
+            self.group_a,
+            text,
+            with_at=True,
+            label=f"护符（切 {target}）",
+            reason=f"starhole.charm.{target}",
+        )
+        if ok:
+            self._state["starhole_charm_pending"] = None
+            self._save_state()
+        else:
+            # 发送失败：保留 pending，由 tick 退避重试，避免本地/游戏阶段错位。
+            # attempts 只累计「同一个目标阶段」的连续失败；目标变了就重新计数。
+            prev = self._state.get("starhole_charm_pending")
+            same_target = (
+                isinstance(prev, dict)
+                and str(prev.get("target") or "") == target
+            )
+            attempts = int(prev.get("attempts") or 0) + 1 if same_target else 1
+            pending = {"target": target, "since": time.time(), "attempts": attempts}
+            if same_target and prev.get("warned"):
+                pending["warned"] = True
+            self._state["starhole_charm_pending"] = pending
+            self._save_state()
+        return ok
+
+    def _apply_starhole_phase(self, target: str) -> None:
+        """护符发送成功后，才把本地阶段切到目标阶段。"""
+        target = "rotate" if target == "rotate" else "invert"
+        now = time.time()
+        self._state["starhole_phase"] = target
+        self._state["starhole_phase_ts"] = now
+        self._state["phase"] = PHASE_COOLDOWN
+        self._state["next_cast_at"] = now + self.cast_interval
+        if target == "rotate":
+            self._state["cast_pending"] = False
+            self._state["harvest_ready_until"] = 0.0
+        else:
+            self._state["cast_pending"] = True
+        self._save_state()
+
+    def _starhole_charm_pending_target(self) -> str:
+        pending = self._state.get("starhole_charm_pending")
+        if not isinstance(pending, dict):
+            return ""
+        return str(pending.get("target") or "")
+
+    async def starhole_to_rotate(self) -> bool:
+        """星孔：体力耗尽后切到轮转；护符发送成功才改本地阶段。"""
+        if self._starhole_charm_pending_target() == "rotate":
+            return False
+        ok = await self.cmd_starhole_charm("rotate")
+        if ok:
+            self._apply_starhole_phase("rotate")
+        self._log_event(
+            "[星孔] 体力耗尽，尝试护符切轮转",
+            evt="starhole.switch",
+            uin=str(self._UIN.get() or self._default_uin or ""),
+            target="rotate",
+            ok=ok,
+        )
+        return ok
+
+    async def starhole_to_invert(self) -> bool:
+        """星孔：体力达到阈值后切回倒转；护符发送成功才改本地阶段。"""
+        if self._starhole_charm_pending_target() == "invert":
+            return False
+        ok = await self.cmd_starhole_charm("invert")
+        if ok:
+            self._apply_starhole_phase("invert")
+        self._log_event(
+            "[星孔] 体力达到阈值，尝试护符切倒转",
+            evt="starhole.switch",
+            uin=str(self._UIN.get() or self._default_uin or ""),
+            target="invert",
+            ok=ok,
+        )
+        return ok
+
+    async def starhole_enter(self) -> bool:
+        """进入星孔：强制从倒转开始，并发送倒转护符。"""
+        self._state["starhole_phase"] = "invert"
+        self._state["starhole_phase_ts"] = time.time()
+        self._state["starhole_charm_pending"] = None
+        self._state["phase"] = PHASE_COOLDOWN
+        self._state["cast_pending"] = True
+        self._state["next_cast_at"] = time.time() + self.cast_interval
+        self._save_state()
+        ok = await self.cmd_starhole_charm("invert")
+        self._log_event(
+            "[星孔] 进入模式，从倒转开始",
+            evt="starhole.enter",
+            uin=str(self._UIN.get() or self._default_uin or ""),
+            ok=ok,
+            target="invert",
+        )
+        return ok
+
+    async def _retry_starhole_charm(self) -> bool:
+        """护符发送失败后的退避重试；返回 True 表示本轮先别继续。
+
+        这里**不能**在连续失败后永久放弃：协议端启动/重连的前几分钟发送必然
+        失败，旧逻辑 3 次后就把 pending 永久留在状态里，星孔账号从此不再抛竿
+        （日志表现为「护符连续 3 次发送失败，等人工确认」后彻底静默）。
+        现在前 3 次每 60 秒重试，之后每 5 分钟重试，直到发送成功。
+        """
+        if self.fishing_mode() != "starhole":
+            # 已经切离星孔：残留的 pending 不能再拦抛竿/继续发护符
+            if self._state.get("starhole_charm_pending"):
+                self._state["starhole_charm_pending"] = None
+                self._save_state()
+            return False
+        pending = self._state.get("starhole_charm_pending")
+        if not isinstance(pending, dict):
+            return False
+        since = float(pending.get("since") or 0)
+        attempts = int(pending.get("attempts") or 0)
+        # 前 3 次 60s，之后 5 分钟；since 在每次失败时刷新
+        interval = 60.0 if attempts < 3 else 300.0
+        if time.time() - since < interval:
+            return True
+        if attempts >= 3 and not pending.get("warned"):
+            pending["warned"] = True
+            self._state["starhole_charm_pending"] = pending
+            self._save_state()
+            self._log_event(
+                "[星孔] 护符连续 3 次发送失败，改为每 5 分钟重试（不会放弃）",
+                evt="starhole.charm_failed",
+                uin=str(self._UIN.get() or self._default_uin or ""),
+                target=pending.get("target"),
+            )
+        target = str(pending.get("target") or "invert")
+        ok = await self.cmd_starhole_charm(target)
+        if ok:
+            self._apply_starhole_phase(target)
+        return True
+
+    def _maybe_starhole_back(self) -> bool:
+        """星孔轮转阶段：体力达到阈值就请求切回倒转。"""
+        if self.fishing_mode() != "starhole" or self.starhole_phase() != "rotate":
+            return False
+        if self._state.get("starhole_charm_pending"):
+            return False
+        stamina = self._estimated_stamina()
+        if stamina is None or stamina < self.starhole_return_stamina():
+            return False
+        self._log_event(
+            f"[星孔] 体力 {stamina:.0f} ≥ {self.starhole_return_stamina()}，准备切回倒转",
+            evt="starhole.ready",
+            uin=str(self._UIN.get() or self._default_uin or ""),
+            target="invert",
+            stamina=stamina,
+        )
+        return True
+
+    def _deduct_blasphemy_cost(self) -> None:
+        """渎神发出去后立刻本地扣业力（600 / 有减耗 300），记录回来再校正。"""
+        karma = self._state.get("karma")
+        if karma is None:
+            return
+        cost = self.blasphemy_cost
+        try:
+            new = max(0, int(karma) - cost)
+        except (TypeError, ValueError):
+            return
+        self._state["karma"] = new
+        self._state["karma_changed_ts"] = time.time()
+        self._save_state()
+        self._log_event(
+            f"[渎神] 业力 -{cost} -> {new}（本地预扣，记录回来再校正）",
+            evt="blasphemy", cost=cost, karma=new,
+        )
+
+    async def cmd_cast(self, reason: str = "cast", action: str | None = None) -> bool:
+        """发送抛竿；编织按内部阶段发编织/普通竿，丰收变体成功后落 CD 排期。"""
+        updater = getattr(self, "cloud_updater", None)
+        if updater is not None and updater.draining:
+            return False
+        mode = self.fishing_mode()
+        if await self._send_rare_effect_cleanse():
+            return False
+        act = action or self.cast_action()
+        cmd = self.cast_command(act)
+        ok = await self._send(self.group_b, cmd, with_at=False, reason=reason)
+        if ok:
+            # 记下这一竿发在哪个群/什么时间：献祭提示偶尔只 @ 占位号（@227），
+            # 采集层要靠「刚在哪个群抛过竿」反推是哪个本地号。
+            # 轮转/星孔轮转的丰收竿以前不写 last_cast_ts，导致火精灵无法按
+            # 最近抛竿认号；这里统一写，普通竿后续仍会再更新。
+            self._state["last_cast_group"] = str(self.group_b or "")
+            self._state["last_cast_ts"] = time.time()
+            # 新的一竿还没收到「开始抛竿」回执；回执到达 messages.py 才写入。
+            self._state["cast_started_ts"] = 0.0
+            # 每发一次抛竿消耗一次「接下来 N 次」道具效果（手动/自动都算）
+            self._consume_item_uses(act)
+            # 渎神是一次性技能：发出去就本地扣业力，别等下一张记录回来才扣，
+            # 否则 5 秒一竿会连续超扣。下一张钓鱼记录仍以游戏值为准校正。
+            if "渎神" in cmd:
+                self._deduct_blasphemy_cost()
+        # 星孔：按当前阶段决定 CD/等咬钩行为；不是整个模式都进 CD
+        if mode == "starhole":
+            mode = self.starhole_phase()
+        if ok and mode == "weave" and act == "weave":
+            now = time.time()
+            self._state["last_harvest_send_ts"] = now
+            self._state["weave_last_cast_ts"] = now
+            self._state["weave_phase"] = "drain"
+            self._state["next_weave_at"] = 0.0
+            self._state["last_cast_kind"] = "weave"
+            self._state["phase"] = PHASE_COOLDOWN
+            self._state["next_cast_at"] = now + self.cast_interval
+            # 编织后自动查背包：拿丰收/编织/双生 CD，再进入普通竿消耗
+            self._state["harvest_bag_pending"] = True
+            self._state["harvest_bag_ts"] = now
+            self._save_state()
+        elif ok and mode == "rotate":
+            now = time.time()
+            self._state["rotate_harvests_since_record"] = int(
+                self._state.get("rotate_harvests_since_record") or 0
+            ) + 1
+            self._state["last_harvest_send_ts"] = now
+            ready = now + max(self._effective_cooldown_seconds(self.rotate_cd_seconds()), HARVEST_MIN_GAP)
+            self._state["harvest_ready_until"] = ready
+            self._state["phase"] = PHASE_COOLDOWN
+            self._state["next_cast_at"] = ready
+            # 每次丰收后自动查背包，回执到达后由 records 触发道具决策
+            self._state["harvest_bag_pending"] = True
+            self._state["harvest_bag_ts"] = now
+            self._save_state()
+        return ok
+
+
+
+    async def cmd_reel(self, reason: str = "reel") -> bool:
+        """收竿：可按账号开关把指令替换为词库/随机词。
+
+        发送成功才记 last_reel_*：献祭提示的昵称归属要用「最近一次真收竿」，
+        失败/被幽影 hold 拦住/dry_run 都不算收过。
+        """
+        from .reel_words import pick_reel_word
+
+        word = pick_reel_word(self)
+        text = word if word else "收竿"
+        ok = await self._send(self.group_b, text, with_at=False, reason=reason)
+        if ok:
+            now = time.time()
+            self._state["last_reel_ts"] = now
+            self._state["last_reel_group"] = str(self.group_b or "")
+            if self.forward_rare_catch_images and not self.dry_run:
+                uin = self._current_uin()
+                # 体力不足清理、超时和回执兜底不能截断已有收竿窗口。
+                fallback = reason in {"auto.shortage_clean", "auto.cast_ack", "auto.timeout", "auto.bite_recover"}
+                if not fallback or uin not in self._rare_images:
+                    self._state["rare_window_start"] = now
+                    self._rare_images[uin] = {}
+                else:
+                    self._log_event(f"[出红] {reason} 保留原收竿窗口，图片={len(self._rare_images[uin])}")
+            self._save_state()
+        return ok
+
+
+
+    def pond_upgrade_enabled(self) -> bool:
+        return bool(self._acc_get("pond_upgrade_enable", self._get("pond_upgrade_enable", False)))
+
+
+
+    def pond_upgrade_amount(self) -> int:
+        try:
+            value = int(self._acc_get(
+                "pond_upgrade_amount", self._get("pond_upgrade_amount", 2000)
+            ))
+        except (TypeError, ValueError):
+            return 2000
+        return value if value > 0 else 2000
+
+
+
+    def _pond_upgrade_due(self, today: str | None = None) -> bool:
+        """今天还没发过「升级鱼塘」就返回 True。"""
+        if not self.pond_upgrade_enabled():
+            return False
+        today = today or datetime.now().strftime("%Y-%m-%d")
+        return str(self._state.get("pond_upgrade_date") or "") != today
+
+
+
+    async def cmd_pond_upgrade(self, reason: str = "pond") -> bool:
+        """在不需 @ 的群发「升级鱼塘 数值」。"""
+        amount = self.pond_upgrade_amount()
+        return await self._send(
+            self.group_b,
+            f"升级鱼塘 {amount}",
+            with_at=False,
+            label=f"升级鱼塘 {amount}",
+            reason=reason,
+        )
+
+
+
+    async def _maybe_upgrade_pond(self) -> bool:
+        """每天第一次抛竿前发一次；发出后等游戏确认再抛竿。
+
+        返回 True 表示本轮已发出升塘指令，调用方必须 return，不能接着抛竿。
+        """
+        today = datetime.now().strftime("%Y-%m-%d")
+        if not self._pond_upgrade_due(today):
+            return False
+        ok = await self.cmd_pond_upgrade()
+        if ok:
+            self._state["pond_upgrade_date"] = today
+            self._state["pond_upgrade_pending"] = True
+            self._state["pond_upgrade_sent_ts"] = time.time()
+            # 等确认最多 15 秒；确认到达后 messages 会清 pending 并收紧排期
+            self._state["next_cast_at"] = time.time() + 15
+            self._state["cast_pending"] = True
+            self._save_state()
+            self._log_event(
+                f"[鱼塘] 今日升级已发送：升级鱼塘 {self.pond_upgrade_amount()}，等游戏确认",
+                evt="pond.sent",
+                uin=str(self._UIN.get() or self._default_uin or ""),
+                gid=self.group_b,
+                amount=self.pond_upgrade_amount(),
+            )
+        else:
+            # 没发送成功就不记日期，下轮继续重试
+            self._log_event("[鱼塘] 今日升级发送失败，下轮重试")
+        return ok
+
+    def _pond_pending_expired(self) -> bool:
+        """升塘确认等待是否超时；超时就清 pending，允许继续抛竿。"""
+        if not self._state.get("pond_upgrade_pending"):
+            return False
+        sent = float(self._state.get("pond_upgrade_sent_ts") or 0)
+        if sent and time.time() - sent >= 15:
+            self._state["pond_upgrade_pending"] = False
+            self._state["next_cast_at"] = time.time() + self.cast_interval
+            self._state["cast_pending"] = True
+            self._save_state()
+            self._log_event(
+                "[鱼塘] 等确认超时 15s，继续抛竿",
+                evt="pond.timeout",
+                uin=str(self._UIN.get() or self._default_uin or ""),
+            )
+            return True
+        return bool(self._state.get("pond_upgrade_pending"))

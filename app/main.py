@@ -1,0 +1,212 @@
+"""Main：把配置/状态/发送/道具/钓鱼/控制台六个部分组装成一个调度器。"""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import os
+from typing import Any
+
+from .config import ConfigMixin, JsonConfig
+from .console import ConsoleMixin
+from .commands import CommandMixin
+from .casting import CastingMixin
+from .loop import LoopMixin
+from .messages import MessagesMixin
+from .modes import ModesMixin
+from .records import RecordsMixin
+from .stamina import StaminaMixin
+from .items import ItemsMixin
+from .logutil import diag, logger
+from .offering import OfferingMixin
+from .onebot import OneBotHub
+from .profit import ProfitMixin
+from .sender import SenderMixin
+from .state import StateMixin
+from .rare_effects import RareEffectsMixin
+
+VERSION = "5.23.6"
+
+
+class Main(RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
+             CastingMixin, StaminaMixin, RecordsMixin, MessagesMixin, ProfitMixin,
+             LoopMixin, OfferingMixin, ConsoleMixin, CommandMixin):
+    VERSION = VERSION
+
+    # 当前正在处理哪个账号（contextvar：异步任务之间互不串台）
+    _UIN: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+        "fishing_uin", default=None
+    )
+
+    def __init__(self, hubs: dict[str, OneBotHub], conf: JsonConfig | None = None):
+        self._rare_images = {}
+        self._rare_tasks = set()
+        self.hubs = hubs
+        self._init_config(conf)
+        self._init_state()
+        self._init_items()
+        self._init_fishing()
+        self._active_uins: set[str] | None = None  # 仅这些账号参与调度
+        self._bite_sending: set[str] = set()
+        self._web_runner = None
+        self.cloud_updater = None
+
+    # -------------------------------------------------- 账号清单
+
+    def _known_accounts(self) -> list[str]:
+        return [k for k in self._accounts if k != "_default"]
+
+    def _all_uins(self) -> list[str]:
+        """参与调度的账号：已有状态的 + 显式配置的（并补建状态）。
+
+        只有真正配置了 OneBot 连接的账号才参与调度；移除某个协议端后，
+        旧状态仍保留在文件里但不再发送。
+        """
+        uins = self._known_accounts()
+        for uin in self._configured_uins():
+            if uin not in uins:
+                uins.append(uin)
+                if uin not in self._accounts:
+                    from .state import new_account_state
+
+                    self._accounts[uin] = new_account_state()
+        active = self._active_uins
+        if active is not None:
+            # 零账号模式（控制台无账号也能进）：调度清单为空，循环空转
+            return [u for u in uins if u in active]
+        return uins or ["_default"]
+
+    # -------------------------------------------------- 生命周期
+
+    async def on_loaded(self) -> None:
+        # 先恢复幽影 hold 再启动调度循环：重启后不能立刻抛竿
+        try:
+            self._restore_shade_holds()
+        except Exception as e:  # noqa: BLE001
+            logger.exception(f"[fishing] 恢复幽影 hold 失败: {type(e).__name__}: {e}")
+        try:
+            self.reset_weave_state_on_startup()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[fishing] 重置编织启动状态失败: {type(e).__name__}: {e}")
+        try:
+            self.reset_starhole_state_on_startup()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[fishing] 重置星孔启动状态失败: {type(e).__name__}: {e}")
+        self._ensure_loop()
+
+        # 用历史献祭记录回填钓鱼群清单：升级后 /祭品 立即可在旧群使用
+        try:
+            self._seed_fishing_groups()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[fishing] 回填钓鱼群失败: {type(e).__name__}: {e}")
+
+        # OCR 线程数按配置生效（弱设备调小，避免识别时整机卡顿）
+        try:
+            from . import ocr
+
+            ocr.set_threads(int(self._get("ocr_threads", 2)))
+            ocr.set_parallel(int(self._get("ocr_parallel", 2) or 2))
+        except Exception:  # noqa: BLE001
+            pass
+
+        await self._start_webui()
+        from .cloud_update import CloudUpdater, ROOT, atomic_json
+
+        if (ROOT / "web" / "pc-core").is_file() or os.getenv("FISH_CLOUD_ANDROID"):
+            self.cloud_updater = CloudUpdater(self)
+            self.cloud_updater.worker = asyncio.create_task(self.cloud_updater.periodic())
+        nonce = os.getenv("FISH_CLOUD_HEALTH_NONCE")
+        if nonce and (not self.webui_enable or self._web_runner is not None):
+            health = ROOT / "data" / "cloud-update" / "health.json"
+            health.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json(health, {"version": self.VERSION, "nonce": nonce, "pid": os.getpid()})
+
+        uins = self._all_uins()
+        logger.info(f"[fishing] 参与调度的账号: {', '.join(uins)}")
+        self._log_effective_config(uins)
+        if len(uins) > 1:
+            self._save_state()
+
+        if uins:
+            asyncio.create_task(self._bootstrap())
+
+    def _log_effective_config(self, uins: list[str]) -> None:
+        """启动时把每个账号的生效配置写进日志，避免“面板开了但引擎没开”。"""
+        for uin in uins:
+            token = self._UIN.set(uin)
+            try:
+                diag(
+                    "cfg.effective",
+                    "INFO",
+                    uin=uin,
+                    enabled=self.enabled,
+                    dry_run=self.dry_run,
+                    group_a=self.group_a,
+                    group_b=self.group_b,
+                    game_bot=self.game_bot,
+                    mode=self.fishing_mode(),
+                    offering_record=self._get("offering_record", True),
+                    offering_auto_reply=self._get("offering_auto_reply", True),
+                    skip_shade=self.offering_skip_shade,
+                    skip_src=self._acc_source_for(uin, "offering_skip_shade"),
+                    console_level=self._get("log_level", "INFO"),
+                )
+            finally:
+                self._UIN.reset(token)
+
+    async def on_unloaded(self) -> None:
+        if self.cloud_updater is not None:
+            await self.cloud_updater.close()
+        if self._task and not self._task.done():
+            self._task.cancel()
+            logger.info("[fishing] 调度循环已停止")
+        self._task = None
+        self._flush_state()
+        book = self._offering_book_obj
+        if book is not None:
+            try:
+                book.flush()
+            except Exception:  # noqa: BLE001
+                pass
+        await self._stop_webui()
+
+    async def _start_webui(self) -> None:
+        if not self.webui_enable:
+            logger.info("[fishing] 控制台已禁用（webui_enable=false）")
+            return
+        from aiohttp import web
+
+        from . import webui
+
+        last_exc: Exception | None = None
+        for attempt in range(20):
+            runner = web.AppRunner(webui.build_app(self))
+            try:
+                await runner.setup()
+                site = web.TCPSite(runner, self.webui_host, self.webui_port)
+                await site.start()
+                self._web_runner = runner
+                logger.info(
+                    f"[fishing] 控制台已启动: http://{self.webui_host}:{self.webui_port}/"
+                )
+                return
+            except Exception as e:  # noqa: BLE001
+                last_exc = e
+                try:
+                    await runner.cleanup()
+                except Exception:  # noqa: BLE001
+                    pass
+                if attempt < 19:
+                    # 自重启时旧进程端口可能还没释放：短重试
+                    await asyncio.sleep(0.5)
+        logger.error(f"[fishing] 控制台启动失败（端口被占用？）: {last_exc}")
+
+    async def _stop_webui(self) -> None:
+        runner = getattr(self, "_web_runner", None)
+        if runner is None:
+            return
+        try:
+            await runner.cleanup()
+        except Exception:  # noqa: BLE001
+            pass
+        self._bite_sending: set[str] = set()
+        self._web_runner = None
