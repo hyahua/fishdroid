@@ -35,9 +35,9 @@ class FakeReply:
 
 
 class ReleaseTests(unittest.IsolatedAsyncioTestCase):
-    async def test_redirect_drops_repository_credential(self):
+    async def test_public_release_redirect(self):
         calls = []
-        release = {"assets": [{"id": 42, "name": "asset", "state": "uploaded"}]}
+        release = {"tag_name": "v5.23.7"}
         target = "https://release-assets.githubusercontent.com/test-download"
 
         def get(url, **kwargs):
@@ -46,11 +46,38 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
                 return FakeReply(302, headers={"Location": target})
             return FakeReply(200, b"archive")
 
-        github = cloud_update.GitHubRelease("fixture")
+        github = cloud_update.GitHubRelease()
         self.assertEqual(await github.asset(SimpleNamespace(get=get), release, "asset", 7), b"archive")
-        self.assertIn("Authorization", calls[0][1]["headers"])
+        self.assertNotIn("headers", calls[0][1])
+        self.assertTrue(calls[0][0].endswith("/download/v5.23.7/asset"))
         self.assertNotIn("headers", calls[1][1])
         self.assertFalse(github.cdn_allowed("https://release-assets.githubusercontent.com.evil.test/package"))
+
+    async def test_latest_and_refresh_cooldown(self):
+        github = cloud_update.GitHubRelease()
+        def session(location):
+            return SimpleNamespace(get=lambda *a, **kw: FakeReply(302, headers={"Location": location}))
+        self.assertEqual(await github.latest(session(github.base + "/tag/v5.23.7")), {"tag_name": "v5.23.7"})
+        for invalid in ("https://example.org/tag/v1.0.0", github.base + "/tag/v1/other"):
+            with self.assertRaises(ValueError):
+                await github.latest(session(invalid))
+        from app.webui.cloud_update_api import handle_cloud_update
+        with tempfile.TemporaryDirectory() as temp:
+            plugin = SimpleNamespace(VERSION="5.23.7")
+            updater = plugin.cloud_updater = cloud_update.CloudUpdater(plugin, Path(temp))
+            updater._update = AsyncMock()
+            req = SimpleNamespace(app={"plugin": plugin}, method="POST", content_type="application/json",
+                                  headers={}, json=AsyncMock(return_value={"action": "refresh"}))
+            with patch("app.webui.cloud_update_api._check_token", return_value=True):
+                for elapsed, count in [(3599, 0), (3600, 1)]:
+                    updater.folder.mkdir(parents=True, exist_ok=True)
+                    cloud_update.atomic_json(updater.folder / "last-check.json", {"time": 5000 - elapsed})
+                    with patch("time.time", return_value=5000):
+                        await handle_cloud_update(req)
+                    self.assertEqual(updater._update.await_count, count)
+                req.json.return_value = {"action": "check"}
+                await handle_cloud_update(req)
+                self.assertEqual(updater._update.await_count, 2)
 
     async def test_invalid_manifest_platform_downgrade_and_size(self):
         version = "5.23.6"
@@ -90,10 +117,7 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
                                  _accounts={"a": {"phase": "wait_bite"}}, _bite_sending=set())
         with tempfile.TemporaryDirectory() as root:
             updater = cloud_update.CloudUpdater(plugin, Path(root))
-            self.assertFalse(updater.status()["enabled"])
-            updater.save(True, "test-fixture")
-            self.assertTrue(updater.status()["configured"])
-            self.assertNotIn("test-fixture", json.dumps(updater.status()))
+            self.assertEqual(updater.status()["state"], "idle")
             clock = iter((0, 0, 601))
             with patch("app.cloud_update.time.monotonic", side_effect=lambda: next(clock)), \
                     patch("app.cloud_update.asyncio.sleep", AsyncMock()):

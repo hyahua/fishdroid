@@ -140,11 +140,37 @@ def write_zip(destination: Path, entries: dict[str, bytes]) -> None:
 def cloud_release(app: dict[str, bytes], version: str, args) -> None:
     key = signing_key(args.key_file)
     android_version = f"{version}-android-external.1"
-    android_args = SimpleNamespace(key_file=args.key_file, env_stamp="fishdroid-v38", min_app=38)
+    android_args = SimpleNamespace(key_file=args.key_file, env_stamp="fishdroid-v38", min_app=39)
+    pc = windows_core(app)
+    shared = {
+        "app/casting.py",
+        "app/cloud_update.py",
+        "app/commands.py",
+        "app/components.py",
+        "app/config.py",
+        "app/console.py",
+        "app/daily_stats.py",
+        "app/item_catalog.py",
+        "app/item_policy.py",
+        "app/loop.py",
+        "app/main.py",
+        "app/ocr.py",
+        "app/ocr_bootstrap.py",
+        "app/profit.py",
+        "app/rare_effects.py",
+        "app/reel_words.py",
+        "app/send_text.py",
+        "app/snapshots.py",
+        "app/update-public.pub",
+        "app/webui/cloud_update_api.py",
+        "web/assets/update-check.js",
+        "web/cloud-update.html",
+    }
+    android = {"fish-new/" + n: pc[n] for n in sorted(shared)}
     packages = {
-        "pc": (f"fish-meow-core-{version}.zip", windows_core(app)),
+        "pc": (f"fish-meow-core-{version}.zip", pc),
         "android": (f"fishnew-hotfix-{android_version}.zip",
-                    sign_hotfix(android_files(app, None), android_version, android_args)),
+                    sign_hotfix(android, android_version, android_args)),
     }
     for _, entries in packages.values():
         audit(entries)
@@ -154,7 +180,7 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         write_zip(dest, contents)
         contents = dest.read_bytes()
         specs[platform] = {"name": name, "size": len(contents), "sha256": hashlib.sha256(contents).hexdigest()}
-    specs["android"].update(environment="fishdroid-v38", minAppVersionCode=38)
+    specs["android"].update(environment="fishdroid-v38", minAppVersionCode=39)
     signed = json.dumps({"schema": 1, "version": version, "assets": specs}, indent=2).encode("utf-8")
     (args.out / "update.json").write_bytes(signed)
     (args.out / "update.sig").write_bytes(signature(key, signed))

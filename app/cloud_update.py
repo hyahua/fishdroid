@@ -24,8 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_KEY = ROOT / "app" / "update-public.pub"
 REPOSITORY = "hyahua/fishdroid"
 MAX_PACKAGE = 80 * 1024 * 1024
-CHECK_INTERVAL = 6 * 3600
-RETRY_INTERVAL = 30 * 60
+CHECK_INTERVAL = 3600
 RELEASE_FILE = "update.json"
 RELEASE_SIGNATURE = "update.sig"
 ANDROID_ENV = "fishdroid-v38"
@@ -99,15 +98,18 @@ def select_package(data: bytes, platform: str, current: str, tag: str, android_a
 
 
 class GitHubRelease:
-    def __init__(self, token: str):
-        self.headers = {"Authorization": f"Bearer {token}", "X-GitHub-Api-Version": "2022-11-28"}
-        self.base = f"https://api.github.com/repos/{REPOSITORY}/releases"
+    base = f"https://github.com/{REPOSITORY}/releases"
 
     async def latest(self, session) -> dict:
-        async with session.get(self.base + "/latest", headers=self.headers, allow_redirects=False) as resp:
-            if resp.status != 200:
+        # The public release link works independently of the REST API quota.
+        async with session.get(self.base + "/latest", allow_redirects=False) as resp:
+            prefix = self.base + "/tag/v"
+            location = resp.headers.get("Location", "")
+            if resp.status != 302 or not location.startswith(prefix):
                 raise ValueError(f"GitHub Release 查询失败（HTTP {resp.status}）")
-            return json.loads(await self._read(resp, 1024 * 1024))
+            version = location[len(prefix):]
+            version_tuple(version)
+            return {"tag_name": "v" + version}
 
     @staticmethod
     async def _read(resp, limit: int) -> bytes:
@@ -128,12 +130,12 @@ class GitHubRelease:
                 })
 
     async def asset(self, session, release: dict, name: str, limit: int) -> bytes:
-        assets = [row["id"] for row in release["assets"] if row["name"] == name and row["state"] == "uploaded"]
-        if len(assets) != 1 or type(assets[0]) is not int or assets[0] < 1:
-            raise ValueError("Release 缺少唯一的更新附件")
-        location = f"{self.base}/assets/{assets[0]}"
-        headers = {**self.headers, "Accept": "application/octet-stream"}
-        async with session.get(location, headers=headers, allow_redirects=False) as resp:
+        tag = release["tag_name"]
+        if not tag.startswith("v") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+            raise ValueError("无效的更新地址")
+        version_tuple(tag[1:])
+        location = f"{self.base}/download/{tag}/{name}"
+        async with session.get(location, allow_redirects=False) as resp:
             if resp.status == 200:
                 return await self._read(resp, limit)
             redirect = resp.headers.get("Location", "")
@@ -150,56 +152,20 @@ class CloudUpdater:
         self.plugin = plugin
         self.root = root
         self.folder = root / "data" / "cloud-update"
-        self.settings = self.folder / "settings.json"
         self.platform = "android" if os.getenv("FISH_CLOUD_ANDROID") else "pc"
         self.task = None
-        self.worker = None
+        self.offer = None
         self.state = "idle"
         self.detail = ""
         self.draining = False
         self.install_lock = asyncio.Lock()
 
-    def token(self) -> str:
-        return os.getenv("FISH_GITHUB_UPDATE_TOKEN", "") or read_json(self.settings).get("github_token", "")
-
-    def status(self) -> dict:
-        previous = read_json(self.folder / "result.json")
-        return {"platform": self.platform, "enabled": bool(read_json(self.settings).get("enabled")),
-                "configured": bool(self.token()), "state": self.state, "detail": self.detail,
-                "current": self.plugin.VERSION, "last_result": previous}
-
-    def save(self, enabled: bool, token: str | None) -> None:
-        old = read_json(self.settings)
-        if token is not None:
-            old["github_token"] = token
-        old["enabled"] = enabled
-        self.folder.mkdir(parents=True, exist_ok=True)
-        atomic_json(self.settings, old)
-        if not enabled and self.task and not self.task.done() and self.state != "installing":
-            self.task.cancel()
-
-    def check(self, *, install: bool = False) -> bool:
-        if self.task and not self.task.done():
-            return False
-        if getattr(self.plugin, "_restart_requested", False) or self.install_lock.locked():
-            return False
-        if not self.token():
-            self.state, self.detail = "idle", "请先配置 GitHub 只读凭据"
-            return False
-        self.task = asyncio.create_task(self._update(install))
-        return True
-
-    async def periodic(self) -> None:
-        last_check = None
-        while True:
-            wait = RETRY_INTERVAL if self.state in {"failed", "deferred"} else CHECK_INTERVAL
-            due = last_check is None or time.monotonic() - last_check >= wait
-            if due and self.status()["enabled"] and self.check(install=True):
-                last_check = time.monotonic()
-            await asyncio.sleep(10)
+    def status(self):
+        return {"platform":self.platform,"current":self.plugin.VERSION,"state":self.state,
+                "detail":self.detail,"last_result":read_json(self.folder / "result.json")}
 
     async def close(self) -> None:
-        for job in (self.worker, self.task):
+        for job in (self.task,):
             if job and job is not asyncio.current_task() and not job.done():
                 job.cancel()
                 await asyncio.gather(job, return_exceptions=True)
@@ -225,7 +191,7 @@ class CloudUpdater:
     async def _update(self, install: bool) -> None:
         self.state, self.detail = "checking", "正在检查 GitHub Releases"
         try:
-            release_client = GitHubRelease(self.token())
+            release_client = GitHubRelease()
             timeout = aiohttp.ClientTimeout(total=120, connect=15, sock_read=25)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 release = await release_client.latest(session)
@@ -237,7 +203,10 @@ class CloudUpdater:
                 if spec is None:
                     self.state, self.detail = "current", "当前已是最新版"
                     return
+                if install and spec != self.offer:
+                    raise ValueError("发布内容已变化，请重新检测并确认")
                 if not install:
+                    self.offer = spec
                     self.state, self.detail = "available", spec["version"]
                     return
                 failed = read_json(self.folder / "result.json")

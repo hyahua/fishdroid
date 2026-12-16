@@ -239,6 +239,9 @@ async def handle_static(request: web.Request) -> web.StreamResponse:
     ctype, _ = mimetypes.guess_type(str(p))
     if p.suffix.lower() in (".js", ".mjs"):
         ctype = "text/javascript"
+    if p.name.lower() == "index.html":
+        html = p.read_text(encoding="utf-8-sig")
+        return web.Response(text=html + '<script defer src="/assets/update-check.js?v=1"></script>', content_type="text/html", headers={"Cache-Control": "no-cache"})
     resp = web.FileResponse(p)
     if ctype:
         resp.content_type = ctype

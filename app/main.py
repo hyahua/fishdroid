@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import os
+import contextvars
 from typing import Any
 
 from .config import ConfigMixin, JsonConfig
@@ -24,7 +24,7 @@ from .sender import SenderMixin
 from .state import StateMixin
 from .rare_effects import RareEffectsMixin
 
-VERSION = "5.23.6"
+VERSION = "5.23.7"
 
 
 class Main(RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
@@ -108,15 +108,12 @@ class Main(RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, M
         except Exception:  # noqa: BLE001
             pass
 
-        await self._start_webui()
         from .cloud_update import CloudUpdater, ROOT, atomic_json
-
-        if (ROOT / "web" / "pc-core").is_file() or os.getenv("FISH_CLOUD_ANDROID"):
-            self.cloud_updater = CloudUpdater(self)
-            self.cloud_updater.worker = asyncio.create_task(self.cloud_updater.periodic())
-        nonce = os.getenv("FISH_CLOUD_HEALTH_NONCE")
+        self.cloud_updater = CloudUpdater(self)
+        await self._start_webui()
+        nonce = os.environ.get("FISH_CLOUD_HEALTH_NONCE")
         if nonce and (not self.webui_enable or self._web_runner is not None):
-            health = ROOT / "data" / "cloud-update" / "health.json"
+            health = ROOT / "data/cloud-update/health.json"
             health.parent.mkdir(parents=True, exist_ok=True)
             atomic_json(health, {"version": self.VERSION, "nonce": nonce, "pid": os.getpid()})
 
@@ -154,7 +151,7 @@ class Main(RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, M
                 self._UIN.reset(token)
 
     async def on_unloaded(self) -> None:
-        if self.cloud_updater is not None:
+        if self.cloud_updater:
             await self.cloud_updater.close()
         if self._task and not self._task.done():
             self._task.cancel()

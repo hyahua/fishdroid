@@ -55,7 +55,7 @@ fetch("/api/status", { headers })
 
 ZIP 根目录可带 `launcher.json`，用于控制启动器配色与圆角。可参考 `custom-ui/hyperos58/launcher.json` 中的 `name`、`bg`、`card`、`ink`、`accent` 和 `cardRadius`。Web CSS 在 PC 和安卓浏览器均可使用，启动器外观字段由安卓读取。
 
-云端更新入口为 `/update`，GitHub 凭据只在更新设置中由操作者输入。自定义主题调用本机 API 时通过 `X-Token` 发送 WebUI 令牌。演示数据应使用合成账号和群号，示例中令牌留空。
+云端更新入口为 `/update`，客户端匿名访问 GitHub。控制台会为导入的主题加载 `/assets/update-check.js`，在入口页放置 `<button type="button" data-fish-update>检测更新</button>` 即可接入。刷新自动检测有一小时冷却，手动检测不受限制。仅在弹窗确认后下载，收竿后安装。自定义主题调用本机 API 时通过 `X-Token` 发送 WebUI 令牌。演示数据应使用合成账号和群号，示例中令牌留空。
 
 ## 发布前验证
 

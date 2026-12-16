@@ -537,9 +537,8 @@ class LoopMixin:
             return
 
         updater = getattr(self, "cloud_updater", None)
-        if updater is not None and updater.draining:
+        if updater and updater.draining:
             return
-
         # 5) 抛竿：到点 + 体力够 才发
         if self._state.get("phase") not in (PHASE_IDLE, PHASE_COOLDOWN):
             return

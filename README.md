@@ -4,7 +4,7 @@ Windows 和 Android 共用 `app/` 中的 Python 钓鱼引擎、账号状态、�
 
 ## 运行 Windows 版
 
-使用 Python 3.12 安装 `requirements.txt`，再运行 `python -m app.run`。解压 PC core 包后也可以双击 `start.bat`。默认控制台监听本机 6190 端口。在「账号 → 添加账号」生成连接参数，然后从外部 OneBot 11 客户端连接该账号的反向 WebSocket。
+使用 Python 3.12 安装 `requirements.txt`，再运行 `python -m app.run`。解压 PC core 包后也可以双击 `start.bat`。默认控制台监听本机 6190 端口。本仓库的 PC core 是协议无关的共享核心开发包，不包含完整 PC 版的账号与协议适配层。PC 完整发行版须从本地部署覆盖层构建，以保留现有账号接入和协议能力。
 
 从旧 PC 安装迁移时，建议先用独立目录启动并配置外部协议客户端。账号与状态文件仍采用 `config/` 和 `data/` 下的原格式。旧版导入的自定义 UI 会在首次启动时迁入 `data/custom-ui/`。
 
@@ -17,7 +17,7 @@ python tools/build_release.py android --env-stamp <环境版本> --min-app <App�
 python tools/build_release.py cloud --key-file <本机签名私钥> --out dist/<版本>
 ```
 
-PC core 和 Android 热更包都从当前 `app/` 取文件，输出到 `dist/`，并生成对应的 SHA-256 校验文件。Android 热更针对已有 APK，签名必须与目标 APK 内置的证书匹配。使用 `--local-overlay` 可以从仓库外提供已有安装依赖的启动、账号接入和界面文件。覆盖层只在本机构建时读取，且不能替换钓鱼逻辑。
+PC core 和 Android 热更包都从当前 `app/` 取共享钓鱼逻辑，输出到 `dist/`，并生成 SHA-256 校验文件。Android 热更针对已有 APK，签名必须与目标 APK 内置的证书匹配。使用 `--local-overlay` 可以从仓库外提供平台启动、账号接入、协议适配和界面文件。平台连接组件、账号配置、签名材料和运行时不上传到公开仓库。
 
 验证两份归档、共享核心及 Android 签名：
 
@@ -29,9 +29,9 @@ python tools/verify_release.py <PC核心包> <Android热更包> --certificate <�
 
 ## GitHub 云端更新
 
-- Windows 首次手动安装支持云端更新的 core，并使用本次 `requirements.txt` 安装依赖。安卓先覆盖安装原签名的 v38 启动器。
-- 启动钓鱼服务后打开「云端更新」，为当前设备配置只读的 GitHub 凭据。Windows 也可通过进程环境变量 `FISH_GITHUB_UPDATE_TOKEN` 提供凭据。控制台不会返回保存的凭据。
-- 选中「收竿后自动安装」后，运行中的服务会定期检查 GitHub。留空时可以主动检查或点击「下载并安装」。安装会等现有竿结束，更新失败时启动上一版。
-- 在本机执行 `cloud` 构建后，在私有仓库创建 `v<引擎版本>` 的稳定 Release。上传 PC ZIP、安卓通用 ZIP、`update.json` 和 `update.sig`。两个平台使用同一清单，各自下载对应包。供签名使用的密钥、带本地覆盖层的兼容包和 APK 保存在本机。
+- Windows 完整版请使用保留本机接入组件的更新器。安卓需先安装原签名的 v39 或更高版本启动器。共享热更不能作为完整包手动导入。
+- 打开或刷新控制台时，每台设备每小时最多自动检测一次。点击「检测更新」可随时检查，也可访问 `/update`。客户端匿名访问 GitHub Releases，无需配置 GitHub 凭据。
+- 发现新版后，选择「立即更新」才会下载。校验通过后等待各账号收竿再安装并重启。选择「稍后」会保留当前版本。
+- 执行 `cloud` 构建后，创建 `v<引擎版本>` 的稳定 Release，上传 PC ZIP、安卓共享 ZIP、`update.json` 和 `update.sig`。签名私钥、本地覆盖层、完整安装包只保存在本机。
 
 自定义界面的接口、导入示例和兼容规则见 [自定义 UI 指南](docs/自定义UI开发指南.md)。

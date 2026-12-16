@@ -25,21 +25,38 @@ async def handle_cloud_update(request: web.Request) -> web.Response:
     if origin and origin != f"{request.scheme}://{request.host}":
         raise web.HTTPForbidden()
     try:
-        command = await request.json()
-        action = command["action"]
-        if action == "settings":
-            enabled = command["enabled"]
-            token = command.get("github_token")
-            if type(enabled) is not bool or (token is not None and
-                    (not isinstance(token, str) or len(token) > 256 or any(ch.isspace() for ch in token))):
-                raise ValueError
-            updater.save(enabled, token)
-        elif action in {"check", "install"}:
-            if updater.install_lock.locked():
-                return web.json_response({"error": "正在手动导入更新包"}, status=409)
-            updater.check(install=action == "install")
-        else:
+        body = await request.json()
+        action = body["action"]
+        if action not in ("refresh", "check", "install"):
             raise ValueError
-    except (KeyError, TypeError, ValueError):
-        return web.json_response({"error": "更新设置无效"}, status=400)
-    return web.json_response(updater.status(), headers={"Cache-Control": "no-store"})
+    except (ValueError, KeyError, TypeError):
+        raise web.HTTPBadRequest()
+    import asyncio
+    if updater.install_lock.locked() or getattr(plugin, "_restart_requested", False):
+        return web.json_response({"error":"正在更新，请稍后再试"}, status=409)
+    busy = updater.task and not updater.task.done()
+    if action == "install":
+        if (busy or updater.state != "available" or not updater.offer
+                or body.get("version") != updater.offer["version"]
+                or body.get("confirmed") is not True):
+            return web.json_response({"error":"版本已变化，请重新检测"}, status=409)
+        updater.task = asyncio.create_task(updater._update(True))
+        return web.json_response({"state":"installing"})
+    if busy:
+        if action == "refresh" or updater.state != "checking":
+            return web.json_response({"skipped":True, "state":updater.state})
+    else:
+        now = __import__("time").time()
+        from ..cloud_update import read_json, atomic_json, CHECK_INTERVAL
+        stamp = updater.folder / "last-check.json"
+        previous = read_json(stamp).get("time")
+        if (action == "refresh" and isinstance(previous, (int, float))
+                and 0 <= now - previous < CHECK_INTERVAL):
+            return web.json_response({"skipped":True})
+        updater.folder.mkdir(parents=True, exist_ok=True)
+        atomic_json(stamp, {"time":now})
+        updater.offer = None
+        updater.state = "checking"
+        updater.task = asyncio.create_task(updater._update(False))
+    await asyncio.shield(updater.task)
+    return web.json_response(updater.status(), headers={"Cache-Control":"no-store"})
