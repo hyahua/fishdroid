@@ -168,6 +168,18 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
     }
     pc["web/assets/item-list-5238.js"] = pc["web/assets/item-list.js"]
     shared.add("web/assets/item-list-5238.js")
+    # Older installers overlay local offering.py after extraction. Load the signed
+    # engine under a release-specific name so the previous copy cannot shadow it.
+    module = "offering_" + version.replace(".", "_")
+    path = f"app/{module}.py"
+    pc[path] = pc["app/offering.py"]
+    shared.add(path)
+    original = b"from .offering import OfferingMixin"
+    if pc["app/main.py"].count(original) != 1:
+        raise ValueError("Unexpected offering import")
+    pc["app/main.py"] = pc["app/main.py"].replace(
+        original, f"from .{module} import OfferingMixin".encode()
+    )
     android = {"fish-new/" + n: pc[n] for n in sorted(shared)}
     packages = {
         "pc": (f"fish-meow-core-{version}.zip", pc),

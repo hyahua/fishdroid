@@ -25,7 +25,7 @@ from .sender import SenderMixin
 from .state import StateMixin
 from .rare_effects import RareEffectsMixin
 
-VERSION = "5.23.8"
+VERSION = "5.23.9"
 
 
 class Main(CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,

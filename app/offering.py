@@ -302,7 +302,7 @@ def clean_answer(text: str) -> str:
 
 
 CONTROL_ANSWER_PREFIXES = (
-    "抛竿", "收竿", "签到", "背包", "钓鱼记录", "护符",
+    "收竿", "签到", "背包", "钓鱼记录", "护符",
     "升级鱼塘", "升级", "使用", "丢弃", "分解", "发送",
     "装备", "卸下", "购买", "出售", "强化", "兑换", "领取",
     "/", "／",
@@ -314,11 +314,19 @@ def is_control_answer(text: str) -> bool:
     value = clean_answer(text)
     if not value:
         return False
+    if re.match(r"^抛竿(?:$|[\s0-9])", value):
+        return True
     if value.startswith(CONTROL_ANSWER_PREFIXES):
         return True
     if re.fullmatch(r"使用\s*\d+.*", value):
         return True
     return False
+
+
+def rankable_answer(raw: str, record: dict[str, Any]) -> bool:
+    if clean_answer(raw) == "抛竿":
+        return record.get("cast_offering") is True
+    return not is_control_answer(raw)
 
 
 def _repair_answer(raw: str, known_qqs: list[str]) -> str:
@@ -456,6 +464,8 @@ class OfferingBook:
         self, group_id: str, target: str, slot: dict[str, Any], now: float, tier: str
     ) -> dict[str, Any]:
         """提示后没有上供的结局记录（未响应 / 跳过）。"""
+        if slot.get("_weak"):
+            slot = dict(slot, answer=None, raw_answer=None, answer_kind="unknown")
         return {
             "date": self._today(now),
             "ts": now,
@@ -488,6 +498,11 @@ class OfferingBook:
                     "（未收到游戏消散消息，已记一笔，恢复发送）"
                 )
 
+    def note_prompt_alias(self, group_id: str, owner: str, variant: str, mid: str) -> None:
+        slot = self._pending.get((group_id, owner))
+        if slot and slot["variant"] == variant and 0 <= time.time() - slot["prompt_ts"] < 5:
+            slot["_ids"].add(mid)
+
     def has_pending_for(self, group_id: str, target: str) -> bool:
         """该群里是否有一条还没走完的献祭提示正等着 target 上供。
 
@@ -509,13 +524,14 @@ class OfferingBook:
         now = time.time() if now is None else now
         self._expire(now)
         slot = self._pending.get((str(group_id or ""), str(target or "")))
-        if not slot or slot.get("answer") is not None:
+        if not slot or slot.get("_confirmed"):
             return False
         ans = clean_answer(answer)
         if not ans or not answer_key(ans):
             return False
         slot["answer"] = ans
         slot["raw_answer"] = str(answer or "")
+        slot.pop("_weak", None)
         slot["_confirmed"] = True
         slot["answer_kind"] = kind if kind in ("at", "text", "none") else "unknown"
         slot["answer_ts"] = now
@@ -729,6 +745,7 @@ class OfferingBook:
         resolved: bool = False,
         prompt_id: str = "",
         reply_id: str = "",
+        local_sender: bool = False,
     ) -> str | None:
         """喂一条群消息。返回一句给日志用的说明（没有就返回 None）。
 
@@ -776,7 +793,14 @@ class OfferingBook:
                     target = "-"
                 prompt_text = prompt_full or clean_answer(text)
                 old = self._pending.get((group_id, target))
+                if (old and old.get("variant") == variant
+                        and 0 <= now - old["prompt_ts"] < 5
+                        and old["prompt"] == prompt_text[:160]):
+                    if prompt_id:
+                        old["_ids"].add(prompt_id)
+                    return None
                 slot = {
+                    "_ids": {prompt_id} if prompt_id else set(),
                     "variant": variant,
                     "variant_src": variant_src,
                     "prompt_ts": now,
@@ -820,6 +844,17 @@ class OfferingBook:
                 variant = (slot or {}).get("variant") or (
                     "shade" if settled["tier"] == "不可知" else "fire"
                 )
+                # Weak candidates require a targeted game settlement, never a generic stamina gain.
+                def accepted(candidate, owner):
+                    if not candidate or not candidate.get("_weak"):
+                        return candidate or {}
+                    if (owner in mentioned and not candidate.get("skipped")
+                            and 0 <= now - candidate["answer_ts"] <= 5
+                            and any(k in text for k in OFFERING_NARRATIVE)):
+                        return candidate
+                    return {}
+
+                answer_slot = accepted(slot, target)
                 rec = {
                     "date": self._today(now),
                     "ts": now,
@@ -827,16 +862,17 @@ class OfferingBook:
                     "uin": target,
                     "variant": variant,
                     "prompt": (slot or {}).get("prompt"),
-                    "answer": (slot or {}).get("answer"),
-                    "raw_answer": (slot or {}).get("raw_answer"),
-                    "answer_kind": (slot or {}).get("answer_kind") or "unknown",
+                    "answer": answer_slot.get("answer"),
+                    "raw_answer": answer_slot.get("raw_answer"),
+                    "answer_kind": answer_slot.get("answer_kind") or "unknown",
                     "stamina": settled["stamina"],
                     "spirit": settled["spirit"],
                     "karma": settled["karma"],
                     "item": settled["item"],
                     "tier": settled["tier"],
                     "_final_ts": now,
-                    "_prompt_id": (slot or {}).get("_prompt_id"),
+                    "_ids": (slot or {}).get("_ids", set()),
+                    "cast_offering": answer_slot.get("answer") == "抛竿",
                 }
                 # markdown/纯文字两份结算克隆：同一目标+同一数值 5 秒内只落一条，
                 # 避免第二份 answer=None 的记录污染统计。必须带上供奉词：同一玩家
@@ -845,9 +881,15 @@ class OfferingBook:
                     group_id, target, variant,
                     settled["stamina"], settled["spirit"], settled["karma"],
                     settled["tier"],
-                    self._sample_answer(slot or {})[1],
+                    self._sample_answer(answer_slot)[1],
                 )
                 seen = self._settlement_seen
+                if not slot and any(
+                    (r["group"], r["uin"], r["variant"], r["stamina"], r["spirit"],
+                     r["karma"], r["tier"]) == skey[:-1] and now - r["_final_ts"] < 5
+                    for r in reversed(self._buffer)
+                ):
+                    return "[献祭] 重复结算已忽略"
                 old = seen.get(skey)
                 # 同一玩家短时间两次献祭、数值刚好相同也要各记一条；
                 # 这里只挡同一瞬间重复投递的克隆消息。
@@ -866,6 +908,9 @@ class OfferingBook:
                     extra_rec = dict(rec)
                     extra_rec["uin"] = extra
                     extra_rec["prompt"] = (extra_slot or {}).get("prompt")
+                    extra_rec["_ids"] = (extra_slot or {}).get("_ids", set())
+                    extra_slot = accepted(extra_slot, extra)
+                    extra_rec["cast_offering"] = extra_slot.get("answer") == "抛竿"
                     extra_rec["answer"] = (extra_slot or {}).get("answer")
                     extra_rec["raw_answer"] = (extra_slot or {}).get("raw_answer")
                     extra_rec["answer_kind"] = (
@@ -925,21 +970,40 @@ class OfferingBook:
 
         # 不是游戏机器人：可能是某个人的供奉词（用含 @ 的完整文本）
         slot = self._pending.get((group_id, sender))
+        value = clean_answer(answer_text or text)
+        cast = value == "抛竿"
+        if not value or (is_control_answer(value) and not cast):
+            return None
+        weak = False
         if reply_id:
             # 同群同人明确引用原提示时，允许补全乱序到达的结算。
             for rec in reversed(self._buffer):
                 if (rec.get("group") == group_id and rec.get("uin") == sender
-                        and rec.get("_prompt_id") == reply_id and not rec.get("answer")
+                        and reply_id in rec.get("_ids", ()) and not rec.get("answer")
                         and now - rec["_final_ts"] <= self.AMEND_WINDOW):
                     raw = str(answer_text or text or "")
-                    rec.update(answer=clean_answer(raw), raw_answer=raw,
+                    rec.update(answer=value, raw_answer=raw, cast_offering=cast,
                                answer_kind=answer_kind or "unknown")
                     return "[献祭] 已按引用补全延迟回答"
-            candidate = slot or self._pending.get((group_id, "-"))
-            if not candidate or (candidate.get("_prompt_id") and candidate["_prompt_id"] != reply_id):
-                return None
-            if not candidate.get("_prompt_id"):
+            if not slot:
+                unknown = self._pending.get((group_id, "-"))
+                if not unknown or reply_id not in unknown["_ids"] or cast:
+                    return None
+                slot = self._pending.pop((group_id, "-"))
+                self._pending[(group_id, sender)] = slot
+            if reply_id not in slot["_ids"]:
+                # 协议副本的引用 ID 可能不同。已知属于其他提示的引用不能借用。
+                if (any(reply_id in s["_ids"] for s in self._pending.values())
+                        or any(reply_id in r.get("_ids", ()) for r in self._buffer)):
+                    return None
                 reply_id = ""
+                weak = True
+        if cast and not reply_id:
+            if local_sender or not slot:
+                return None
+            weak = True
+        if weak and (slot.get("skipped") or not 0 <= now - slot["prompt_ts"] <= 60):
+            return None
         if not slot:
             # 提示认不到目标时 pending 记在 "-" 上：本群只有一条就改挂到本人
             holders = [k for k in self._pending if k[0] == group_id and k[1] == "-"]
@@ -958,6 +1022,7 @@ class OfferingBook:
                 # 供奉词要按原样发回去；旧版 40 字截断会把长句截坏
                 slot["answer"] = ans
                 slot["raw_answer"] = raw_ans
+                slot["_weak"] = weak
                 slot["_confirmed"] = bool(reply_id)
                 slot["answer_kind"] = (
                     answer_kind if answer_kind in ("at", "text", "none", "face") else "unknown"
@@ -1095,7 +1160,7 @@ class OfferingBook:
                 continue
             if str(r.get("tier") or "") in ("跳过", "未响应"):
                 continue
-            if is_control_answer(raw):
+            if not rankable_answer(raw, r):
                 continue
             try:
                 value = int(val)
@@ -1236,7 +1301,7 @@ class OfferingBook:
                 continue
             if str(r.get("tier") or "") in ("跳过", "未响应"):
                 continue
-            if is_control_answer(raw):
+            if not rankable_answer(raw, r):
                 continue
             try:
                 value = int(val)
@@ -1495,7 +1560,7 @@ class OfferingBook:
                 continue
             if str(r.get("tier") or "") in ("跳过", "未响应"):
                 continue
-            if is_control_answer(raw):
+            if not rankable_answer(raw, r):
                 continue
             try:
                 value = int(val)
@@ -1572,9 +1637,7 @@ class OfferingMixin:
         """懒加载献祭记录器（数据落在 data/ 下，跨重启保留）。"""
         book = self._offering_book_obj
         if book is None:
-            from . import offering as offering_mod
-
-            book = offering_mod.OfferingBook(
+            book = OfferingBook(
                 DATA_ROOT,
                 keep_days=int(self._get("offering_keep_days", 30) or 30),
                 enabled=bool(self._get("offering_record", True)),
@@ -2584,6 +2647,10 @@ class OfferingMixin:
         # claim 一次，既避免 10 次 hold.extend，也避免同一次献祭写 10 条记录。
         # 注意：claim 只挡同一群的重复投递，不按账号/群隔离献祭记录。
         target_key = ",".join(sorted(record_targets)) if record_targets else "-"
+        # 跨账号的副本在下方去重之前登记引用别名，不重建提示或延长暂停。
+        if is_bot and variant and mid and mid not in ("0", "-1") and self._offering_book_obj:
+            for owner in record_targets:
+                self._offering_book_obj.note_prompt_alias(group_id, owner, variant, mid)
         observe_claim = f"observe:{group_id}:{sender}:{target_key}:{self._event_fingerprint(event, text, target_key)}"
         if not self._claim_event(
             observe_claim, ttl=5.0,
@@ -2620,9 +2687,8 @@ class OfferingMixin:
                     return
             except Exception:  # noqa: BLE001
                 pass
-            # 本地/远端玩家的自动抛竿、收竿、升级鱼塘等控制指令，
-            # 都不能当作供奉词（否则会污染最优词统计）。
-            if self._looks_like_control_command(clean_answer(full or text)):
+            # “抛竿”交给记录器结合玩家归属、引用及结算判断。
+            if self._looks_like_control_command(full or text) and clean_answer(full or text) != "抛竿":
                 local_sender = sender in self._local_uins()
                 diag("offer.skip", "INFO", reason="control_command",
                      scope="local" if local_sender else "remote",
@@ -2675,6 +2741,7 @@ class OfferingMixin:
             resolved=is_bot,
             prompt_id=mid if is_bot else "",
             reply_id=reply_id,
+            local_sender=not is_bot and sender in self._local_uins(),
         )
         if note and not is_bot:
             # 仅记录空白和不可见字符的位置，不把消息正文再复制到诊断字段。
@@ -3367,7 +3434,11 @@ class OfferingMixin:
         # 的 hub，避免「A 的提示由 B 上供」导致游戏不结算、pending 越积越多。
         send_uin = target if target in local else None
         try:
-            ok = await self._send_chain(group_id, chain, uin=send_uin, ack=True)
+            # Older desktop senders have no ack parameter. Never retry a send on TypeError.
+            from inspect import signature
+            from .sender import SenderMixin
+            options = {"ack": True} if "ack" in signature(SenderMixin._send_chain).parameters else {}
+            ok = await self._send_chain(group_id, chain, uin=send_uin, **options)
             if not ok:
                 self._log_event_for(
                     target,
