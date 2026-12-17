@@ -407,12 +407,6 @@
     "default": "",
     "hint": "留空=所有账号共用全局配置。JSON 例：{\"小号QQ\": {\"group_a\":\"群号\",\"group_b\":\"群号\",\"game_bot_qq\":\"机器人QQ\",\"stamina_cost\":15,\"stamina_regen_seconds\":360,\"stamina_max\":86,\"karma_cap\":1000,\"spirit_cap\":1000,\"pond_upgrade_enable\":false,\"pond_upgrade_amount\":2000,\"enabled\":true,\"dry_run\":false}}；键 \"*\" 表示所有账号的默认覆盖。"
   },
-  "export_format": {
-    "description": "日志导出格式",
-    "type": "string",
-    "default": "zip",
-    "hint": "zip（默认，打包成压缩包）或 log（纯文本）。"
-  },
   "bait_cast_timeout": {
     "description": "饵空后等多久再抛竿（秒）",
     "type": "float",
@@ -630,11 +624,6 @@
     "type": "int",
     "default": 2048
   },
-  "disk_cleanup_target_mb": {
-    "description": "清理目标可用空间（MB）",
-    "type": "int",
-    "default": 4096
-  },
   "disk_cleanup_interval_minutes": {
     "description": "存储清理检查间隔（分钟）",
     "type": "int",
@@ -672,12 +661,12 @@
     "description": "自动清理 QQ 内存/缓存",
     "type": "bool",
     "default": true,
-    "hint": "默认直接清空每个账号的 nt_qq/nt_data（图片/表情/视频/语音/日志等缓存）；不删 nt_qq/nt_db、nt_msg.db、登录态和配置。"
+    "hint": "默认按分类和保留时间清理媒体缓存；不删 nt_qq/nt_db、nt_msg.db、登录态和配置。"
   },
   "qq_media_cleanup_delete_nt_data": {
     "description": "直接删除整个 nt_data 文件夹",
     "type": "bool",
-    "default": true,
+    "default": false,
     "hint": "开启后不再按分类/保留天数筛选，直接把 <QQ数据根>/<QQ号>/nt_qq/nt_data 里的文件全部删除；聊天库 nt_db 不动。"
   },
   "qq_media_cleanup_keep_hours": {

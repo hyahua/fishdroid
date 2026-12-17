@@ -1626,11 +1626,21 @@ class OfferingBook:
 
     def format_summary(self, day: str | None = None, days: int | None = None) -> str:
         """先展示当天实测最高值，保险推荐单列，避免替换榜首。"""
-        day = day or self._today(time.time())
+        now = time.time()
+        if days is not None and not 1 <= days <= 30:
+            return "请输入 1 至 30 天，例如 /祭品 3"
+        if days:
+            dates = {self._today(now - i * 86400) for i in range(days)}
+            title = f"【近 {days} 天祭品】"
+        else:
+            day = day or self._today(now)
+            dates = {day}
+            title = ("【今日祭品】" + day[5:].replace("-", "/") if day == self._today(now)
+                     else f"【历史祭品】{day}")
         s = self.summary(day=day, days=days)
-        lines = [f"【今日祭品】{day[5:].replace('-', '/')}"]
+        lines = [title]
         if not s["total"]:
-            return lines[0] + "\n今天暂无记录"
+            return title + "\n暂无记录"
         counts = [f"{s['total']} 次"]
         if s["groups"]:
             counts.insert(0, f"{s['groups']} 群")
@@ -1652,7 +1662,7 @@ class OfferingBook:
                 lines.append(f"保险推荐 {pick['max']:+d}{unit}  {self._display_answer(pick)}")
 
         show("🔥 火精灵", "体力", s["answers"])
-        shade = [r for r in self._read_records() if r.get("date") == day and r.get("variant") == "shade"]
+        shade = [r for r in self._read_records() if r.get("date") in dates and r.get("variant") == "shade"]
         show("🌙 幽影", "灵视", self._answer_table(shade, variant="shade", metric="spirit"))
         if s["answer_missing"]:
             lines.extend(["", f"其中 {s['answer_missing']} 条无供奉词，未参与排名"])
@@ -2804,10 +2814,10 @@ class OfferingMixin:
                 else:
                     diag("offer.observe", "INFO", uin="-", role=label, note=note, **fields)
 
-    def _stats_text(self) -> str:
+    def _stats_text(self, days=None) -> str:
         """今天的献祭统计文本。"""
         try:
-            return self._offering_book().format_summary()
+            return self._offering_book().format_summary(days=days)
         except Exception as e:  # noqa: BLE001
             logger.error(f"[{PLUGIN_NAME}] 献祭统计生成失败: {type(e).__name__}: {e}")
             return f"献祭统计读取失败：{type(e).__name__}"
@@ -2936,6 +2946,12 @@ class OfferingMixin:
         key = (self._current_uin(), group_id)
         # 同一群消息会被多个账号各收到一份；按群去重，只回一条
         if all(gid != group_id for _, gid in self._stats_queue):
+            from .receiver_527 import INCOMING
+            event = INCOMING.get()
+            match = re.fullmatch(r"[/／](?:祭品|献祭)\s+(.+)", self._normalize_event_text(event, event.message_str or "")) if event else None
+            if match:
+                arg = match.group(1).strip()
+                self._stats_days[key] = int(arg) if re.fullmatch(r"[0-9]{1,2}", arg) else 0
             self._stats_queue.append(key)
         if self._stats_ready(group_id):
             await self._flush_stats()
@@ -2954,6 +2970,7 @@ class OfferingMixin:
             try:
                 if not self._offering_stats_allowed():
                     try:
+                        self._stats_days.pop(item, None)
                         self._stats_queue.remove(item)
                     except ValueError:
                         pass
@@ -2968,10 +2985,10 @@ class OfferingMixin:
                     self._stats_queue.remove(item)
                 except ValueError:
                     pass
-                text = self._stats_text()
+                text = self._stats_text(self._stats_days.pop(item, None))
                 ok = await self._send(gid, text, with_at=False, label="【祭品统计】", reason="stats")
                 self._log_event(
-                    f"[祭品] 今日统计已发到群{gid}" if ok else f"[祭品] 统计发送失败 -> 群{gid}"
+                    f"[祭品] 统计已发到群{gid}" if ok else f"[祭品] 统计发送失败 -> 群{gid}"
                 )
                 return ok
             finally:

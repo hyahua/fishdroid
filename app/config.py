@@ -46,11 +46,15 @@ def load_json(path: str | Path, default: dict[str, Any] | None = None) -> JsonCo
     return JsonConfig(p, data)
 
 
+# 旧安装包仍可能携带默认开启整目录清理的 schema。
+CLEANUP_OPT_IN = {"qq_media_cleanup_delete_nt_data", "purge_qq_history"}
+
+
 def schema_defaults(schema_path: str | Path) -> dict[str, Any]:
     """从 _conf_schema.json 取每个键的默认值。"""
     schema = json.loads(Path(schema_path).read_text(encoding="utf-8-sig"))
     return {
-        key: meta.get("default")
+        key: False if key in CLEANUP_OPT_IN else meta.get("default")
         for key, meta in schema.items()
         if isinstance(meta, dict)
     }
@@ -133,6 +137,8 @@ class ConfigMixin:
                 logger.exception("[献祭] 阈值迁移保存失败，下次启动重试")
 
     def _get(self, key: str, default: Any) -> Any:
+        if key in CLEANUP_OPT_IN:
+            return bool(self.conf and self.conf.get(key) is True)
         if self.conf is None:
             return default
         try:
@@ -526,18 +532,11 @@ class ConfigMixin:
     # -------------------------------------------------- 名单类
 
     def _blacklist(self) -> set[str]:
-        """用户禁用道具清单（禁用清单的唯一来源）。容忍数组形态的手工编辑。"""
-        raw = self._get("item_blacklist", "67")
-        if isinstance(raw, (list, tuple)):
-            parts = [str(p) for p in raw]
-        else:
-            parts = str(raw).split(",")
-        return {p.strip() for p in parts if p.strip()}
-
-    def _discard_ids(self) -> set[str]:
-        """自定义自动丢弃的道具 ID（逗号分隔）。"""
-        raw = str(self._get("discard_ids", "") or "")
-        return {p.strip() for p in raw.split(",") if p.strip()}
+        """旧启动器仍调用此方法，展示当前全局道具策略。"""
+        from .item_policy import get_item_policy
+        from .item_catalog import CATALOG
+        store = get_item_policy(self)
+        return {str(i) for i in CATALOG if store.mode("", i) == "off"}
 
     def _signin_times(self) -> list:
         from datetime import datetime as _dt

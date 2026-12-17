@@ -28,22 +28,12 @@ class ConsoleMixin:
         extra = self._global_admin_ids() | self._admin_qq_for(uin)
         return sender in extra
 
-    def _coerce(self, key: str, raw: str):
-        """按现有值的类型转换输入，避免把 int 存成字符串。"""
-        cur = self._get(key, None)
-        if isinstance(cur, bool):
-            return raw.strip().lower() in ("1", "true", "on", "yes", "是")
-        if isinstance(cur, int) and not isinstance(cur, bool):
-            try:
-                return int(raw)
-            except ValueError:
-                return raw
-        if isinstance(cur, float):
-            try:
-                return float(raw)
-            except ValueError:
-                return raw
-        return raw
+    # 仅允许群内管理普通数值。账号、协议、文件路径及凭据只能在控制台维护。
+    CONSOLE_LIMITS = {
+        "max_casts": (0, 1000000), "stamina_cost": (1, 10000),
+        "stamina_regen_seconds": (1, 86400), "bag_refresh_seconds": (30, 86400),
+        "cast_interval_seconds": (1, 86400), "offering_min_stamina": (0, 10000),
+    }
 
     def _status_text(self) -> str:
         s = self._state
@@ -72,9 +62,13 @@ class ConsoleMixin:
         if sub == "off":
             self._set("enabled", False)
             return "总开关已关闭"
-        if sub == "dry":
-            self._set("dry_run", not self.dry_run)
-            return f"干跑 = {self.dry_run}"
+        if sub == "dry" or sub.startswith("dry "):
+            arg = sub[3:].strip().lower()
+            if arg not in ("on", "off", "开", "关"):
+                return "干跑默认值请用 /fish dry on 或 /fish dry off，账号覆盖优先"
+            flag = arg in ("on", "开")
+            self._set("dry_run", flag)
+            return f"全局干跑 = {flag}，当前账号干跑 = {self.dry_run}"
         if sub == "cast":
             ok = await self.cmd_cast(reason="manual.console.cast")
             return "已发抛竿" if ok else "抛竿没发出去（看日志）"
@@ -102,33 +96,36 @@ class ConsoleMixin:
 
         # 献祭统计：/fish 献祭 / /fish 献祭 3 / /fish 献祭 2026-10-25
         # /fish 是管理员最高指令，不受账号 offering_stats_enabled 开关限制
-        if sub.startswith("献祭") or sub in ("offering", "offer"):
+        command = sub.split(maxsplit=1)
+        if command and command[0] in ("献祭", "offering", "offer"):
             book = self._offering_book()
-            arg = sub[2:].strip() if sub.startswith("献祭") else ""
+            arg = command[1] if len(command) > 1 else ""
             try:
                 if not arg:
                     return book.format_summary()
-                if arg.isdigit():
+                if re.fullmatch(r"[0-9]{1,2}", arg):
                     return book.format_summary(days=int(arg))
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", arg):
+                    return "请输入 1 至 30 天或 YYYY-MM-DD 日期"
+                datetime.strptime(arg, "%Y-%m-%d")
                 return book.format_summary(day=arg)
+            except ValueError:
+                return "请检查日期是否有效"
             except Exception as e:  # noqa: BLE001
                 return f"统计失败：{type(e).__name__}: {e}"
 
-        # 配置读写：绕开 WebUI，直接在群里改
-        if sub.startswith("set"):
-            body = sub[3:].strip()
-            parts = body.split(None, 1)
-            if len(parts) < 2:
-                return "用法：/fish set 键 值　例：/fish set max_casts 0"
-            key, raw = parts[0], parts[1].strip()
-            value = self._coerce(key, raw)
-            self._set(key, value)
-            self._log_event(f"[配置] {key} = {value!r}")
-            return f"{key} = {value!r}"
-        if sub.startswith("get"):
-            key = sub[3:].strip()
-            if not key:
-                return "用法：/fish get 键"
+        parts = sub.split()
+        if parts and parts[0] in ("get", "set"):
+            writing = parts[0] == "set"
+            if len(parts) != (3 if writing else 2) or parts[1] not in self.CONSOLE_LIMITS:
+                return "群内仅支持 /fish get 键 或 /fish set 键 整数，可用项：" + "、".join(self.CONSOLE_LIMITS)
+            key = parts[1]
+            if writing:
+                low, high = self.CONSOLE_LIMITS[key]
+                if not re.fullmatch(r"[0-9]{1,7}", parts[2]) or not low <= int(parts[2]) <= high:
+                    return f"请输入 {low} 至 {high} 的整数"
+                self._set(key, int(parts[2]))
+                self._log_event(f"[配置] {key} = {int(parts[2])}")
             return f"{key} = {self._get(key, None)!r}"
         if sub == "accounts":
             lines = []
@@ -149,13 +146,12 @@ class ConsoleMixin:
                 "enabled", "dry_run", "max_casts", "stamina_cost",
                 "stamina_regen_seconds",
                 "bag_refresh_seconds", "cast_interval_seconds",
-                "item_blacklist", "bait_ids",
             )
             return "\n".join(f"{k} = {self._get(k, None)!r}" for k in keys)
 
         return (
-            "用法：/fish status|on|off|dry|cast|reel|signin|clearhold|export|"
-            "config|get 键|set 键 值"
+            "用法：/fish status|on|off|dry on/off|cast|reel|signin|clearhold|export|"
+            "accounts|献祭 [天数或日期]|config|get 键|set 键 整数"
         )
 
     def export_logs(self) -> str | None:
@@ -180,7 +176,7 @@ class ConsoleMixin:
             out.append(f"# 平台：{sys.platform} / Python {sys.version.split()[0]}")
             out.append(f"# 根目录：{ROOT}")
             out.append(f"# 终端控制台级别：{self._get('log_level', 'INFO')}")
-            out.append("# 日志文件：始终 DEBUG（详细，包含每条消息/evt 诊断）")
+            out.append(f"# 日志文件级别：{self._get('log_file_level', 'DEBUG')}")
             out.append(
                 "# 注意：本文件包含 QQ 号、群号和消息文本；token/Authorization/URL 查询串已脱敏。"
             )
@@ -217,8 +213,7 @@ class ConsoleMixin:
             out.append("=== 全局配置 ===")
             global_keys = (
                 "max_casts", "cast_interval_seconds", "min_send_interval",
-                "bag_refresh_seconds", "item_blacklist", "auto_discard_transform",
-                "discard_ids", "auto_equip_bait", "bait_ids", "bait_retry_seconds",
+                "bag_refresh_seconds", "bait_retry_seconds",
                 "bait_cast_timeout", "signin_times", "offering_min_stamina",
                 "offering_record",
                 "offering_auto_reply", "offering_use_best", "offering_keep_days",
@@ -231,7 +226,6 @@ class ConsoleMixin:
                 "webui_enable", "webui_host", "webui_port",
                 "reel_library",
                 "custom_sentence_map",
-                "export_format",
             )
             for key in global_keys:
                 out.append(f"{key} = {self._get(key, None)!r}")
@@ -310,14 +304,14 @@ class ConsoleMixin:
 
             raw_messages = list(getattr(self, "_raw_messages", []) or [])
             if raw_messages:
-                out.append("=== 最近原始消息（脱敏，最近 100 条） ===")
+                out.append("=== 最近原始消息（最近 100 条） ===")
                 for msg in raw_messages[-100:]:
                     ts = datetime.fromtimestamp(float(msg.get("ts") or 0))
                     out.append(
                         f"[{ts:%m-%d %H:%M:%S}] uin={msg.get('uin')} "
                         f"gid={msg.get('gid')} sender={msg.get('sender')} "
                         f"mid={msg.get('mid')} at={msg.get('at_ids')} "
-                        f"text={redact(str(msg.get('text') or ''))[:300]}"
+                        f"text={redact(str(msg.get('text') or ''))}"
                     )
                 out.append("")
 
@@ -343,15 +337,12 @@ class ConsoleMixin:
             except Exception as e:  # noqa: BLE001
                 out.append(f"# 读取收益/献祭日志失败：{type(e).__name__}: {e}")
 
-            body = "\n".join(out)
-            fmt = str(self._get("export_format", "zip")).strip().lower()
-            if fmt in ("log", "txt", "text"):
-                path = folder / f"fishing_{stamp}.log"
-                path.write_text(body, encoding="utf-8")
-            else:
-                path = folder / f"fishing_{stamp}.zip"
-                with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-                    z.writestr(f"fishing_{stamp}.log", body)
+            body = redact("\n".join(out))
+            body = re.sub(r"(?im)(authorization\s*[:=]\s*)[^\r\n]+", r"\1***", body)
+            body = re.sub(r"""(?i)(\b(?:webui_token|access_token|token|password|passwd|cookie)\b["']?\s*[:=]\s*)("[^"\n]*"|'[^'\n]*'|[^\s,;]+)""", r"\1***", body)
+            path = folder / f"fishing_{stamp}.zip"
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr(f"fishing_{stamp}.log", body)
 
             logger.info(f"[{PLUGIN_NAME}] 日志已导出：{path}")
             return path

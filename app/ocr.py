@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import os
 import sys
 import threading
 import time
@@ -37,6 +38,25 @@ _INFLIGHT: dict[tuple[asyncio.AbstractEventLoop, str], asyncio.Task] = {}
 _CACHE: OrderedDict[str, tuple[str, list[dict[str, Any]]]] = OrderedDict()
 _CACHE_MAX = 8
 _LAST_USE = 0.0
+
+
+def limit_native_threads():
+    # ONNX thread limits do not control NumPy's BLAS thread pool.
+    for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[name] = "1"
+
+
+def commit_free_mb():
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            info = (ctypes.c_uint64 * 8)()
+            info[0] = ctypes.sizeof(info)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(info)):
+                return info[4] // 1048576
+        except (ImportError, OSError, AttributeError):
+            pass
+    return None
 
 
 def release_idle():
@@ -104,6 +124,8 @@ def _get_engine():
             from rapidocr_onnxruntime import RapidOCR
 
             options: dict[str, Any] = {"use_cls": False}
+            if memory_gate.get() and _OCR_THREADS == 1:
+                options["rec_batch_num"] = 1
             if _OCR_THREADS > 0:
                 options["intra_op_num_threads"] = _OCR_THREADS
                 options["inter_op_num_threads"] = 1
@@ -141,14 +163,19 @@ class DeferredImage(Exception):
 
 async def ensure_available(pip_index: str | None = None, auto_install: bool = True) -> bool:
     """确保 OCR 可用。缺依赖时自动安装（只试一次），失败也不抛异常。"""
-    global _ENSURE_TRIED
     gate = memory_gate.get()
     if gate:
-        await gate()
+        # Old platform adapters call ensure before they give us the image path.
+        # Defer initialization until after hashing and admission to the queue.
+        gate.options = (pip_index, auto_install)
+        return True
+    return await _initialize(pip_index, auto_install)
+
+
+async def _initialize(pip_index, auto_install):
+    global _ENSURE_TRIED
     engine = _ENGINE if _ENGINE is not None else await asyncio.to_thread(_get_engine)
     if engine is not None:
-        if gate:
-            await gate()
         return True
     if _ENSURE_TRIED or not auto_install:
         return False
@@ -166,8 +193,6 @@ async def ensure_available(pip_index: str | None = None, auto_install: bool = Tr
         logger.info(f"[fishing_auto] OCR 自举完成：{msg}")
     else:
         logger.error(f"[fishing_auto] OCR 自举失败：{msg}")
-    if gate:
-        await gate()
     return await asyncio.to_thread(_get_engine) is not None
 
 
@@ -213,32 +238,57 @@ async def recognize(path: str | Path) -> tuple[str, list[dict[str, Any]]]:
         logger.warning(f"[fishing_auto] 图片不存在: {p}")
         return "", []
 
+    gate = memory_gate.get()
+    if gate:
+        gate.options = getattr(gate, "options", (None, False))
+        gate.started = True
     key = await asyncio.to_thread(_file_key, p)
+    if gate:
+        gate.validate()
     if key and key in _CACHE:
         _CACHE.move_to_end(key)
         logger.info(f"[fishing_auto] OCR 命中缓存: {Path(p).name}")
         return _CACHE[key]
 
-    if not key:
+    if not key and not gate:
         return await _infer(p, key)
-    task_key = (asyncio.get_running_loop(), key)
+    # Managed requests have independent validity checks. Serial workers recheck
+    # the cache after waiting, so an expired request cannot cancel another one.
+    identity = f"request:{id(gate)}" if gate else key
+    task_key = (asyncio.get_running_loop(), identity)
     task = _INFLIGHT.get(task_key)
     if task is None:
         task = asyncio.create_task(_infer(p, key))
         _INFLIGHT[task_key] = task
         def finished(done):
+            if not done.cancelled():
+                done.exception()
             _INFLIGHT.pop(task_key, None)
             if not _INFLIGHT:
                 set_parallel(_OCR_PARALLEL)
         task.add_done_callback(finished)
     # 单个等待者被取消时，其他账号仍可取得识别结果。
-    return await asyncio.shield(task)
+    result = await asyncio.shield(task)
+    if gate:
+        gate.validate()
+    return result
 
 
 async def _infer(p: str, key: str) -> tuple[str, list[dict[str, Any]]]:
     try:
         async with _OCR_SEM:
+            gate = memory_gate.get()
+            if gate:
+                if key and key in _CACHE:
+                    return _CACHE[key]
+                await gate()
+                if _ENGINE is None:
+                    if not await _initialize(*gate.options):
+                        return "", []
+                    await gate()
             result = await asyncio.to_thread(_run, p)
+    except DeferredImage:
+        raise
     except Exception as e:
         logger.error(f"[fishing_auto] OCR 失败: {type(e).__name__}: {e}")
         return "", []

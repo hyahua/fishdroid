@@ -429,7 +429,7 @@ def cleanup_qq_media(plugin: Any, uin: str | None = None, dry_run: bool = False,
                      whole: bool | None = None) -> dict[str, Any]:
     """清理 QQ NT 缓存。
 
-    默认 whole=True：直接清空 <QQ数据根>/<uin>/nt_qq/nt_data 整个文件夹；
+    手动开启 whole=True：直接清空 <QQ数据根>/<uin>/nt_qq/nt_data 整个文件夹；
     whole=False 时才按 keep_hours + categories 做分类清理。
     绝不删除 nt_qq/nt_db、nt_msg.db、FTS、登录态或配置。
     force=False 时受 qq_media_cleanup_enable 和 interval_hours 节流；
@@ -493,9 +493,9 @@ def cleanup_qq_media(plugin: Any, uin: str | None = None, dry_run: bool = False,
 
         if whole is None:
             try:
-                whole = bool(plugin._get("qq_media_cleanup_delete_nt_data", True))
+                whole = bool(plugin._get("qq_media_cleanup_delete_nt_data", False))
             except Exception:  # noqa: BLE001
-                whole = True
+                whole = False
         stats["whole"] = bool(whole)
         if whole:
             for one_uin in uins:

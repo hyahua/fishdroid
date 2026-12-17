@@ -98,6 +98,62 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         p._state["items"][0]["held"] = 1
         self.assertFalse(p._item_allowed(104))
 
+    async def test_retry25_once_and_wait_for_ack(self):
+        p = self.p
+        p._item_mode = lambda _: "use"
+        start=time.monotonic()
+        task=asyncio.create_task(p.cmd_use("25"))
+        try:
+            await asyncio.sleep(0.1)
+            self.assertFalse(await p.cmd_cast())
+            while self.hub.send_group_msg.await_count<2 and time.monotonic()-start<12:
+                await asyncio.sleep(0.05)
+            self.assertGreaterEqual(time.monotonic()-start,7)
+            self.assertEqual(self.hub.send_group_msg.await_count,2)
+            self.assertFalse(await p.cmd_cast())
+            p._receive_item(event("使用了「残页」",B))
+            self.assertFalse(p._receipts[A][-1].done())
+            p._receive_item(event("使用了「残页」"))
+            self.assertTrue(await asyncio.wait_for(task,1))
+        finally:
+            if not task.done():
+                task.cancel()
+        self.assertEqual(p._state["usage_524"]["25"]["count"],1)
+        self.assertEqual(self.hub.send_group_msg.await_count,2)
+
+    async def test_retry25_late_reply_in_queue(self):
+        p = self.p
+        p._item_mode = lambda _: "use"
+        send=p._send_chain
+        async def delayed(*args,**kwargs):
+            if self.hub.send_group_msg.await_count:
+                p._receive_item(event("使用了「残页」"))
+            return await send(*args,**kwargs)
+        with patch("asyncio.wait",AsyncMock(return_value=(set(),set()))), patch.object(p,"_send_chain",delayed):
+            self.assertTrue(await p.cmd_use("25"))
+        self.hub.send_group_msg.assert_awaited_once()
+
+    async def test_retry25_rejected_or_confirmed(self):
+        p=self.p
+        p._item_mode=lambda _: "use"
+        for mid,reply,ok in [(101,"使用了「残页」",True),(102,"背包里没有「残页」",False)]:
+            async def reply_before7(futures,timeout):
+                p._receive_item(event(reply,mid=mid))
+                return futures,set()
+            with patch("asyncio.wait",reply_before7):
+                self.assertEqual(await p.cmd_use("25"),ok)
+            self.hub.send_group_msg.assert_awaited_once()
+            self.hub.send_group_msg.reset_mock()
+
+    async def test_retry25_no_reply_limit(self):
+        p=self.p
+        p._item_mode=lambda _: "use"
+        with patch("asyncio.wait",AsyncMock(return_value=(set(),set()))), patch("asyncio.wait_for",side_effect=asyncio.TimeoutError):
+            self.assertFalse(await p.cmd_use("25"))
+        self.assertEqual(self.hub.send_group_msg.await_count,2)
+        self.assertFalse(p._item_allowed("25"))
+        self.assertFalse(p._receipts)
+
     async def test_use_only_matches_owner_and_item(self):
         p = self.p
         iid = str(item_catalog.id_by_name("寻宝罗盘"))
@@ -470,7 +526,7 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         p=self.p
         p.conf.update(cloud_mode=True,cloud_min_free_mb=120)
         mem=ModuleType("app.cloud_guard")
-        samples=iter([180,88,93,135])
+        samples=iter([180,48,53,135])
         mem.available_mb=lambda:next(samples)
         async def handle(plugin, comp, expect, event=None):
             self.assertIn(A,p._processing_images)
@@ -496,9 +552,10 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         p=self.p
         p.conf.update(cloud_mode=True,cloud_min_free_mb=120)
         mem=ModuleType("app.cloud_guard")
-        mem.available_mb=lambda:88
+        mem.available_mb=lambda:38
         async def handle(plugin, comp, expect, event=None):
             await ocr.ensure_available(auto_install=False)
+            await ocr.memory_gate.get()()
         with patch.dict(sys.modules,{"app.cloud_guard":mem}), patch.object(RecordsMixin,"_handle_image",handle), \
              patch.object(ocr,"_get_engine") as engine, patch("time.monotonic",side_effect=[0,91]):
             await p._handle_image(None,"record")
@@ -506,6 +563,34 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p._events[-1]["category"],"error")
         self.assertFalse(p._processing_images)
         self.hub.send_group_msg.assert_not_awaited()
+
+    async def test_constrained_ocr_cache_and_commit(self):
+        from app.records import RecordsMixin
+        from types import ModuleType
+        import sys
+        p=self.p
+        p.conf.update(cloud_mode=True,cloud_min_free_mb=120)
+        mem=ModuleType("app.cloud_guard")
+        mem.available_mb=lambda:75
+        path=self.root/"test-low.jpg"
+        path.write_bytes(b"limited-memory")
+        ocr._CACHE.clear()
+        async def handle(plugin, comp, expect, event=None):
+            await ocr.ensure_available(auto_install=False)
+            self.assertFalse(plugin._get("cloud_mode",False))
+            self.assertEqual(await ocr.recognize(comp),("yes",[]))
+            self.assertTrue(plugin._get("cloud_mode",False))
+        with patch.dict(sys.modules,{"app.cloud_guard":mem}), patch.object(RecordsMixin,"_handle_image",handle), \
+             patch.object(ocr,"_OCR_THREADS",1),patch.object(ocr,"_OCR_PARALLEL",1), \
+             patch.object(ocr,"commit_free_mb",side_effect=[300,400,1500,1500]), \
+             patch.object(ocr,"_ENGINE",None),patch.object(ocr,"_get_engine",return_value=object()) as engine, \
+             patch.object(ocr,"_run",return_value=("yes",[])) as run,patch("asyncio.sleep",AsyncMock()) as sleep:
+            await p._handle_image(path,"record")
+            await p._handle_image(path,"record")
+            self.assertEqual(sleep.await_count,2)
+            engine.assert_called_once()
+            run.assert_called_once()
+        self.assertFalse(p._processing_images)
 
     def route_fixture(self):
         p=self.p
@@ -594,3 +679,58 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.hub.send_group_msg.assert_awaited_once()
         await p.on_group_message(msg("咬钩了，快来！",B,0,12))
         self.assertEqual(self.hub.send_group_msg.await_count,2)
+
+    async def test_cleanup_default_and_opt_in(self):
+        from app.config import schema_defaults
+        keys = ["qq_media_cleanup_delete_nt_data", "purge_qq_history"]
+        old = self.root / "old.json"
+        old.write_text(json.dumps({k: {"default": True} for k in keys}))
+        self.assertEqual(schema_defaults(old), dict.fromkeys(keys, False))
+        for key in keys:
+            self.assertFalse(self.p._get(key, True))
+            self.p.apply_config({key: True})
+            self.assertTrue(self.p._get(key, False))
+            self.p.apply_config({key: False})
+            self.assertFalse(self.p._get(key, True))
+
+    async def test_console_restricted_and_explicit_dry(self):
+        p = self.p
+        p.conf["webui_token"] = "sample-only"
+        for sub in ["get webui_token", "set webui_token bad", "get accounts_json", "set dry_run 0"]:
+            self.assertNotIn("sample-only", await p._run_console(sub))
+        self.assertEqual(p.conf["webui_token"], "sample-only")
+        await p._run_console("dry")
+        self.assertFalse(p.dry_run)
+        await p._run_console("dry on")
+        await p._run_console("dry on")
+        self.assertTrue(p.dry_run)
+        await p._run_console("dry off")
+        self.assertFalse(p.dry_run)
+        await p._run_console("set max_casts 42")
+        await p._run_console("set max_casts -1")
+        self.assertEqual(p.conf["max_casts"], 42)
+        self.assertNotIn("item_blacklist", await p._run_console("config"))
+
+    async def test_export_identity_and_secret(self):
+        p = self.p
+        p._raw_messages.append(dict(ts=time.time(), uin=A, gid=G, sender=BOT, mid=1234,
+                                    text="原始 文本 " + "甲"*310 + "尾字 token=sample-only"))
+        with patch("app.console.ROOT", self.root):
+            path = p._export_logs()
+            with zipfile.ZipFile(path) as archive:
+                data = archive.read(archive.namelist()[0]).decode()
+        self.assertIn(f"uin={A} gid={G} sender={BOT} mid=1234", data)
+        self.assertIn("尾字", data)
+        self.assertNotIn("sample-only", data)
+
+    async def test_stats_days_queue(self):
+        p = self.p
+        p.conf["offering_stats_enabled"] = True
+        with patch.object(p, "_stats_ready", return_value=False):
+            await p.on_group_message(event("/祭品 3", bot=B))
+        self.assertEqual(p._stats_days[(A, G)], 3)
+        with patch.object(p, "_stats_ready", return_value=True), patch.object(
+                p, "_send", new_callable=AsyncMock) as send:
+            await p._flush_stats()
+        self.assertIn("近 3 天", send.await_args.args[1])
+        self.assertFalse(p._stats_days)

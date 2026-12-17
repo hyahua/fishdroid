@@ -37,6 +37,7 @@ class LoopMixin:
         # 献祭提示刚出现/刚上供时，主群短暂禁止抛竿，避免抛竿抢在结算前
         # 被游戏当成新的动作。key=群号，value=解禁时间。
         self._offering_holds: dict[str, float] = {}
+        self._stats_days = {}
         self._stats_queue: list[tuple[str, str]] = []  # (uin, group) 待发统计
         self._profit_queue: list[dict] = []  # /收益 待发查询
         self._profit_seen: dict[str, float] = {}  # /收益 消息去重

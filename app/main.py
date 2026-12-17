@@ -27,7 +27,7 @@ from .rare_effects import RareEffectsMixin
 
 from .runtime_524 import RuntimeMixin
 
-VERSION = "5.27.0"
+VERSION = "5.28.2"
 
 
 class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
@@ -114,6 +114,8 @@ class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, Config
             from . import ocr
 
             ocr.set_threads(int(self._get("ocr_threads", 2)))
+            if self._get("cloud_mode", False) and self._get("ocr_threads", 2) == 1:
+                ocr.limit_native_threads()
             ocr.set_parallel(int(self._get("ocr_parallel", 2) or 2))
         except Exception:  # noqa: BLE001
             pass

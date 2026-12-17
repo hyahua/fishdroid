@@ -102,3 +102,19 @@ class OfferingTests(unittest.TestCase):
         self.book.note_prompt_alias(G, A, "fire", "copy")
         self.say("抛竿", "copy", local=True)
         self.assertEqual(self.settle(), "抛竿")
+
+    def test_multiple_days_and_history_title(self):
+        from unittest.mock import patch
+        yesterday = self.book._today(self.t - 86400)
+        rows = [dict(date=yesterday, answer_kind="none", variant="fire", answer="昨天", stamina=30),
+                dict(date=yesterday, answer_kind="none", variant="shade", answer="幽影", spirit=45),
+                dict(date=self.book._today(self.t - 4*86400), variant="fire", answer="更早", stamina=80)]
+        with patch.object(self.book, "_read_records", return_value=rows):
+            self.assertIn("暂无记录", self.book.format_summary())
+            self.assertIn("历史祭品", self.book.format_summary(day=yesterday))
+            result = self.book.format_summary(days=3)
+            self.assertIn("2 次", result)
+            self.assertIn("+30体力", result)
+            self.assertIn("+45灵视", result)
+            self.assertNotIn("更早", result)
+            self.assertIn("1 至 30", self.book.format_summary(days=31))

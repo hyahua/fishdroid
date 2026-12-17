@@ -327,15 +327,27 @@ class RuntimeMixin:
         # Never slow a reel or confirmation, nor bypass the configured minimum.
         return max(minimum, min(5, self._state.get("reply_seconds", 0) / 2))
 
+    def _retry25_ready(self, uid, group, text):
+        pending = self._receipts.get(uid)
+        return (pending is not None and pending[:3] == ("25", group, self.game_bot)
+                and text == "使用 25" and uid in self._using and not pending[-1].done()
+                and self.group_a == group and self.enabled and self.item_use_enabled and not self.dry_run
+                and self._state.get("phase") != PHASE_WAIT_BITE
+                and self._item_mode("25") not in ("blocked", "discard")
+                and self._item_allowed("25") and not self._pause_reason()
+                and not self._rare_cleanse_blocks_cast())
+
     async def _send(self, group_id, text, with_at, label=None, reason=""):
         uid = self._current_uin()
         priority = (0 if reason.startswith("reel") else 1 if reason == "item.discard_confirm"
-                    else 2 if reason in ("item.use", "auto.giant_wave_cleanse")
+                    else 2 if reason in ("item.use", "item.retry25", "auto.giant_wave_cleanse")
                     else 3 if reason.startswith("cast") or text.startswith("抛竿") else 4)
         if (priority >= 2 and (reason.startswith("auto.") or reason.startswith("item."))
                 and self._pause_reason()):
             return False
-        if priority >= 2 and (uid in self._receipts or self._state.get("giant_wave_cleanse_inflight")
+        if reason == "item.retry25" and not self._retry25_ready(uid, group_id, text):
+            return False
+        if priority >= 2 and (uid in self._receipts and reason != "item.retry25" or self._state.get("giant_wave_cleanse_inflight")
                               and reason != "auto.giant_wave_cleanse"):
             return False
         started = time.monotonic()
@@ -370,7 +382,8 @@ class RuntimeMixin:
             uid, priority, expiry, reason, text = ticket
             self._local_block.set(True)
             if (uid != self._current_uin() or time.monotonic() > expiry or not self.enabled
-                    or self.dry_run or (priority >= 2 and uid in self._receipts)
+                    or self.dry_run or (priority >= 2 and uid in self._receipts and reason != "item.retry25")
+                    or (reason == "item.retry25" and not self._retry25_ready(uid, group_id, text))
                     or (priority == 3 and (self._pause_reason() or self._rare_cleanse_blocks_cast()
                                            or self._offering_hold_active(self.group_b)
                                            or self._offering_hold_active(self.group_a)))
@@ -454,7 +467,20 @@ class RuntimeMixin:
             if release:
                 release.set()
             try:
-                ok = await asyncio.wait_for(pending[-1], max(20, min(45, self._state.get("reply_seconds", 0)*3)))
+                timeout = max(20, min(45, self._state.get("reply_seconds", 0)*3))
+                future = pending[-1]
+                if pending[0] == "25":
+                    # One logical operation. Keep the original future alive through
+                    # the retry queue so a late acknowledgement cancels the resend.
+                    done, _ = await asyncio.wait({future}, timeout=7)
+                    if not done and not future.done():
+                        if self._retry25_ready(uid, pending[1], "使用 25"):
+                            self._event("run", "残页等待 7 秒未确认，准备补发一次", item=25)
+                            sent = await self._send(pending[1], "使用 25", True, reason="item.retry25")
+                            if sent:
+                                self._event("run", "残页已补发，继续等待回执", item=25)
+                        timeout -= 7
+                ok = await asyncio.wait_for(future, timeout)
             except asyncio.TimeoutError:
                 self._fault("道具回执超时")
                 ok = False
@@ -466,6 +492,17 @@ class RuntimeMixin:
         finally:
             self._receipts.pop(uid, None)
             self._using.discard(uid)
+
+    def _get(self, key, default):
+        if key == "cloud_mode":
+            # Legacy records adapters check free memory between ensure_available
+            # and recognize. Only the calling task delegates that check to OCR.
+            from .ocr import memory_gate
+            gate = memory_gate.get()
+            if (gate and hasattr(gate, "options") and not gate.started
+                    and gate.owner is asyncio.current_task()):
+                return False
+        return super()._get(key, default)
 
     async def _handle_image(self, comp, expect=None, event=None):
         # The platform adapter has already saved the file when it enters the OCR gate.
@@ -491,21 +528,33 @@ class RuntimeMixin:
         deadline = time.monotonic()+90
         waited = False
 
+        def validate():
+            if (state.get(request_key) != stamp or not self.enabled
+                    or time.monotonic() >= deadline):
+                raise ocr.DeferredImage
+
         async def gate():
             nonlocal waited
-            while available_mb() < limit:
+            while True:
+                validate()
+                free = available_mb()
+                commit = ocr.commit_free_mb()
+                if commit is None or commit >= 512:
+                    if free >= limit:
+                        return
+                    if (waited and limit == 120 and 64 <= free < limit
+                            and commit is not None and commit >= 1024
+                            and ocr._OCR_THREADS == ocr._OCR_PARALLEL == 1):
+                        self._event("run", f"OCR 单线程低内存识别，可用 {free} MiB")
+                        return
                 if not waited:
                     self._event("run", "低内存，保留原图等待")
                     waited = True
-                release = RELEASE.get()
-                if release:
-                    release.set()
-                if time.monotonic() >= deadline:
-                    raise ocr.DeferredImage
                 await asyncio.sleep(3)
-            if state.get(request_key) != stamp or not self.enabled:
-                raise ocr.DeferredImage
 
+        gate.validate = validate
+        gate.started = False
+        gate.owner = asyncio.current_task()
         token = ocr.memory_gate.set(gate)
         try:
             await super()._handle_image(comp, expect, event=event)
@@ -754,7 +803,7 @@ class RuntimeMixin:
         resources = dict(image_handlers=len(self._processing_images), jobs=len(self._jobs), ocr_tasks=len(ocr._INFLIGHT), ocr_cache=len(ocr._CACHE),
                          image_bytes=sum(len(f) for batches in self._rare_cache.values()
                                          for b in batches for f in b["files"]))
-        return web.json_response(dict(defaults=DEFAULTS, accounts=current, totals=totals, resources=resources, reports=reports,
+        return web.json_response(dict(discard_batch_max=self._get("item_discard_batch_max",20), defaults=DEFAULTS, accounts=current, totals=totals, resources=resources, reports=reports,
                                       catalog={str(i): row[0] for i, row in item_catalog.CATALOG.items()},
                                       rules={k:v for k,v in rules.items() if k in accounts or k=="*"},
                                       events=sorted(self._events, key=lambda e: e["ts"])), headers={"Cache-Control":"no-store"})
