@@ -1,5 +1,7 @@
 # FishMeow 与 FishDroid
 
+**[群指令使用指南](docs/群指令使用指南.md)** · 查祭品和收益、切换账号模式、发送消息、使用 `/fish` 控制台、设置自定义口令。
+
 Windows 和 Android 共用 `app/` 中的 Python 钓鱼引擎、账号状态、消息解析和控制台 API。Windows 使用 `web/` 中的默认控制台，Android 使用其发行包提供的页面。自定义 UI 源码存放在 `custom-ui/`。
 
 ## 运行 Windows 版
