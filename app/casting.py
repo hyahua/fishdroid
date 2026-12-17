@@ -331,14 +331,31 @@ class CastingMixin:
         """
         from .reel_words import pick_reel_word
 
+        if reason in {"auto.timeout","auto.cast_ack","auto.shortage_clean"} and self._current_uin() in self._reeling:
+            self._event("debug", "收竿正在处理")
+            return False
         word = pick_reel_word(self)
         text = word if word else "收竿"
-        ok = await self._send(self.group_b, text, with_at=False, reason="reel." + reason)
+        uid = self._current_uin()
+        self._reeling.add(uid)
+        try:
+            ok = await self._send(self.group_b, text, with_at=False, reason="reel." + reason)
+        finally:
+            self._reeling.discard(uid)
         if not ok and reason in {"auto.cast_ack", "auto.timeout"}:
             self._state["reel_retry_at"] = time.time() + max(3, min(15, self._state.get("reply_seconds", 0)))
         if ok:
             self._state.pop("reel_retry_at", None)
             now = time.time()
+            sent = self._state.get("last_cast_ts") or 0
+            seconds = round(now-sent, 1) if sent else 0
+            if reason == "auto.bite" and 0 < seconds <= 360:
+                history = self._state.setdefault("bite_samples", [])
+                history.append(seconds)
+                del history[:-12]
+            self._event("run", "咬钩收竿" if reason == "auto.bite" else
+                        "体力不足清线" if reason == "auto.shortage_clean" else "其他收竿",
+                        cycle=self._state.get("cycle", 0), seconds=seconds)
             self._state["last_reel_ts"] = now
             self._state["last_reel_group"] = str(self.group_b or "")
             if self.forward_rare_catch_images and not self.dry_run:

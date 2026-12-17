@@ -409,3 +409,100 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovered[0]["answer"],"抛竿")
         self.assertNotIn("answer",recovered[1])
         self.assertEqual(book._sample_answer(recovered[2])[0]," 祭  品 ")
+
+    async def test_restart_pending_by_recipient(self):
+        p=self.p
+        folder=self.root/"pending"
+        p._restore_deliveries(folder)
+        self.hub.send_private_msg.side_effect=[True,False,False,False,True]
+        async def img():
+            return b"image"
+        with patch("app.rare_effects.asyncio.sleep",AsyncMock()):
+            await p._notify_rare_admins(A,[A,B],[img()],"背包")
+            self.assertEqual(len(list(folder.glob("*.zip"))),1)
+            p._rare_cache.clear()
+            p._rare_locks.clear()
+            p._restore_deliveries(folder)
+            item=p._rare_cache[A][0]
+            self.assertEqual(item["files"],[b"image"])
+            self.assertEqual(item["pending"],{B})
+            self.assertEqual(item["delivered"],{A})
+            with patch.object(p,"_global_admin_ids",return_value={A}):
+                await p._retry_admins(A,item)
+            self.assertEqual(self.hub.send_private_msg.await_count,4)
+            await p._retry_admins(A,item)
+            self.assertEqual(self.hub.send_private_msg.await_args.args[0],B)
+            self.assertFalse(list(folder.glob("*.zip")))
+
+    async def test_conservative_deadline_and_backoff(self):
+        p=self.p
+        p._state.update(bite_samples=[119,120,118])
+        self.assertEqual(p._bite_deadline(300),300)
+        p._state["bite_samples"].append(299)
+        self.assertEqual(p._bite_deadline(300),309)
+        p.cmd_bag=AsyncMock(side_effect=[False,False,True])
+        for seconds in (60,120,0):
+            p._state["bag_retry_at"]=1
+            await p._retry_pending_queries()
+            self.assertAlmostEqual(max(0,p._state["bag_retry_at"]-time.time()),seconds,delta=1)
+        self.assertNotIn("bag_retry_at_failures",p._state)
+
+    async def test_reports_and_atomic_state(self):
+        p=self.p
+        from app.daily_stats import get_daily_stats
+        date=datetime.now().date().isoformat()
+        with patch.object(get_daily_stats(),"rows",return_value=[dict(date=date,records=1,casts=4,income=50)]):
+            report=p._report(A,7)
+            self.assertEqual(report["trend"],[None]*6+[50])
+            self.assertEqual(report["days"],1)
+        path=self.root/"state.json"
+        del p._save_state
+        with patch("app.state.state_path",return_value=path):
+            p._save_state(force=True)
+            self.assertIn(A,json.loads(path.read_bytes())["accounts"])
+            with patch.object(Path,"replace",side_effect=AssertionError):
+                p._save_state(force=True)
+
+    async def test_memory_gate_after_load(self):
+        from app.records import RecordsMixin
+        from types import ModuleType
+        import sys
+        p=self.p
+        p.conf.update(cloud_mode=True,cloud_min_free_mb=120)
+        mem=ModuleType("app.cloud_guard")
+        samples=iter([180,88,93,135])
+        mem.available_mb=lambda:next(samples)
+        async def handle(plugin, comp, expect, event=None):
+            self.assertIn(A,p._processing_images)
+            await ocr.ensure_available(auto_install=False)
+            await ocr.recognize(comp)
+        path=self.root/"source.jpg"
+        path.write_bytes(b"memory-gate-test")
+        ocr._CACHE.clear()
+        with patch.dict(sys.modules,{"app.cloud_guard":mem}), patch.object(RecordsMixin,"_handle_image",handle), \
+             patch.object(ocr,"_ENGINE",None),patch.object(ocr,"_get_engine",return_value=object()), \
+             patch.object(ocr,"_run",return_value=("ok",[])) as run,patch("asyncio.sleep",AsyncMock()) as sleep:
+            await p._handle_image(path,"record")
+            self.assertEqual(sleep.await_count,2)
+            run.assert_called_once_with(str(path))
+        self.assertFalse(p._processing_images)
+        self.assertIsNone(ocr.memory_gate.get())
+        self.hub.send_group_msg.assert_not_awaited()
+
+    async def test_low_memory_expired_request(self):
+        from app.records import RecordsMixin
+        from types import ModuleType
+        import sys
+        p=self.p
+        p.conf.update(cloud_mode=True,cloud_min_free_mb=120)
+        mem=ModuleType("app.cloud_guard")
+        mem.available_mb=lambda:88
+        async def handle(plugin, comp, expect, event=None):
+            await ocr.ensure_available(auto_install=False)
+        with patch.dict(sys.modules,{"app.cloud_guard":mem}), patch.object(RecordsMixin,"_handle_image",handle), \
+             patch.object(ocr,"_get_engine") as engine, patch("time.monotonic",side_effect=[0,91]):
+            await p._handle_image(None,"record")
+        engine.assert_not_called()
+        self.assertEqual(p._events[-1]["category"],"error")
+        self.assertFalse(p._processing_images)
+        self.hub.send_group_msg.assert_not_awaited()

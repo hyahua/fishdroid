@@ -1090,9 +1090,10 @@ class OfferingBook:
                                 # Recover recorded text only. Never guess from the reward or another account.
                                 raw = row.get("raw_answer")
                                 if (not str(row.get("answer") or "").strip() and isinstance(raw, str)
+                                        and not row.get("_ambiguous") and not row.get("ambiguous")
                                         and row.get("answer_kind") == "none" and 0 < len(raw) <= 128
                                         and not any(x in raw for x in ("@", "[CQ:", "\n", "\r"))
-                                        and rankable_answer(raw, row) and clean_answer(raw)):
+                                        and rankable_answer(raw, row) and clean_answer(raw) and not raw.strip().startswith("/")):
                                     row["answer"] = clean_answer(raw)
                                 rows.append(row)
                             except json.JSONDecodeError:

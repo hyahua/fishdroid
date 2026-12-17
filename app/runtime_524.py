@@ -5,10 +5,12 @@ import asyncio
 import contextvars
 import heapq
 import itertools
+import json
+from functools import lru_cache
 import re
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from . import item_catalog, parser
 from .daily_stats import get_daily_stats
@@ -85,8 +87,66 @@ class Lane:
             self.change.set()
 
 
+def _cached_predicate(fn):
+    cached = lru_cache(maxsize=256)(fn)
+    def predicate(text):
+        return cached(text) if isinstance(text, str) and len(text) <= 1024 else fn(text)
+    predicate.cache_info = cached.cache_info
+    return predicate
+
+
+# Only pure text predicates are shared. Ownership, timestamps and effects stay per account.
+for _name in ("is_bite_like", "is_cast_notice", "is_wait_notice"):
+    _fn = getattr(parser, _name)
+    if not hasattr(_fn, "cache_info"):
+        setattr(parser, _name, _cached_predicate(_fn))
+
+
 class RuntimeMixin:
+    def _save_state(self, force=False):
+        from .state import state_path
+        now = time.time()
+        if not force and 0 <= now - self._last_save_ts < 2:
+            self._state_dirty = True
+            return
+        try:
+            payload = json.dumps({"version":2,"accounts":self._accounts},
+                                 ensure_ascii=False, separators=(",", ":")).encode()
+            path = state_path()
+            if payload != self._written or not path.exists():
+                tmp = path.with_suffix(".json.tmp")
+                tmp.write_bytes(payload)
+                tmp.replace(path)
+                self._written = payload
+            self._state_dirty = False
+            self._last_save_ts = now
+        except (OSError, TypeError, ValueError) as exc:
+            self._state_dirty = True
+            logger.warning("[状态] 保存失败，稍后重试 %s", type(exc).__name__)
+
+    def _bite_deadline(self, minimum):
+        s = self._state
+        samples = s.get("bite_samples", [])
+        if len(samples) < 3:
+            return minimum
+        return max(minimum, min(minimum+60, max(samples)+10+2*s.get("reply_seconds",0)))
+
+    @staticmethod
+    def _report(uid, days):
+        today = datetime.now().date()
+        labels = [(today-timedelta(days=n)).isoformat() for n in reversed(range(days))]
+        rows = {r["date"]:r for r in get_daily_stats().rows(uid, days) if r.get("records")}
+        daily = [rows.get(day) for day in labels]
+        return dict(days=sum(bool(r) for r in daily), casts=sum(r["casts"] for r in daily if r),
+                    income=sum(r["income"] for r in daily if r),
+                    trend=[r["income"] if r else None for r in daily])
+
+
     def _init_runtime(self):
+        self._written = None
+        self._reeling = set()
+        self._tick_errors = {}
+        self._processing_images = set()
         self._lanes = {}
         self._receipts = {}
         self._using = set()
@@ -275,14 +335,22 @@ class RuntimeMixin:
         if priority >= 2 and (uid in self._receipts or self._state.get("giant_wave_cleanse_inflight")
                               and reason != "auto.giant_wave_cleanse"):
             return False
-        expiry = time.monotonic() + (10, 20, 30, 15, 45)[priority]
+        started = time.monotonic()
+        cycle = self._state.get("cycle", 0)
+        expiry = started + (max(10, self.min_interval+5), 20, 30, 15, 45)[priority]
         async def send():
+            if priority in (0,3) and cycle != self._state.get("cycle", 0):
+                self._event("debug", "旧轮次排队指令已取消", cycle=cycle)
+                return False
             token = TICKET.set((uid, priority, expiry, reason, text))
             try:
                 return await super(RuntimeMixin, self)._send(group_id, text, with_at, label, reason)
             finally:
                 TICKET.reset(token)
-        return await self._lanes.setdefault(uid, Lane()).run(priority, expiry-time.monotonic(), send)
+        ok = await self._lanes.setdefault(uid, Lane()).run(priority, expiry-time.monotonic(), send)
+        if not ok and time.monotonic() >= expiry:
+            self._event("error", "发送队列超时", priority=priority, cycle=cycle)
+        return ok
 
     async def _send_chain(self, group_id, chain, *args, **kwargs):
         ticket = TICKET.get()
@@ -304,6 +372,9 @@ class RuntimeMixin:
                         and self._state.get("phase") == PHASE_WAIT_BITE)
                     or ("渎神" in text and priority == 3 and not self._can_pay_blasphemy())):
                 self._event("debug", "已拦截过期或失效指令", priority=priority)
+                return False
+            if priority >= 2 and (uid in self._bite_sending or uid in self._reeling):
+                self._event("debug", "收竿优先，取消低优先级发送")
                 return False
             if priority >= 2 and (self._pending_charm() and reason != "item.discard_charm"
                                   or self._state.get("giant_wave_cleanse_inflight")
@@ -389,6 +460,51 @@ class RuntimeMixin:
             self._receipts.pop(uid, None)
             self._using.discard(uid)
 
+    async def _handle_image(self, comp, expect=None, event=None):
+        # The platform adapter has already saved the file when it enters the OCR gate.
+        from . import ocr
+        if not self._get("cloud_mode", False):
+            return await super()._handle_image(comp, expect, event=event)
+        try:
+            from .cloud_guard import available_mb
+            limit = max(32, int(self._get("cloud_min_free_mb",120) or 120))
+        except (ImportError, TypeError, ValueError):
+            return await super()._handle_image(comp, expect, event=event)
+        uid = self._current_uin()
+        if uid in self._processing_images:
+            self._event("debug", "同账号图片处理中")
+            return
+        self._processing_images.add(uid)
+        state = self._state
+        request_key = "bag_asked_ts" if expect == "bag" else "record_ask_ts"
+        stamp = state.get(request_key)
+        deadline = time.monotonic()+90
+        waited = False
+
+        async def gate():
+            nonlocal waited
+            while available_mb() < limit:
+                if not waited:
+                    self._event("run", "低内存，保留原图等待")
+                    waited = True
+                release = RELEASE.get()
+                if release:
+                    release.set()
+                if time.monotonic() >= deadline:
+                    raise ocr.DeferredImage
+                await asyncio.sleep(3)
+            if state.get(request_key) != stamp or not self.enabled:
+                raise ocr.DeferredImage
+
+        token = ocr.memory_gate.set(gate)
+        try:
+            await super()._handle_image(comp, expect, event=event)
+        except ocr.DeferredImage:
+            self._event("error", "图片等待超时或请求已过期")
+        finally:
+            ocr.memory_gate.reset(token)
+            self._processing_images.discard(uid)
+
     async def on_group_message(self, event):
         # The protocol consumes events serially. Only release the worker when a
         # command actually starts waiting for a later game reply.
@@ -429,6 +545,13 @@ class RuntimeMixin:
                 if uid in self._offline:
                     self._offline.remove(uid)
                     self._event("run", "协议已重连，恢复调度")
+            if (uid in self._processing_images and self._state.get("phase") != PHASE_WAIT_BITE
+                    and not self._state.get("giant_wave_cleanse_inflight")):
+                return
+            _, retry = self._tick_errors.get(uid, (0, 0))
+            if (retry > time.monotonic() and self._state.get("phase") != PHASE_WAIT_BITE
+                    and not self._state.get("giant_wave_cleanse_inflight")):
+                return
             if not self.enabled or self._managed_pause() or (uid in self._using and self._state.get("phase") != PHASE_WAIT_BITE):
                 return
             if self._state.get("giant_wave_cleanse_inflight") and self._state.get("phase") != PHASE_WAIT_BITE:
@@ -437,7 +560,12 @@ class RuntimeMixin:
             if self._state.get("phase") != PHASE_WAIT_BITE:
                 await self._retry_pending_queries()
             await self._tick_one()
+            if self._tick_errors.pop(uid, None):
+                self._event("run", "账号调度恢复")
         except Exception:
+            count = min(7, self._tick_errors.get(uid, (0,0))[0]+1)
+            delay = min(300, 5*2**(count-1))
+            self._tick_errors[uid] = (count, time.monotonic()+delay)
             self._fault("账号调度异常")
             logger.exception("账号调度异常")
         finally:
@@ -451,7 +579,9 @@ class RuntimeMixin:
         elif evt == "rare.sent":
             self._event("run", "管理员私聊发送成功", images=fields.get("images", 0))
         elif evt == "send.ok":
-            self._event("run", "指令已发出", action=str(fields.get("caller", "")).split(".")[0]
+            if str(fields.get("caller","")).startswith("cast."):
+                self._state["cycle"] = self._state.get("cycle",0)+1
+            self._event("run", "指令已发出", cycle=self._state.get("cycle",0), action=str(fields.get("caller", "")).split(".")[0]
                         if str(fields.get("caller", "")).split(".")[0] in
                         {"reel","cast","item","auto","manual"} else "other")
         elif evt == "rare.queued":
@@ -482,6 +612,11 @@ class RuntimeMixin:
                                         "护符" if uid in self._charm_requests else ""),
                                rare=s.get("rare_total", 0) if s.get("rare_day") == time.strftime("%Y-%m-%d") else 0,
                                wave=s.get("rare_effect_layers"),
+                               cycle=s.get("cycle", 0), samples=len(s.get("bite_samples", [])),
+                               retry_seconds=max(0,round(self._tick_errors.get(uid,(0,0))[1]-time.monotonic())),
+                               deliveries=[dict(ts=b["ts"], missing=b.get("missing",0),
+                                                pending=sorted(b["pending"]), delivered=sorted(b.get("delivered",())))
+                                           for b in self._rare_cache.get(uid, ())],
                                reply_ms=round(s.get("reply_seconds", 0)*1000),
                                pending_admins=sum(len(b["pending"]) for b in self._rare_cache.get(uid, [])),
                                income=bucket["income"] if bucket["records"] else None,
@@ -501,7 +636,10 @@ class RuntimeMixin:
         from .webui.common import _check_token
         if not _check_token(self, request):
             raise web.HTTPForbidden()
-        accounts = self._runtime_status()
+        period = request.query.get("days","1")
+        if period not in ("1","7","30"):
+            raise web.HTTPBadRequest(text="支持 1、7、30 天")
+        accounts = {uid for uid in self._all_uins() if uid.isdigit()}
         rules = dict(self._get("automation_524", {}))
         if request.method == "POST":
             origin = request.headers.get("Origin")
@@ -515,11 +653,13 @@ class RuntimeMixin:
                 if uid != "*" and uid not in accounts:
                     raise ValueError("请选择活动账号")
                 if body.get("action") == "resume" and uid in accounts:
+                    self._tick_errors.pop(uid, None)
                     self._accounts[uid].update(fault_streak=0, pause_reason="")
                     self._save_state(force=True)
                 elif body.get("action") == "retry_images" and uid in accounts:
                     self._prune_rare()
-                    batch = next((b for b in self._rare_cache.get(uid, ()) if b["pending"]), None)
+                    admins = self._global_admin_ids() | self._admin_qq_for(uid)
+                    batch = next((b for b in self._rare_cache.get(uid, ()) if b["pending"] & admins), None)
                     if not batch or uid in self._retrying_admins or self._rare_locks[uid].locked():
                         raise ValueError("暂无可补发的通知，或正在处理")
                     self._retrying_admins.add(uid)
@@ -546,13 +686,14 @@ class RuntimeMixin:
                 raise web.HTTPBadRequest(text=str(exc))
         from . import ocr
         current = self._runtime_status()
+        reports = {uid:self._report(uid,int(period)) for uid in current} if period!="1" else {}
         totals = {key: sum(row[key] or 0 for row in current.values())
                   for key in ("casts", "income", "rare", "pending_admins")}
         totals["measured"] = sum(row["income"] is not None for row in current.values())
-        resources = dict(jobs=len(self._jobs), ocr_tasks=len(ocr._INFLIGHT), ocr_cache=len(ocr._CACHE),
+        resources = dict(image_handlers=len(self._processing_images), jobs=len(self._jobs), ocr_tasks=len(ocr._INFLIGHT), ocr_cache=len(ocr._CACHE),
                          image_bytes=sum(len(f) for batches in self._rare_cache.values()
                                          for b in batches for f in b["files"]))
-        return web.json_response(dict(defaults=DEFAULTS, accounts=current, totals=totals, resources=resources,
+        return web.json_response(dict(defaults=DEFAULTS, accounts=current, totals=totals, resources=resources, reports=reports,
                                       catalog={str(i): row[0] for i, row in item_catalog.CATALOG.items()},
                                       rules={k:v for k,v in rules.items() if k in accounts or k=="*"},
                                       events=sorted(self._events, key=lambda e: e["ts"])), headers={"Cache-Control":"no-store"})

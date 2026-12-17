@@ -27,7 +27,7 @@ from .rare_effects import RareEffectsMixin
 
 from .runtime_524 import RuntimeMixin
 
-VERSION = "5.25.0"
+VERSION = "5.26.0"
 
 
 class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
@@ -84,6 +84,10 @@ class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, Config
     # -------------------------------------------------- 生命周期
 
     async def on_loaded(self) -> None:
+        try:
+            await asyncio.to_thread(self._restore_deliveries, self._data_dir() / "rare-pending")
+        except OSError:
+            logger.warning("[出红] 无法访问待发缓存，继续启动")
         # 先恢复幽影 hold 再启动调度循环：重启后不能立刻抛竿
         try:
             self._restore_shade_holds()
@@ -223,7 +227,7 @@ class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, Config
                         text = text.replace('"offering", "overview", "settings"].indexOf(view)',
                                             '"offering", "overview", "settings", "automation"].indexOf(view)')
                         text = text.replace('switchSettingsTab("defaults");',
-                                            'if(document.querySelector("#auto524")){document.querySelector(\'[data-view-link="automation"]\').click();document.querySelector("#auto524 details:last-child").open=true;}else switchSettingsTab("defaults");')
+                                            'if(document.querySelector("#auto524")){document.querySelector(\'[data-view-link="automation"]\').click();document.querySelector("#auto524 > details:last-child").open=true;}else switchSettingsTab("defaults");')
                         text = text.replace("setInterval(pollVisibleStatus, 2500)",
                                             "setInterval(pollVisibleStatus, 5000)")
                         text = text.replace("if (!document.hidden) refreshAccountEntries();",

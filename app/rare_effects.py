@@ -4,6 +4,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
+import json
+import uuid
+import zipfile
 import time
 from pathlib import Path
 
@@ -15,6 +18,93 @@ from .state import PHASE_WAIT_BITE
 
 
 class RareEffectsMixin:
+    _delivery_dir = None
+
+    def _delivery_file(self, batch):
+        return self._delivery_dir / (batch["key"] + ".zip")
+
+    def _forget_delivery(self, batch):
+        if self._delivery_dir and batch.get("key"):
+            try:
+                self._delivery_file(batch).unlink(missing_ok=True)
+            except OSError:
+                self._event("error", "待发缓存清理失败")
+
+    def _restore_deliveries(self, folder):
+        # No automatic replay. The operator must explicitly request it after restart.
+        self._delivery_dir = folder
+        if not folder.exists() or folder.is_symlink():
+            if folder.is_symlink():
+                self._delivery_dir = None
+            return
+        now = time.time()
+        size = 0
+        for path in sorted(folder.glob("*.zip"), reverse=True):
+            if path.is_symlink() or not re.fullmatch(r"[0-9]{16}-[a-f0-9]{32}", path.stem):
+                continue
+            try:
+                if path.stat().st_size > 17*1024*1024:
+                    raise ValueError
+                with zipfile.ZipFile(path) as z:
+                    if (z.getinfo("meta").file_size > 65536 or len(z.infolist()) > 17
+                            or any(e.compress_type != zipfile.ZIP_STORED for e in z.infolist())):
+                        raise ValueError
+                    meta = json.loads(z.read("meta"))
+                    uid, stamp, pending = meta["uid"], float(meta["ts"]), set(meta["pending"])
+                    delivered = set(meta.get("delivered", []))
+                    pending -= delivered
+                    if not uid.isdigit() or not all(x.isdigit() for x in pending | delivered):
+                        raise ValueError
+                    entries = [e for e in z.infolist() if e.filename != "meta"]
+                    used = sum(e.file_size for e in entries)
+                    if used > 16*1024*1024:
+                        raise ValueError
+                    keep = (0 <= now-stamp < 86400 and pending and uid in self._accounts
+                            and len(self._rare_cache.get(uid, ())) < 3 and size+used <= 64*1024*1024)
+                    if keep:
+                        files = [z.read(e) for e in entries]
+                        batch = dict(key=path.stem, ts=stamp, files=files, pending=pending,
+                                     missing=int(meta["missing"]), delivered=delivered)
+                        self._rare_cache.setdefault(uid, []).insert(0, batch)
+                        self._rare_locks.setdefault(uid, asyncio.Lock())
+                        size += used
+                if not keep:
+                    path.unlink(missing_ok=True)
+            except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, zipfile.BadZipFile):
+                from .logutil import logger
+                logger.warning("[出红] 跳过无法读取的待发缓存")
+
+    def _write_delivery(self, uid, batch):
+        folder = self._delivery_dir
+        if not folder or not any(b is batch for b in self._rare_cache.get(uid, ())):
+            return
+        if not batch["pending"]:
+            self._forget_delivery(batch)
+            return
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if folder.is_symlink():
+            raise OSError
+        path = self._delivery_file(batch)
+        tmp = path.with_suffix(".tmp")
+        meta = dict(uid=uid, ts=batch["ts"], pending=sorted(batch["pending"]),
+                    delivered=sorted(batch["delivered"]), missing=batch["missing"])
+        try:
+            with zipfile.ZipFile(tmp, "x") as z:
+                z.writestr("meta", json.dumps(meta))
+                for i, image in enumerate(batch["files"]):
+                    z.writestr(str(i), image)
+            if any(b is batch for b in self._rare_cache.get(uid, ())):
+                tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    async def _persist_delivery(self, uid, batch):
+        if self._delivery_dir:
+            try:
+                await asyncio.to_thread(self._write_delivery, uid, batch)
+            except (OSError, ValueError, zipfile.BadZipFile):
+                self._event("error", "待发缓存写入失败")
+
     def _rare_bag(self, names, counts, event=None, *, snapshot_ts=None):
         stamp = snapshot_ts if snapshot_ts is not None else self._rare_time(event)
         if not stamp or stamp < int(self._state.get("rare_window_start") or 0):
@@ -31,7 +121,11 @@ class RareEffectsMixin:
         if not stamp or stamp < int(self._state.get("last_reel_ts") or 0):
             return
         sent = self._state.get("last_cast_ts") or 0
-        if sent and stamp >= int(sent) and sent > (self._state.get("rare_cast_ts") or 0):
+        if stamp > time.time()+5 or (sent and stamp < int(sent)):
+            return
+        if sent and sent != self._state.get("measured_cast"):
+            self._state["measured_cast"] = sent
+            self._event("run", "抛竿已确认", cycle=self._state.get("cycle", 0))
             self._receipt_delay(sent)
         self._state["fault_streak"] = 0
         layers = parser.giant_wave_layers(text) if "巨浪" in text else 0
@@ -44,6 +138,7 @@ class RareEffectsMixin:
             return
         if type(layers) is not int or not 0 <= layers <= 20:
             # Unknown is not a zero. A later readable sample must not create a second alert.
+            state["wave_unknown_ts"] = max(stamp, state.get("wave_unknown_ts", 0))
             state["giant_wave_cleanse_pending"] = False
             self._event("debug", "巨浪层数不明确")
             return
@@ -52,6 +147,9 @@ class RareEffectsMixin:
         latest = max(state.get("rare_cast_ts", 0), state.get("rare_bag_ts", 0))
         if stamp == latest and previous is not None and layers < previous:
             return
+        if stamp < state.get("wave_unknown_ts", 0):
+            return
+        state.pop("wave_unknown_ts", None)
         state[key] = stamp
         state["rare_effect_layers"] = layers
         if layers <= 3:
@@ -157,6 +255,9 @@ class RareEffectsMixin:
             if now - self._accounts.get(uid, {}).get("rare_window_start", 0) > 900:
                 self._drop_window(uid)
         for uid, batches in list(self._rare_cache.items()):
+            for b in batches:
+                if now - b["ts"] >= 86400:
+                    self._forget_delivery(b)
             batches[:] = [b for b in batches if now - b["ts"] < 86400]
             if not batches:
                 self._rare_cache.pop(uid, None)
@@ -167,6 +268,7 @@ class RareEffectsMixin:
             size += sum(map(len, batch["files"]))
             if size > 64*1024*1024:
                 self._rare_cache[uid].remove(batch)
+                self._forget_delivery(batch)
 
     async def _read_rare_image(self, part, window):
         async with self._rare_downloads:
@@ -208,7 +310,7 @@ class RareEffectsMixin:
         return None
 
     async def _notify_rare_admins(self, uin, admins, rows, source, retry=None):
-        # Keep only our own in-memory copies. Protocol media may be shared.
+        # Persist only unconfirmed batches. Never remove protocol-owned files.
         async with self._rare_locks.setdefault(uin, asyncio.Lock()):
             self._prune_rare()
             batches = self._rare_cache.setdefault(uin, [])
@@ -220,10 +322,15 @@ class RareEffectsMixin:
             else:
                 files = [b for b in await asyncio.gather(*rows, return_exceptions=True)
                          if isinstance(b, bytes) and b]
+                batches = self._rare_cache.setdefault(uin, [])
                 batch = dict(ts=time.time(), files=files, pending=set(admins), missing=len(rows)-len(files))
+                batch.update(key=f"{int(batch['ts']*1e6):016d}-{uuid.uuid4().hex}", delivered=set())
                 batches.append(batch)
+                for old in batches[:-3]:
+                    self._forget_delivery(old)
                 del batches[:-3]
                 self._prune_rare()
+                await self._persist_delivery(uin, batch)
             content = [{"type": "text", "data": {"text": "出红啦出红啦"}}]
             for data in files:
                 src = "base64://" + base64.b64encode(data).decode("ascii")
@@ -242,6 +349,8 @@ class RareEffectsMixin:
                     try:
                         if hub and await hub.send_private_msg(admin, content, self_id=uin):
                             batch["pending"].remove(admin)
+                            batch["delivered"].add(admin)
+                            await self._persist_delivery(uin, batch)
                             self._log_event(f"[出红] 来源={source} 管理员={admin} 图片={len(files)} 发送成功",
                                             evt="rare.sent", images=len(files))
                     except Exception as exc:

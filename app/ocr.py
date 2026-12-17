@@ -12,6 +12,7 @@ OCR 封装：懒加载 RapidOCR，跑在独立线程里，避免阻塞事件循�
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import sys
 import threading
@@ -130,12 +131,24 @@ def last_error() -> str | None:
 
 
 _ENSURE_TRIED = False
+memory_gate = contextvars.ContextVar("image_memory_gate", default=None)
+
+
+class DeferredImage(Exception):
+    """The original image is no longer safe to process."""
+
 
 
 async def ensure_available(pip_index: str | None = None, auto_install: bool = True) -> bool:
     """确保 OCR 可用。缺依赖时自动安装（只试一次），失败也不抛异常。"""
     global _ENSURE_TRIED
-    if _get_engine() is not None:
+    gate = memory_gate.get()
+    if gate:
+        await gate()
+    engine = _ENGINE if _ENGINE is not None else await asyncio.to_thread(_get_engine)
+    if engine is not None:
+        if gate:
+            await gate()
         return True
     if _ENSURE_TRIED or not auto_install:
         return False
@@ -153,7 +166,9 @@ async def ensure_available(pip_index: str | None = None, auto_install: bool = Tr
         logger.info(f"[fishing_auto] OCR 自举完成：{msg}")
     else:
         logger.error(f"[fishing_auto] OCR 自举失败：{msg}")
-    return _get_engine() is not None
+    if gate:
+        await gate()
+    return await asyncio.to_thread(_get_engine) is not None
 
 
 def _run(path: str) -> tuple[str, list[dict[str, Any]]]:

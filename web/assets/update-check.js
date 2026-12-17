@@ -99,7 +99,7 @@
   stats.before(panel);
   panel.innerHTML='<div class="pagehead"><h1>自动策略</h1></div>'+
     '<form class="card"><div class="acts"><select aria-label="策略范围" id="scope524"></select></div>'+
-    '<p class="foot" id="inherit524"></p><h2>账号托管</h2><div class="a-grid"></div>'+
+    '<p class="foot" id="inherit524"></p><h2>账号托管</h2><div class="a-grid"></div><details id="limits526"><summary>收益、异常和定时报表</summary><div class="a-grid"></div></details>'+
     '<p class="foot">使用运行设备的本地时间，可跨午夜。留空或填 0 关闭对应限制。暂停时仍处理已抛出的竿。收益取自现有记录。</p>'+
     '<details><summary>道具使用限制</summary><p class="foot">仅限制已允许使用的道具，不会额外查询背包。各项限制同时满足才使用。填 0 关闭对应限制，快照有效期填 0 则为 60 分钟。</p><div id="rows524"></div><button type="button" class="btn" id="add524">＋ 添加道具</button></details>'+
     '<div class="acts" style="margin-top:18px"><button class="btn primary">保存策略</button><button type="button" class="btn" id="reset524">恢复继承</button><button type="button" class="btn" id="resume524">清除连续异常</button></div><p role="status"></p></form>';
@@ -124,7 +124,7 @@
     el.name=key;wrap.append(el);parent.append(wrap);return el;
   }
   const inps={};
-  for(const [k,v] of Object.entries(fields)) inps[k]=field(one(".a-grid",form),k,v,"",k==="notify"?"bool":["start","end","report"].includes(k)?"time":"number");
+  for(const [k,v] of Object.entries(fields)) inps[k]=field(one(["income","failures","report","notify"].includes(k)?"#limits526 .a-grid":".a-grid",form),k,v,"",k==="notify"?"bool":["start","end","report"].includes(k)?"time":"number");
   function addItem(id="",val={}) {
     const line=document.createElement("div");line.className="rule";rows.append(line);
     const wrap=document.createElement("label"), pick=document.createElement("select");
@@ -136,7 +136,9 @@
   }
   one("#add524").onclick=()=>{if(data)addItem();};
   const summary=document.createElement("div");summary.className="card stats524";
-  summary.innerHTML='<h2>今日运行</h2><div id="totals524"></div>';
+  summary.innerHTML='<div class="acts"><h2>运行战报</h2><select aria-label="战报周期"><option value="1">今天</option><option value="7">近 7 天</option><option value="30">近 30 天</option></select><button type="button" class="btn">刷新战报</button></div><p role="status"></p><div id="totals524"></div>';
+  const period=one("select",summary), feedback=one("[role=status]",summary);
+  period.onchange=()=>load();one("button",summary).onclick=()=>load();
   one(".pagehead",stats).after(summary);
   const history=one('[data-act="daily_stats"]',logs), list=one('[data-list="daily_stats"]',logs);
   if(history&&list)summary.append(history,list);
@@ -162,12 +164,14 @@
   }
   function paint(){one("pre",diag).textContent=events();}
   diag.onchange=paint;
+  let sequence=0;
   async function load(body=null,edit=false){
+    const requestId=++sequence;
     try {
       const token=new URLSearchParams(location.search).get("token")||localStorage.getItem("fishing.token")||"";
-      const res=await fetch("/api/automation",{method:body?"POST":"GET",cache:"no-store",headers:{"X-Token":token,"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
+      const res=await fetch("/api/automation?days="+period.value,{method:body?"POST":"GET",cache:"no-store",headers:{"X-Token":token,"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
       if(!res.ok)throw Error((await res.text()).slice(0,150));
-      data=await res.json();
+      const result=await res.json();if(requestId!==sequence)return;data=result;
       for(const select of [scope,user]){
         const prev=select.value; select.replaceChildren(new Option(select===scope?"全局默认":"全部账号",select===scope?"*":""));
         for(const id of Object.keys(data.accounts))select.add(new Option(id,id));
@@ -177,13 +181,35 @@
       const root=one("#totals524");root.replaceChildren();
       const t=data.totals,r=data.resources, total=document.createElement("p");
       total.textContent="合计 "+Object.keys(data.accounts).length+" 号 · 有记录 "+t.measured+" 号 · 抛竿 "+t.casts+" · 收益 "+t.income+" · 出红通知 "+t.rare+" · 待送达 "+t.pending_admins;
+      if(period.value!=="1"){
+        const values=Object.values(data.reports);
+        total.textContent="近 "+period.value+" 天 · 有记录 "+values.filter(a=>a.days).length+" 号 · 抛竿 "+values.reduce((n,a)=>n+a.casts,0)+" · 收益 "+values.reduce((n,a)=>n+a.income,0);
+      }
       root.append(total);
       one("summary",diag).textContent="运行诊断 · 后台任务 "+r.jobs+" · OCR 在途 "+r.ocr_tasks+" / 缓存 "+r.ocr_cache+" · 图片 "+(r.image_bytes/1048576).toFixed(1)+" MB";
       for(const [uid,a] of Object.entries(data.accounts)){
         const row=document.createElement("div"), value=document.createElement("span");row.className="li";value.className="v";
         row.textContent=uid;value.textContent="抛竿 "+(a.casts??"—")+" · 收益 "+(a.income??"—")+" · 巨浪 "+(a.wave??"—")+" · 出红通知 "+a.rare+" · 回执 "+(a.reply_ms?a.reply_ms+" ms":"—")+" · 排队 "+a.queue+(a.waiting?" · 等待 "+a.waiting:"")+(a.paused?" · "+a.paused:"");
+        if(a.retry_seconds)value.textContent+=" · 调度重试 "+a.retry_seconds+" 秒";
+        const report=data.reports[uid];
+        if(report){
+          const max=Math.max(1,...report.trend.map(v=>Math.abs(v||0)));
+          const graph=report.trend.map(v=>v==null?"·":v<0?"−":v===0?"_":"▁▂▃▄▅▆▇█"[Math.ceil(v/max*8)-1]).join("");
+          value.textContent=report.days?report.days+" 天有记录 · 抛竿 "+report.casts+" · 收益 "+report.income+"  "+graph:"暂无记录";
+          value.title=report.trend.map(v=>v??"无记录").join(" / ");
+        }
         row.append(value);
-        if(a.pending_admins){
+        if(!report&&a.deliveries.length){
+          const detail=document.createElement("details"), title=document.createElement("summary");
+          title.textContent="通知送达记录";detail.append(title);
+          for(const b of a.deliveries){
+            const line=document.createElement("p");
+            line.textContent=new Date(b.ts*1000).toLocaleString()+" 已确认 "+(b.delivered.join("、")||"无")+" · 未确认 "+(b.pending.join("、")||"无")+" · 缺图 "+b.missing;
+            detail.append(line);
+          }
+          row.append(detail);
+        }
+        if(!report&&a.pending_admins){
           const retry=document.createElement("button");retry.type="button";retry.className="btn";
           retry.textContent="补发未确认通知";
           retry.onclick=()=>{if(confirm("仅向本账号最早一批未确认的管理员补发。若上次回执丢失，可能重复收到。继续吗？")){
@@ -193,8 +219,9 @@
         }
         root.append(row);
       }
-      paint();note.textContent=body?.action==="retry_images"?"已安排补发，稍后刷新统计。":body?"已保存，下一轮调度生效。":"";
-    }catch(err){note.textContent=one("pre",diag).textContent="操作失败 "+err.message;}
+      feedback.textContent=body?.action==="retry_images"?"已安排补发，稍后刷新战报。":"";
+      paint();note.textContent=body?"已保存，下一轮调度生效。":"";
+    }catch(err){if(requestId!==sequence)return;feedback.textContent=note.textContent=one("pre",diag).textContent="操作失败 "+err.message;}
   }
   form.onsubmit=e=>{
     e.preventDefault();if(!data)return;const rules={items:{}};

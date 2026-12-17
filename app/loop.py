@@ -225,11 +225,14 @@ class LoopMixin:
             self._state[key] = 0
             self._save_state()
             if await sender():
+                self._state.pop(key+"_failures", None)
                 self._log_event(f"[重试] {key.removesuffix('_retry_at')} 查询已补发")
             else:
-                self._state[key] = time.time() + 60
+                count = min(5, self._state.get(key+"_failures", 0)+1)
+                delay = min(900, 60*2**(count-1))
+                self._state.update({key:time.time()+delay, key+"_failures":count})
                 self._save_state()
-                self._log_event(f"[重试] {key.removesuffix('_retry_at')} 查询仍失败，60s 后再试")
+                self._log_event(f"[重试] {key.removesuffix('_retry_at')} 查询仍失败，{delay}s 后再试")
 
     def _stagger_window(self, uins: list[str]) -> list[str]:
         """按 stagger_accounts_per_tick 取本轮账号窗口。
@@ -481,6 +484,12 @@ class LoopMixin:
             last_cast = float(self._state.get("last_cast_ts") or 0)
             waited = now_ts - last_cast if last_cast else 0.0
             ack_ts = float(self._state.get("cast_started_ts") or 0)
+            if not last_cast or last_cast > now_ts+5:
+                self._state["last_cast_ts"] = now_ts
+                self._state["cast_started_ts"] = now_ts
+                self._event("error", "等待时间异常，重建保守收竿计时")
+                self._save_state()
+                return
             if now_ts < self._state.get("reel_retry_at", 0):
                 return
             if (
@@ -489,7 +498,7 @@ class LoopMixin:
                 and waited > CAST_ACK_TIMEOUT_SECONDS
             ):
                 await self._handle_cast_ack_timeout(waited)
-            elif waited > BITE_TIMEOUT_SECONDS:
+            elif waited > self._bite_deadline(BITE_TIMEOUT_SECONDS):
                 await self._handle_bite_timeout(waited)
             return
 
@@ -967,7 +976,7 @@ class LoopMixin:
         self._state["phase"] = PHASE_WAIT_BITE
         self._state["at_count"] = 0
         self._state["last_at_fp"] = ""
-        self._state["last_cast_ts"] = time.time()
+        # cmd_cast already recorded the send time. Preserve early acknowledgements.
         self._save_state()
 
 
