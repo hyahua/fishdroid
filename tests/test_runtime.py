@@ -1,0 +1,316 @@
+import asyncio
+import json
+import tempfile
+import time
+import unittest
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from app import item_catalog, ocr
+from app.cloud_update import GitHubRelease, backup_settings
+from app.config import JsonConfig
+from app.event import OneBotEvent
+from app.main import Main
+from app.runtime_524 import Lane, validate
+from app.state import PHASE_WAIT_BITE
+
+A, B, BOT, G = "10001", "10002", "30001", "20001"
+
+
+def event(text, owner=A, bot=BOT, group=G, age=0, mid=10):
+    return OneBotEvent(dict(self_id=A, user_id=bot, group_id=group, message_id=mid,
+                            time=int(time.time())-age, message=[
+                                dict(type="at", data=dict(qq=owner)),
+                                dict(type="text", data=dict(text=text))]))
+
+
+class RuntimeTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.hub = SimpleNamespace(send_group_msg=AsyncMock(return_value=True),
+                                   send_private_msg=AsyncMock(return_value=True),
+                                   _connections={A: 1}, host="local", port=0, path="/")
+        cfg = JsonConfig(self.root/"plugin.json", dict(
+            enabled=True, dry_run=False, min_interval=0, game_bot_qq=BOT,
+            group_a=G, group_b=G, admin_ids=A+","+B, admin_qq=A,
+            forward_rare_catch_images=True, offering_min_stamina=25, _offering_29_migrated=True))
+        with patch.object(Main, "_load_accounts", return_value={}):
+            self.p = p = Main({A: self.hub}, cfg)
+        self.addCleanup(p._UIN.reset, p._UIN.set(A))
+        p._save_state = lambda *a, **kw: None
+        p._ensure_loop = lambda: None
+        p._state["items"] = [{"id": 104, "held": 2, "name": "罐装净潮"}]
+
+    async def test_policy_api(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from app.webui import build_app
+        p = self.p
+        p.conf["webui_token"] = "test-only"
+        app = build_app(p)
+        p._bind_runtime(app)
+        path = "/api/automation"
+        async with TestClient(TestServer(app)) as c:
+            self.assertEqual((await c.get(path)).status, 403)
+            c.session.headers.update({"X-Token":"test-only"})
+            async def save(uid, rules):
+                return await c.post(path, json=dict(uin=uid, action="save", rules=rules))
+            self.assertEqual((await save(A, dict(pause=9, resume=8))).status, 400)
+            self.assertEqual((await save("*", dict(income=100))).status, 200)
+            self.assertEqual((await save(A, dict(income=200))).status, 200)
+            self.assertEqual(p._policy()["income"], 200)
+            self.assertEqual((await save(A, {})).status, 200)
+            self.assertEqual(p._policy()["income"], 100)
+            self.assertEqual(json.loads(p.conf.path.read_bytes())["offering_min_stamina"], 25)
+            self.assertNotIn("test-only", await (await c.get(path)).text())
+
+    async def test_schedule_and_recovery(self):
+        p = self.p
+        p.conf["automation_524"] = {A:validate(dict(start="21:00",end="02:00",pause=3,resume=20))}
+        with patch.object(p, "_estimated_stamina", side_effect=[2, 15, 20]):
+            self.assertEqual(p._pause_reason(datetime(2026,1,1,12)), "计划外")
+            for expected in ("等待恢复体力", "等待恢复体力", ""):
+                self.assertEqual(p._pause_reason(datetime(2026,1,1,1)), expected)
+        p.conf["automation_524"] = {A:dict(failures=2)}
+        p._fault("失败")
+        p._fault("失败")
+        self.assertTrue(p._managed_pause())
+        p._state["phase"] = PHASE_WAIT_BITE
+        self.assertFalse(p._managed_pause())
+        self.assertFalse(await p.cmd_cast())
+
+    async def test_item_limits(self):
+        p = self.p
+        rule = dict(reserve=1, daily=1, cooldown=60, age=1)
+        p.conf["automation_524"] = {A:validate(dict(items={"104":rule}))}
+        self.assertFalse(p._item_allowed(104))
+        p._state["last_bag_ts"] = time.time()
+        self.assertTrue(p._item_allowed(104))
+        p._mark_usage(104, True)
+        self.assertFalse(p._item_allowed(104))
+        p._state["usage_524"]["104"]["last"] -= 120
+        self.assertFalse(p._item_allowed(104))
+        p._state["usage_524"].clear()
+        p._state["items"][0]["held"] = 1
+        self.assertFalse(p._item_allowed(104))
+
+    async def test_use_only_matches_owner_and_item(self):
+        p = self.p
+        iid = str(item_catalog.id_by_name("寻宝罗盘"))
+        p._item_mode = lambda _: "use"
+        task = asyncio.create_task(p.cmd_use(iid))
+        for _ in range(10):
+            await asyncio.sleep(0)
+            if A in p._receipts:
+                break
+        self.assertIn(A, p._receipts)
+        self.assertFalse(await p.cmd_use(iid))
+        self.assertFalse(await p.cmd_cast())
+        self.assertTrue(await p.cmd_reel())
+        good = "使用了「寻宝罗盘」，接下来 6 次抛竿生效"
+        for wrong in (event(good,B),event(good,bot=B),event(good,group=B),
+                      event(good,age=90),event("使用了「罐装净潮」")):
+            p._receive_item(wrong)
+            self.assertFalse(p._receipts[A][-1].done())
+        p._receive_item(event(good))
+        self.assertTrue(await asyncio.wait_for(task, 1))
+        self.assertNotIn(A, p._receipts)
+
+    async def test_cleanse_and_wrong_owner(self):
+        p = self.p
+        p.conf["auto_cleanse_giant_wave"] = True
+        p._state.update(giant_wave_cleanse_pending=True,rare_effect_hot=True,rare_effect_layers=4)
+        self.assertFalse(await p.cmd_cast())
+        self.assertTrue(p._state["giant_wave_cleanse_inflight"])
+        text = "使用了「罐装净潮」"
+        self.assertFalse(p._rare_receipt(text,event(text, B)))
+        self.assertFalse(await p.cmd_cast())
+        self.assertEqual(self.hub.send_group_msg.await_count, 1)
+        self.assertTrue(p._rare_receipt(text,event(text)))
+        self.assertFalse(p._rare_cleanse_blocks_cast())
+        self.assertEqual(p._state["items"][0]["held"], 1)
+
+    async def test_rare_rotation_and_partial_delivery(self):
+        p = self.p
+        async def img(i):
+            return bytes([i])
+        async def send(i):
+            await p._notify_rare_admins(A,[A,B],[img(i),img(i+1)],"抛竿")
+        await send(1)
+        self.hub.send_private_msg.side_effect = [True,False,True]
+        with patch("app.rare_effects.asyncio.sleep", AsyncMock()):
+            await send(3)
+        calls = self.hub.send_private_msg.await_args_list
+        self.assertEqual([c.args[0] for c in calls], [A,B,A,B,B])
+        self.assertTrue(all(len(c.args[1])==3 for c in calls))
+        self.assertEqual([b["files"] for b in p._rare_cache[A]], [[bytes([3]),bytes([4])]])
+        self.hub.send_private_msg.side_effect = [True,False,False,False]
+        with patch("app.rare_effects.asyncio.sleep", AsyncMock()):
+            await send(5)
+        self.assertEqual(len(p._rare_cache[A]), 2)
+        self.assertEqual(p._rare_cache[A][-1]["pending"], {B})
+        p._rare_cache[A][-1]["ts"] -= 90000
+        p._prune_rare()
+        self.assertEqual(len(p._rare_cache[A]), 1)
+
+    async def test_priority_and_expiration(self):
+        order, gate, lane = [], asyncio.Event(), Lane()
+        async def send(n):
+            order.append(n)
+            if n == 4:
+                await gate.wait()
+        tasks = [asyncio.create_task(lane.run(n, 1, lambda i=n: send(i))) for n in (4,3,1,2,0)]
+        await asyncio.sleep(0)
+        self.assertFalse(await lane.run(3, .001, lambda: send(8)))
+        gate.set()
+        await asyncio.gather(*tasks)
+        self.assertEqual(order,[4,0,1,2,3])
+
+    async def test_isolated_ticks(self):
+        p = self.p
+        p._warn_hubs_down = lambda: None
+        p._retry_pending_queries = AsyncMock()
+        for n in (5,10,20):
+            p._all_uins = lambda: [str(10001+i) for i in range(n)]
+            seen = set()
+            gate = asyncio.Event()
+            async def tick():
+                uid = p._current_uin()
+                if uid == A:
+                    await gate.wait()
+                seen.add(uid)
+            p._tick_one = tick
+            await p._tick()
+            self.assertEqual(len(seen), n-1)
+            gate.set()
+            await asyncio.gather(*p._tick_jobs.values())
+            self.assertEqual(seen, set(p._all_uins()))
+
+    async def test_ocr_shared(self):
+        path = self.root/"sample"
+        path.write_bytes(b"test input")
+        with patch.object(ocr, "_run", return_value=("sample",[])) as run:
+            ocr._CACHE.clear()
+            result = await asyncio.gather(*(ocr.recognize(path) for _ in range(20)))
+            self.assertEqual(run.call_count,1)
+            self.assertEqual(result,[("sample",[])]*20)
+            ocr._CACHE.clear()
+
+    async def test_resume_and_backup(self):
+        class FakeReply:
+            def __init__(self, status, data, headers=None):
+                self.status, self.data, self.headers = status, data, headers or {}
+                self.content = self
+
+            async def iter_chunked(self, _):
+                yield self.data
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+        g = GitHubRelease()
+        headers = []
+        def get(url, **kw):
+            headers.append(kw)
+            if len(headers)==1:
+                return FakeReply(200,b"abc")
+            return FakeReply(206,b"def",{"Content-Range":"bytes 3-5/6"})
+        with patch.object(g,"_metadata",AsyncMock(return_value=dict(
+                tag_name="v5.24.0",assets=[dict(name="a.zip",id=42)]))), patch("asyncio.sleep",AsyncMock()):
+            self.assertEqual(await g.asset(SimpleNamespace(get=get),dict(tag_name="v5.24.0"),"a.zip",6),b"abcdef")
+        self.assertEqual(headers[1]["headers"]["Range"],"bytes=3-")
+        (self.root/"config").mkdir()
+        (self.root/"config/plugin.json").write_bytes(b"{}")
+        backup_settings(self.root,self.root,"5.24.0")
+        with zipfile.ZipFile(self.root/"settings-before.zip") as z:
+            self.assertEqual(z.read("config/plugin.json"), b"{}")
+
+
+    async def test_unattributed_bite(self):
+        self.p._state.update(phase=PHASE_WAIT_BITE, last_cast_group=G)
+        self.assertEqual(self.p._pick_unattributed_bite_owner(G), A)
+        self.p._accounts[B] = dict(phase=PHASE_WAIT_BITE,last_cast_group=G)
+        self.assertEqual(self.p._pick_unattributed_bite_owner(G), "")
+        self.assertFalse(self.p._offering_maybe_local(G,event("幽影","99999"),"幽影",[],"shade"))
+
+    async def test_template_and_account(self):
+        p = self.p
+        p._set_account_override(A,"group_a","11111")
+        self.assertEqual(p.group_a,"11111")
+        p._reset_account_overrides(A,["group_a"])
+        self.assertEqual(p.group_a,G)
+
+    async def test_report_once_and_offline(self):
+        p = self.p
+        p.conf["automation_524"] = {A:dict(report="00:00")}
+        self.hub.status = lambda: dict(connected=False)
+        p._tick_one = AsyncMock()
+        await p._account_tick(A)
+        self.assertIn(A,p._offline)
+        self.hub.status = lambda: dict(connected=True)
+        await p._account_tick(A)
+        await p._account_tick(A)
+        await asyncio.gather(*p._jobs)
+        self.assertNotIn(A,p._offline)
+        self.assertEqual(self.hub.send_private_msg.await_count,2)
+        self.assertEqual(p._tick_one.await_count,2)
+
+    async def test_rare_forward_nodes(self):
+        from app.onebot import OneBotHub
+        hub=OneBotHub(uin=A,host="127.0.0.1",port=0,path="/")
+        hub.send_action=AsyncMock(return_value={"status":"ok"})
+        self.p.hubs[A]=hub
+        async def image():return b"fake"
+        await self.p._notify_rare_admins(A,[B],[image(),image()],"抛竿")
+        action,payload=hub.send_action.await_args.args
+        self.assertEqual(action,"send_private_forward_msg")
+        self.assertEqual(len(payload["messages"]),3)
+        self.assertEqual(payload["messages"][0]["data"]["content"][0]["data"]["text"],"出红啦出红啦")
+
+    async def test_invalid_receipt_and_reel_priority(self):
+        p=self.p
+        p.conf["auto_cleanse_giant_wave"]=True
+        p._state.update(giant_wave_cleanse_inflight=True,giant_wave_cleanse_sent_ts=time.time()-40)
+        self.assertTrue(await p._send_rare_effect_cleanse())
+        self.assertFalse(p._rare_receipt("道具使用失败",event("道具使用失败")))
+        self.assertFalse(await p.cmd_cast())
+        self.assertTrue(await p.cmd_reel())
+        self.assertTrue(p._rare_receipt("罐装净潮使用失败",event("罐装净潮使用失败")))
+        self.assertFalse(p._rare_cleanse_blocks_cast())
+
+    async def test_receipt_worker_releases(self):
+        from app.messages import MessagesMixin
+        p=self.p
+        p._item_mode=lambda _: "use"
+        iid=str(item_catalog.id_by_name("寻宝罗盘"))
+        async def handle(plugin,ev):
+            if ev.message_str=="test":
+                await plugin.cmd_use(iid)
+        with patch.object(MessagesMixin,"on_group_message",handle):
+            await asyncio.wait_for(p.on_group_message(event("test")),2)
+            self.assertIn(A,p._receipts)
+            await p.on_group_message(event("使用了「寻宝罗盘」",mid=12))
+            await asyncio.gather(*p._jobs)
+            self.assertNotIn(A,p._receipts)
+            self.assertEqual(p._state["usage_524"][iid]["count"],1)
+
+    async def test_same_version_rollback_guard(self):
+        from app.cloud_update import CloudUpdater,atomic_json
+        updater=CloudUpdater(self.p,self.root)
+        updater.folder.mkdir(parents=True)
+        spec=dict(version="5.24.1",name="test.zip",size=1)
+        updater.offer=spec
+        atomic_json(updater.folder/"result.json",dict(state="failed",version=spec["version"]))
+        with patch.object(GitHubRelease,"latest",AsyncMock(return_value=dict(tag_name="v5.24.1"))), \
+                patch.object(GitHubRelease,"asset",AsyncMock(return_value=b"mock")) as asset, \
+                patch("app.cloud_update.verify_signature"), patch("app.cloud_update.select_package",return_value=spec):
+            await updater._update(True)
+            self.assertEqual(updater.state,"deferred")
+            self.assertEqual(asset.await_count,2)

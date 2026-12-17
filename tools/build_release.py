@@ -158,6 +158,7 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         "app/ocr_bootstrap.py",
         "app/profit.py",
         "app/rare_effects.py",
+        "app/runtime_524.py",
         "app/reel_words.py",
         "app/send_text.py",
         "app/snapshots.py",
@@ -179,6 +180,13 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         raise ValueError("Unexpected offering import")
     pc["app/main.py"] = pc["app/main.py"].replace(
         original, f"from .{module} import OfferingMixin".encode()
+    )
+    item_module = "items_" + version.replace(".", "_")
+    item_path = "app/" + item_module + ".py"
+    pc[item_path] = pc["app/items.py"]
+    shared.add(item_path)
+    pc["app/main.py"] = pc["app/main.py"].replace(
+        b"from .items import ItemsMixin", f"from .{item_module} import ItemsMixin".encode()
     )
     android = {"fish-new/" + n: pc[n] for n in sorted(shared)}
     packages = {

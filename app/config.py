@@ -161,6 +161,8 @@ class ConfigMixin:
         if not raw:
             return {}
         try:
+            if raw == getattr(self, "_parsed_accounts_key", None):
+                return self._parsed_accounts.copy()
             data = json.loads(raw)
         except Exception as exc:  # noqa: BLE001
             if not getattr(self, "_accounts_json_warned", False):
@@ -174,7 +176,8 @@ class ConfigMixin:
         if not isinstance(data, dict):
             return {}
         self._accounts_json_warned = False
-        return data
+        self._parsed_accounts_key, self._parsed_accounts = raw, data
+        return data.copy()
 
     def _account_override_for(self, uin: str) -> dict:
         """指定账号的配置覆盖；找不到时按 "*" 兜底。"""
@@ -235,8 +238,7 @@ class ConfigMixin:
         entry = data.get(target)
         if not isinstance(entry, dict):
             entry = {}
-            data[target] = entry
-        entry[str(key)] = value
+        data[target] = {**entry, str(key): value}
         self.apply_config({"accounts_json": json.dumps(data, ensure_ascii=False)})
 
     def _reset_account_overrides(self, uin: str, keys) -> list[str]:
@@ -261,6 +263,7 @@ class ConfigMixin:
         entry = data.get(target)
         if not isinstance(entry, dict):
             return []
+        entry = dict(entry)
         removed = [key for key in wanted if key in entry]
         if not removed:
             return []

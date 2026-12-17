@@ -120,10 +120,12 @@ class LoopMixin:
             claims = {}
             self._event_claims = claims
         now = time.time()
-        for old_key, row in list(claims.items()):
-            expires = float(row.get("expires") or 0) if isinstance(row, dict) else float(row or 0)
-            if expires <= now:
-                claims.pop(old_key, None)
+        if now >= getattr(self, "_claims_cleanup", 0):
+            self._claims_cleanup = now + 2
+            for old_key, row in list(claims.items()):
+                expires = float(row.get("expires") or 0) if isinstance(row, dict) else float(row or 0)
+                if expires <= now:
+                    claims.pop(old_key, None)
         prev = claims.get(key)
         if isinstance(prev, dict) and float(prev.get("expires") or 0) > now:
             same_account = (
@@ -256,11 +258,8 @@ class LoopMixin:
         """遍历账号各跑一次；每个账号用独立的 contextvar 隔离状态。"""
         self._expire_shade_holds()
         # /收益 是查询指令，放在 enabled 早退之前：总开关关闭时也能回复管理员。
-        if self._profit_queue:
-            try:
-                await self._flush_profit()
-            except Exception as e:  # noqa: BLE001
-                logger.exception(f"[{PLUGIN_NAME}] 收益队列发送异常: {e}")
+        if self._profit_queue and not self._profit_flushing:
+            self._background(self._flush_profit())
         uins = self._all_uins()
         window = self._stagger_window(uins)
         # 等咬钩账号每 tick 都做廉价检查，不能被错峰窗口拖到 35-50 秒后。
@@ -270,16 +269,18 @@ class LoopMixin:
             if uin not in window
             and str((self._accounts.get(uin) or {}).get("phase") or "") == PHASE_WAIT_BITE
         ]
-        for uin in urgent + window:
-            token = self._UIN.set(uin)
-            try:
-                # 重试必须在账号上下文内执行，否则会拿默认账号的 retry 键/发送通道
-                await self._retry_pending_queries()
-                await self._tick_one()
-            except Exception as e:  # noqa: BLE001
-                logger.exception(f"[{PLUGIN_NAME}] uin={uin} tick 异常: {e}")
-            finally:
-                self._UIN.reset(token)
+        for uid, job in list(self._tick_jobs.items()):
+            if job.done():
+                del self._tick_jobs[uid]
+        for uid in urgent + window:
+            if uid not in self._tick_jobs:
+                self._tick_jobs[uid] = self._background(self._account_tick(uid))
+        await asyncio.sleep(0)
+        if time.monotonic() >= self._last_cleanup:
+            self._last_cleanup = time.monotonic() + 60
+            from . import ocr
+            ocr.release_idle()
+            self._prune_rare()
         self._warn_hubs_down()
 
 
@@ -424,7 +425,7 @@ class LoopMixin:
         # 献祭提示/上供后的短暂 hold：只挡抛竿，不挡收竿和咬钩。
         # 主群 A/B 刚出献祭提示时，抛竿可能抢在结算前发出，被游戏当成
         # 下一次动作；这里按群暂停 10 秒，等游戏结算完再继续。
-        for hold_gid in (self.group_a, self.group_b):
+        for hold_gid in (() if self._state.get("phase") == PHASE_WAIT_BITE else (self.group_a, self.group_b)):
             if self._offering_hold_active(hold_gid):
                 diag(
                     "offer.hold_wait",
@@ -496,6 +497,9 @@ class LoopMixin:
         if self._state.get("giant_wave_cleanse_inflight"):
             if await self._send_rare_effect_cleanse():
                 return
+
+        if self._current_uin() in self._using:
+            return
 
         # 1) 签到：到点且当天没签过
         for t in self._signin_times():
@@ -906,7 +910,7 @@ class LoopMixin:
         self._state["last_cast_kind"] = action or mode
         cast_ok = await self.cmd_cast(reason="auto.cast", action=action)
         if not cast_ok and not self.dry_run:
-            if self._rare_cleanse_blocks_cast():
+            if self._rare_cleanse_blocks_cast() or self._current_uin() in self._using or self._pause_reason():
                 return
             # 明确失败（如协议端无连接）：不进等咬钩、不扣体力，短延迟重试，
             # 避免「消息没发出去却干等 300 秒咬钩超时」
@@ -980,7 +984,7 @@ class LoopMixin:
             first = False
             token = self._UIN.set(uin)
             try:
-                if not self.enabled:
+                if not self.enabled or self._pause_reason():
                     continue
                 items = self._state.get("items") or []
                 need_bag = (not items) or any(i.get("section") is None for i in items)

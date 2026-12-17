@@ -100,15 +100,42 @@ def select_package(data: bytes, platform: str, current: str, tag: str, android_a
 class GitHubRelease:
     base = f"https://github.com/{REPOSITORY}/releases"
 
+    api = f"https://api.github.com/repos/{REPOSITORY}/releases"
+
+    async def _metadata(self, session, suffix):
+        async with session.get(self.api + suffix, allow_redirects=False) as resp:
+            if resp.status != 200:
+                raise ConnectionError(f"GitHub API 返回 HTTP {resp.status}")
+            return json.loads(await self._read(resp, 1024*1024))
+
     async def latest(self, session) -> dict:
+        for attempt in range(3):
+            try:
+                if attempt == 1:
+                    release = await self._metadata(session, "/latest")
+                    tag = release["tag_name"]
+                    if not isinstance(tag, str) or not tag.startswith("v"):
+                        raise ValueError("无效的发布标签")
+                    version_tuple(tag[1:])
+                    return {"tag_name": tag}
+                return await self._latest(session)
+            except (aiohttp.ClientError, TimeoutError, OSError, KeyError, json.JSONDecodeError):
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(attempt+1)
+
+    async def _latest(self, session) -> dict:
         # The public release link works independently of the REST API quota.
         async with session.get(self.base + "/latest", allow_redirects=False) as resp:
             prefix = self.base + "/tag/v"
             location = resp.headers.get("Location", "")
-            if resp.status != 302 or not location.startswith(prefix):
-                raise ValueError(f"GitHub Release 查询失败（HTTP {resp.status}）")
+            if resp.status == 302 and not location.startswith(prefix):
+                raise ValueError("无效的更新跳转 HTTP 302")
+            if resp.status != 302:
+                raise ConnectionError(f"GitHub Release 查询失败（HTTP {resp.status}）")
             version = location[len(prefix):]
-            version_tuple(version)
+            if not re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}", version):
+                raise ValueError("无效的更新版本")
             return {"tag_name": "v" + version}
 
     @staticmethod
@@ -134,17 +161,69 @@ class GitHubRelease:
         if not tag.startswith("v") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
             raise ValueError("无效的更新地址")
         version_tuple(tag[1:])
-        location = f"{self.base}/download/{tag}/{name}"
-        async with session.get(location, allow_redirects=False) as resp:
-            if resp.status == 200:
-                return await self._read(resp, limit)
-            redirect = resp.headers.get("Location", "")
-            if resp.status != 302 or not self.cdn_allowed(redirect):
-                raise ValueError(f"GitHub 附件下载失败（HTTP {resp.status}）")
-        async with session.get(redirect, allow_redirects=False) as resp:
-            if resp.status != 200:
-                raise ValueError(f"GitHub CDN 下载失败（HTTP {resp.status}）")
-            return await self._read(resp, limit)
+        partial = bytearray()
+        for attempt in range(3):
+            location = f"{self.base}/download/{tag}/{name}"
+            options = {}
+            try:
+                if attempt == 1:
+                    meta = await self._metadata(session, "/tags/" + tag)
+                    aid = next((a.get("id") for a in meta["assets"] if a.get("name") == name), None)
+                    if type(aid) is not int or meta["tag_name"] != tag:
+                        raise ConnectionError("发布附件尚未同步")
+                    location = f"{self.api}/assets/{aid}"
+                    options["headers"] = {"Accept": "application/octet-stream"}
+                if partial:
+                    options.setdefault("headers", {})["Range"] = f"bytes={len(partial)}-"
+                for hop in range(2):
+                    async with session.get(location, allow_redirects=False, **options) as resp:
+                        if resp.status == 302 and hop == 0:
+                            location = resp.headers.get("Location", "")
+                            if not self.cdn_allowed(location):
+                                raise ValueError("非法附件跳转")
+                            options = {"headers":{"Range":f"bytes={len(partial)}-"}} if partial else {}
+                            continue
+                        if resp.status == 206 and partial:
+                            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", resp.headers.get("Content-Range", ""))
+                            if not match or int(match[1]) != len(partial) or int(match[3]) != limit:
+                                partial.clear()
+                                raise ConnectionError("下载范围不一致")
+                        elif resp.status == 200:
+                            partial.clear()
+                        else:
+                            if resp.status == 416:
+                                partial.clear()
+                            raise ConnectionError(f"附件下载 HTTP {resp.status}")
+                        async for chunk in resp.content.iter_chunked(65536):
+                            if len(partial) + len(chunk) > limit:
+                                raise ValueError("更新下载超出签名大小")
+                            partial.extend(chunk)
+                        if name.endswith(".zip") and len(partial) != limit:
+                            raise ConnectionError("下载不完整")
+                        return bytes(partial)
+            except (aiohttp.ClientError, TimeoutError, OSError, KeyError, json.JSONDecodeError):
+                if attempt == 2:
+                    raise
+                if not name.endswith(".zip"):
+                    partial.clear()
+                await asyncio.sleep(attempt + 1)
+
+
+def backup_settings(root, folder, version):
+    """One local pre-install snapshot. Never copied into release packages."""
+    import zipfile
+    dest = folder / "settings-before.zip"
+    temp = dest.with_suffix(".tmp")
+    with zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as out:
+        out.writestr("target.txt", version)
+        for directory in ("config", "data"):
+            for path in (root / directory).glob("*.json"):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                if directory == "data" and "policy" not in path.name:
+                    continue
+                out.write(path, path.relative_to(root).as_posix())
+    temp.replace(dest)
 
 
 class CloudUpdater:
@@ -176,7 +255,12 @@ class CloudUpdater:
         while time.monotonic() < end:
             states = [self.plugin._accounts.get(uin, {}) for uin in self.plugin._all_uins()]
             lock = getattr(self.plugin, "_global_send_lock", None)
-            busy = self.plugin._bite_sending or (lock and lock.locked())
+            busy = (self.plugin._bite_sending or (lock and lock.locked())
+                    or getattr(self.plugin, "_receipts", {}) or getattr(self.plugin, "_using", set())
+                    or getattr(self.plugin, "_rare_tasks", set())
+                    or any(lane.waiting for lane in getattr(self.plugin, "_lanes", {}).values())
+                    or any(time.monotonic()-v["started"] < 60 for v in
+                           getattr(self.plugin, "_charm_requests", {}).values()))
             if not busy and not any(
                 state.get("phase") == PHASE_WAIT_BITE or state.get("giant_wave_cleanse_inflight")
                 or state.get("harvest_bag_pending") or state.get("refresh_stage")
@@ -223,6 +307,7 @@ class CloudUpdater:
                 self.state, self.detail = "deferred", "等待收竿超时，已恢复调度"
                 return
             self.state, self.detail = "installing", spec["version"]
+            await asyncio.to_thread(backup_settings, self.root, self.folder, spec["version"])
             archive = self.folder / f"{self.platform}.zip"
             archive.write_bytes(package)
             if self.platform == "pc":
@@ -245,7 +330,7 @@ class CloudUpdater:
                 raise ValueError("安卓启动器未接收更新")
             finally:
                 request.unlink(missing_ok=True)
-        except (aiohttp.ClientError, TimeoutError, ImportError, KeyError, OSError, TypeError, ValueError) as exc:
+        except (aiohttp.ClientError, TimeoutError, ImportError, KeyError, OSError, TypeError, ValueError, AttributeError) as exc:
             # Do not log exceptions from the HTTP client, which can include signed CDN URLs.
             self.state = "failed"
             self.detail = str(exc) if isinstance(exc, ValueError) else f"更新未完成（{type(exc).__name__}）"

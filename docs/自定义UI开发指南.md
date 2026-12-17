@@ -51,6 +51,101 @@ fetch("/api/status", { headers })
 
 配置页以服务端的 Schema 和账号字段为准，保留布尔值 `false`、数字 `0` 和空串。账号模板提供默认设置，账号覆盖只写这一号单独配置的字段。通过 `account_reset` 删除覆盖后，界面应重新显示继承后的值和来源。巨浪净化和出红通知是两项独立开关。
 
+## 5.24.0 的自动策略接口
+
+默认界面分为总览、账号、策略、统计、日志和设置。自定义主题可以自行安排入口。建议把钓鱼默认值与托管规则放在同一页，仍分别保存到 `/api/config` 和 `/api/automation`。账号接入继续使用部署端原有的账号管理页面，避免假定两端具备相同的接入选项。
+
+### 读取和保存
+
+`GET /api/automation` 返回以下四部分。旧版返回 404 时隐藏相关控件，保留原有钓鱼功能。403 表示访问被拒绝，应提示用户重新打开带有正确令牌的控制台。
+
+| 字段 | 内容 |
+| --- | --- |
+| `defaults` | 内置默认值。时间为空，数字为 0，通知关闭，规则表为空。 |
+| `rules` | 以字符串账号为键，`"*"` 为全局覆盖。缺少某键时继承上层。 |
+| `accounts` | 活动账号的运行摘要，按账号字符串索引。 |
+| `events` | 本次进程最近最多 500 组诊断事件，按时间升序。 |
+
+按 `defaults → rules["*"] → rules[uin]` 浅合并。一个账号显式保存 `items` 后会替换整张全局道具表。省略 `items` 会继承全局表，传入 `items: {}` 会清空该账号继承的道具限制。保留字段的数字、布尔类型。
+
+`POST /api/automation` 必须同源，使用 `Content-Type: application/json`。成功时返回与 GET 相同的结构。400 表示字段值、账号或操作无效，415 表示请求类型不正确。不要假定错误响应总是 JSON。
+
+```js
+// 与上面的最小示例共用 headers，所有写操作均由用户点击触发。
+async function automation(body) {
+  const response = await fetch("/api/automation", {
+    method: body ? "POST" : "GET",
+    cache: "no-store",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  if (!response.ok) throw Error("策略接口 " + response.status);
+  return response.json();
+}
+async function setSchedule(uin, start, end) {
+  const data = await automation();
+  if (!data.accounts[uin]) throw Error("请选择活动账号");
+  // save 替换这个范围的全部覆盖。只合并原有覆盖，避免把继承值写死。
+  const rules = { ...data.rules[uin], start, end };
+  return automation({ action: "save", uin, rules });
+}
+```
+
+以下示例只使用合成账号。实际界面请从 `accounts` 选择账号，禁止自动套用示例。
+
+```json
+{
+  "action": "save",
+  "uin": "10001",
+  "rules": {
+    "start": "21:00",
+    "end": "02:00",
+    "pause": 5,
+    "resume": 30,
+    "income": 0,
+    "failures": 3,
+    "notify": true,
+    "report": "23:55",
+    "items": {
+      "104": { "reserve": 1, "daily": 2, "cooldown": 300, "age": 60 }
+    }
+  }
+}
+```
+
+| 字段 | 规则 |
+| --- | --- |
+| `start`、`end` | 运行设备本地时间，HH:MM，包含开始、不含结束。允许跨午夜。两项都空关闭，非空时两项须不同。 |
+| `pause`、`resume` | 估算体力 ≤ 暂停值时休息，≥ 恢复值时继续。要求 0 < 暂停值 < 恢复值，或两者均为 0。 |
+| `income` | 以当天已有钓鱼记录的收益为准，达到目标暂停，0 关闭。没有可用记录时显示未知。 |
+| `failures`、`notify` | 连续异常达到正整数阈值后暂停，0 关闭。开启布尔通知后，在进入异常暂停时私聊管理员。 |
+| `report` | 到指定 HH:MM 后每天尝试一次当日收益私聊，空串关闭。重启后当天已登记的不再重发。 |
+| `items` | 最多 128 项，以图鉴 ID 字符串为键。只限制已有自动使用流程。104 仍需专用净化开关及原有触发条件。 |
+| `reserve`、`daily` | 最低保留数量和每日成功使用上限，整数 0–99999，0 表示不限。 |
+| `cooldown`、`age` | 使用冷却为 0–86400 秒。快照有效期为 0–1440 分钟，0 或省略按 60 分钟。规则所需快照缺失或过期时跳过，不额外查询。 |
+
+- 清除账号覆盖用 `{"action":"save","uin":"10001","rules":{}}`。清除全局覆盖时将账号换成 `"*"`，操作前应二次确认。
+- 单独移除一项覆盖时，在已读取的当前范围对象上删除对应属性，再将其余属性保存。
+- 清除连续异常用 `{"action":"resume","uin":"10001"}`，不改变运行时段、收益、体力和其他限制。下一轮调度将重新评估状态。
+- 普通道具等候有效游戏回执最多 20 秒，未确认时暂停该道具重试 120 秒。104 超时只告警并继续等回执，不应由 UI 自动解除。已经抛出的竿仍允许收竿。
+- 策略不能解除全局道具禁用。护符默认关闭，用户明确选为丢弃后由后端核对二次确认，主题不要模拟发送“是”。
+
+### 统计、出红与诊断
+
+`accounts[uin]` 提供 `paused`（暂停原因）、`errors`（连续异常次数）、`queue`（含执行中发送的队列深度）、`waiting`（等待的道具 ID、护符或空串）、`income`、`casts` 和 `rare`。收益或抛竿数为 `null` 时显示“暂无记录”。`rare` 是当天进入出红通知流程的次数，不能作为确认稀有鱼数量。
+
+出红图片按账号和时间窗采集，多图随标题一起合并转发。只对未获成功回执的管理员追加最多两次重试。下次完整送达后释放上次成功批次。缓存仅在内存中，重启即清空，每账号最多 3 批，最多保留 24 小时，跨账号留存上限 64 MiB。每轮最多 16 张、单张 8 MiB、整轮 16 MiB。不会清理协议端原始媒体。没有图片馆接口，请勿轮询图片、触发额外背包查询或新增 OCR。
+
+`events[]` 包含秒级时间戳 `ts`、账号 `uin`、分类 `category`（`run`、`offer`、`error`、`debug`）、说明 `code`、合并次数 `count` 和辅助数值 `values`。同账号同类重复事件在 60 秒内合并。使用 `new Date(event.ts * 1000)` 显示时间。导出时用临时编号代替账号，只保留时间、分类、预定义说明、次数和数值。不要拼入原始聊天、图片链接、配置或令牌。
+
+详细日志可通过 `GET /api/logs?source=backend&preset=local&lines=200` 获取，支持 `uin`、`evt`、`q` 和 `after` 筛选。其他来源有 `profit` 和 `offering`。用 `GET /api/stats/daily` 获取历史收益，`GET /api/offerings` 获取祭品统计。后台标签页停止轮询，前台轻量状态建议至少间隔 5 秒，策略、统计和日志在进入页面时再加载。避免刷新覆盖未保存的编辑。
+
+### 云更新交互
+
+优先复用 `data-fish-update` 按钮。自行设计时使用 `GET /api/update/cloud` 读取状态，POST 同一路径传 `{"action":"refresh"}` 或 `{"action":"check"}`。前者受一小时冷却限制，返回 `skipped` 时无需弹窗。仅当 `state` 为 `available` 且用户确认后，才发送 `{action:"install", version:结果.detail, confirmed:true}`。遇到 409 重新检测，不要重复提交。下载重试与同一次下载内的断点续传由后端处理，UI 不自行下载或解压。
+
+状态依次可能出现 `checking`、`downloading`、`waiting`、`installing`。重启后读取 `current` 核对目标版本，`failed` 或 `deferred` 时展示 `detail`。从 5.24.0 发起后续安装时会在本机保存最近一次配置备份，勿将其作为诊断附件导出。
+
 ## 安卓启动器外观
 
 ZIP 根目录可带 `launcher.json`，用于控制启动器配色与圆角。可参考 `custom-ui/hyperos58/launcher.json` 中的 `name`、`bg`、`card`、`ink`、`accent` 和 `cardRadius`。Web CSS 在 PC 和安卓浏览器均可使用，启动器外观字段由安卓读取。
@@ -58,6 +153,8 @@ ZIP 根目录可带 `launcher.json`，用于控制启动器配色与圆角。可
 云端更新入口为 `/update`，客户端匿名访问 GitHub。控制台会为导入的主题加载 `/assets/update-check.js`，在入口页放置 `<button type="button" data-fish-update>检测更新</button>` 即可接入。刷新自动检测有一小时冷却，手动检测不受限制。仅在弹窗确认后下载，收竿后安装。自定义主题调用本机 API 时通过 `X-Token` 发送 WebUI 令牌。演示数据应使用合成账号和群号，示例中令牌留空。
 
 ## 发布前验证
+
+- 用测试账号验证跨午夜、暂停后收竿、规则继承、网络中断和过期快照。检查导出文件没有账号、令牌和原始消息。
 
 - 检查桌面宽度和手机宽度，确认小屏上的账号编辑、深浅色主题和长名称可用。
 - 用测试账号验证开关关闭、模板继承、恢复默认和日志刷新。

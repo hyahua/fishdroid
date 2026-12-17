@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import sys
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,20 @@ _INFLIGHT: dict[tuple[asyncio.AbstractEventLoop, str], asyncio.Task] = {}
 # 按完整内容缓存。
 _CACHE: OrderedDict[str, tuple[str, list[dict[str, Any]]]] = OrderedDict()
 _CACHE_MAX = 8
+_LAST_USE = 0.0
+
+
+def release_idle():
+    """Drop idle model references only. Retain the existing recognition cache."""
+    global _ENGINE
+    if _ENGINE is None or _INFLIGHT or not _LAST_USE or time.monotonic() - _LAST_USE < 900:
+        return
+    if _LOCK.acquire(blocking=False):
+        try:
+            if not _INFLIGHT:
+                _ENGINE = None
+        finally:
+            _LOCK.release()
 
 
 def set_threads(n: int) -> None:
@@ -173,6 +188,8 @@ def _file_key(path: str) -> str:
 
 async def recognize(path: str | Path) -> tuple[str, list[dict[str, Any]]]:
     """异步识别一张图，返回 (拼接全文, 带坐标的框)。识别失败返回空。"""
+    global _LAST_USE
+    _LAST_USE = time.monotonic()
     p = str(path)
     if not Path(p).exists():
         logger.warning(f"[fishing_auto] 图片不存在: {p}")

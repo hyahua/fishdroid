@@ -25,10 +25,12 @@ from .sender import SenderMixin
 from .state import StateMixin
 from .rare_effects import RareEffectsMixin
 
-VERSION = "5.23.9"
+from .runtime_524 import RuntimeMixin
+
+VERSION = "5.24.0"
 
 
-class Main(CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
+class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
              CastingMixin, StaminaMixin, RecordsMixin, MessagesMixin, ProfitMixin,
              LoopMixin, OfferingMixin, ConsoleMixin, CommandMixin):
     VERSION = VERSION
@@ -39,6 +41,7 @@ class Main(CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderM
     )
 
     def __init__(self, hubs: dict[str, OneBotHub], conf: JsonConfig | None = None):
+        self._init_runtime()
         self._charm_requests = {}
         self._discard_busy = set()
         self._rare_images = {}
@@ -127,7 +130,7 @@ class Main(CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderM
             self._save_state()
 
         if uins:
-            asyncio.create_task(self._bootstrap())
+            self._background(self._bootstrap())
 
     def _log_effective_config(self, uins: list[str]) -> None:
         """启动时把每个账号的生效配置写进日志，避免“面板开了但引擎没开”。"""
@@ -159,6 +162,13 @@ class Main(CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderM
         if self._task and not self._task.done():
             self._task.cancel()
             logger.info("[fishing] 调度循环已停止")
+        pending = self._jobs | self._rare_tasks | {
+            t for window in self._rare_images.values() for t in window.values()}
+        if self._task:
+            pending.add(self._task)
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
         self._task = None
         self._flush_state()
         book = self._offering_book_obj
@@ -180,6 +190,7 @@ class Main(CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderM
         last_exc: Exception | None = None
         for attempt in range(20):
             app = webui.build_app(self)
+            self._bind_runtime(app)
             # 5.23.7 的安装器保留平台原有的 item-list.js。由签名包提供新资源。
             from pathlib import Path
             asset = Path(__file__).resolve().parents[1] / "web/assets/item-list-5238.js"
@@ -190,6 +201,24 @@ class Main(CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderM
                         return web.FileResponse(asset, headers={"Cache-Control": "no-cache"})
                     return await handler(request)
                 app.middlewares.append(item_list)
+            @web.middleware
+            async def default_console(request, handler):
+                if request.path == "/assets/console-pc.js" and request.method == "GET":
+                    js = asset.with_name("console-pc.js")
+                    if js.is_file():
+                        text = js.read_text("utf-8-sig")
+                        text = text.replace('"offering", "overview", "settings"].indexOf(view)',
+                                            '"offering", "overview", "settings", "automation"].indexOf(view)')
+                        text = text.replace('switchSettingsTab("defaults");',
+                                            'if(document.querySelector("#auto524")){document.querySelector(\'[data-view-link="automation"]\').click();document.querySelector("#auto524 details:last-child").open=true;}else switchSettingsTab("defaults");')
+                        text = text.replace("setInterval(pollVisibleStatus, 2500)",
+                                            "setInterval(pollVisibleStatus, 5000)")
+                        text = text.replace("if (!document.hidden) refreshAccountEntries();",
+                                            "if (!document.hidden && location.hash === '#accounts') refreshAccountEntries();")
+                        return web.Response(text=text, content_type="application/javascript",
+                                            headers={"Cache-Control": "no-cache"})
+                return await handler(request)
+            app.middlewares.append(default_console)
             runner = web.AppRunner(app)
             try:
                 await runner.setup()

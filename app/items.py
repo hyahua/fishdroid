@@ -37,7 +37,7 @@ class ItemsMixin:
 
     def _can_auto_use(self, item: dict) -> bool:
         if not item_catalog.is_bait(item.get("id")):
-            return self._item_mode(item.get("id")) == "use"
+            return self._item_mode(item.get("id")) == "use" and self._item_allowed(item.get("id"))
         return False
 
     def _can_auto_equip(self, item: dict) -> bool:
@@ -1081,7 +1081,6 @@ class ItemsMixin:
         if not await self.cmd_use(str(cand["id"])):
             self._log_event("[免体力] 指令发送失败，取消这次尝试")
             return False
-        await asyncio.sleep(4)
         if self._last_use_failed:
             self._log_event("[免体力] 使用失败，取消这次尝试")
             return False
@@ -1280,7 +1279,6 @@ class ItemsMixin:
         if not await self.cmd_use(str(item["id"])):
             self._log_event("[体力药] 指令发送失败，先不用了")
             return False
-        await asyncio.sleep(4)
         if self._last_use_failed:
             self._log_event("[体力药] 使用失败，先不用了")
             return False
@@ -1848,7 +1846,6 @@ class ItemsMixin:
                 )
                 continue
 
-            await asyncio.sleep(4)  # 等机器人回执，别抢着抛竿
             if self._last_use_failed:
                 self._log_event("[决策] 上一条使用失败，本轮停止")
                 return False

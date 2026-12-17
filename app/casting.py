@@ -261,14 +261,19 @@ class CastingMixin:
     async def cmd_cast(self, reason: str = "cast", action: str | None = None) -> bool:
         """发送抛竿；编织按内部阶段发编织/普通竿，丰收变体成功后落 CD 排期。"""
         updater = getattr(self, "cloud_updater", None)
-        if self._pending_charm() or (updater and updater.draining):
+        if (self._pending_charm() or (updater and updater.draining)
+                or self._current_uin() in self._receipts or self._pause_reason()):
             return False
         mode = self.fishing_mode()
-        if await self._send_rare_effect_cleanse():
+        if self._current_uin() in self._using or await self._send_rare_effect_cleanse():
             return False
         act = action or self.cast_action()
         cmd = self.cast_command(act)
-        ok = await self._send(self.group_b, cmd, with_at=False, reason=reason)
+        if "渎神" in cmd and not self._can_pay_blasphemy():
+            cmd = cmd.replace("渎神", "").strip()
+            if not cmd:
+                return False
+        ok = await self._send(self.group_b, cmd, with_at=False, reason="cast." + reason)
         if ok:
             # 记下这一竿发在哪个群/什么时间：献祭提示偶尔只 @ 占位号（@227），
             # 采集层要靠「刚在哪个群抛过竿」反推是哪个本地号。
@@ -328,7 +333,7 @@ class CastingMixin:
 
         word = pick_reel_word(self)
         text = word if word else "收竿"
-        ok = await self._send(self.group_b, text, with_at=False, reason=reason)
+        ok = await self._send(self.group_b, text, with_at=False, reason="reel." + reason)
         if ok:
             now = time.time()
             self._state["last_reel_ts"] = now
@@ -339,6 +344,7 @@ class CastingMixin:
                 fallback = reason in {"auto.shortage_clean", "auto.cast_ack", "auto.timeout", "auto.bite_recover"}
                 if not fallback or uin not in self._rare_images:
                     self._state["rare_window_start"] = now
+                    self._drop_window(uin)
                     self._rare_images[uin] = {}
                 else:
                     self._log_event(f"[出红] {reason} 保留原收竿窗口，图片={len(self._rare_images[uin])}")

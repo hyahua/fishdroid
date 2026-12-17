@@ -901,11 +901,18 @@ class OfferingBook:
                     self._settlement_seen = {
                         k: ts for k, ts in seen.items() if ts >= cutoff
                     }
+                if not rec["answer"]:
+                    rec["missing_reason"] = (
+                        "未匹配提示" if not slot else "多条候选冲突" if slot.get("_ambiguous")
+                        else "候选证据不足" if slot.get("_weak") else
+                        "已过滤控制指令" if slot.get("_control") else "未收到有效回答"
+                    )
                 self._buffer.append(rec)
                 # 多目标提示：同一条结算给其余目标也各记一笔
                 for extra in [t for t in mentioned[1:] if (group_id, t) in self._pending]:
                     extra_slot = self._pending.pop((group_id, extra), None)
                     extra_rec = dict(rec)
+                    extra_rec.pop("missing_reason", None)
                     extra_rec["uin"] = extra
                     extra_rec["prompt"] = (extra_slot or {}).get("prompt")
                     extra_rec["_ids"] = (extra_slot or {}).get("_ids", set())
@@ -982,6 +989,7 @@ class OfferingBook:
                         and reply_id in rec.get("_ids", ()) and not rec.get("answer")
                         and now - rec["_final_ts"] <= self.AMEND_WINDOW):
                     raw = str(answer_text or text or "")
+                    rec.pop("missing_reason", None)
                     rec.update(answer=value, raw_answer=raw, cast_offering=cast,
                                answer_kind=answer_kind or "unknown")
                     return "[献祭] 已按引用补全延迟回答"
@@ -1612,12 +1620,9 @@ class OfferingBook:
             if not rows:
                 lines.append("暂无可排名的供奉词")
                 return
-            top = rows[0]
-            lines.append(f"最高 {top['max']:+d}{unit}  {self._display_answer(top)}")
-            if top["min"] != top["max"]:
-                lines.append(f"{top['n']} 次中 {top['max_count']} 次达到最高，最低 {top['min']:+d}，未达最高 {1 - top['max_count']/top['n']:.2%}")
-            else:
-                lines[-1] += f"  ×{top['n']}"
+            for index, row in enumerate(rows[:3], 1):
+                lines.append(f"{index}. {row['max']:+d}{unit}  {self._display_answer(row)}")
+                lines.append(f"    达到最高 {row['max_count']}/{row['n']} 次 · {row['max_count']/row['n']:.0%}")
             pick, guard = self._safeguard_pick(rows, "max")
             if guard:
                 lines.append(f"保险推荐 {pick['max']:+d}{unit}  {self._display_answer(pick)}")
@@ -2690,6 +2695,9 @@ class OfferingMixin:
             # “抛竿”交给记录器结合玩家归属、引用及结算判断。
             if self._looks_like_control_command(full or text) and clean_answer(full or text) != "抛竿":
                 local_sender = sender in self._local_uins()
+                pending = book._pending.get((str(group_id), str(sender)))
+                if pending:
+                    pending["_control"] = True
                 diag("offer.skip", "INFO", reason="control_command",
                      scope="local" if local_sender else "remote",
                      receiver=event.get_self_id(), target=sender,
@@ -2743,6 +2751,13 @@ class OfferingMixin:
             reply_id=reply_id,
             local_sender=not is_bot and sender in self._local_uins(),
         )
+        if note and is_bot and "结算 →" in note and book._buffer:
+            for rec in reversed(book._buffer):
+                if rec.get("group") != group_id or rec.get("uin") not in book_targets:
+                    continue
+                if rec.get("missing_reason"):
+                    self._event("offer", rec["missing_reason"])
+                break
         if note and not is_bot:
             # 仅记录空白和不可见字符的位置，不把消息正文再复制到诊断字段。
             spaces = [f"{i}:U+{ord(c):04X}" for i, c in enumerate(raw_full[:400])
