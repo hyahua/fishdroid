@@ -506,3 +506,91 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p._events[-1]["category"],"error")
         self.assertFalse(p._processing_images)
         self.hub.send_group_msg.assert_not_awaited()
+
+    def route_fixture(self):
+        p=self.p
+        p._accounts[B]=dict(p._state)
+        p.hubs[B]=SimpleNamespace(status=lambda:{"connected":True})
+        p._state.update(last_cast_ts=time.time()-26,phase=PHASE_WAIT_BITE,
+                        cast_started_ts=time.time()-24,last_cast_group=G,cycle=35)
+        def message(text,receiver=A,age=0,mid=100,target=A):
+            data=event(text,target,age=age,mid=mid).payload.copy()
+            data["self_id"]=receiver
+            return OneBotEvent(data)
+        return p,message
+
+    async def test_late_previous_cycle_copy(self):
+        p,msg=self.route_fixture()
+        await p.on_group_message(msg("爆竿了，快来！",B,53))
+        self.hub.send_group_msg.assert_not_awaited()
+        self.assertEqual(p._state["phase"],PHASE_WAIT_BITE)
+        await p.on_group_message(msg("咬钩了，快来！",A,0,101))
+        self.hub.send_group_msg.assert_awaited_once()
+        await p.on_group_message(msg("开始抛竿 当前体力 1/180",B,27,102))
+        await p.on_group_message(msg("开始抛竿 当前体力 1/180",A,0,103))
+        self.assertNotEqual(p._state["phase"],PHASE_WAIT_BITE)
+        self.assertNotEqual(p._state.get("stamina"),1)
+
+    async def test_first_valid_copy_and_new_cycle(self):
+        p,msg=self.route_fixture()
+        for receiver in (B,A):
+            await p.on_group_message(msg("咬钩了，快来！",receiver,0,101))
+        self.hub.send_group_msg.assert_awaited_once()
+        p._state.update(cycle=36,last_send_ts=0,last_reel_ts=time.time()-10,
+                        phase=PHASE_WAIT_BITE,last_cast_ts=time.time()-4,cast_started_ts=time.time()-3)
+        await p.on_group_message(msg("咬钩了，快来！",A,0,103))
+        self.assertEqual(self.hub.send_group_msg.await_count,2)
+
+    async def test_route_isolation_and_recovery(self):
+        p,msg=self.route_fixture()
+        p._router.admit(msg("咬钩了，快来！",B,53))
+        self.assertTrue(p._router.status(B)["isolated"])
+        self.assertFalse(p._router.admit(msg("咬钩了，快来！",B,0,200)))
+        self.assertTrue(p._router.admit(msg("使用了「罐装净潮」",B,0,201,B)))
+        for i in range(4):
+            p._router.admit(msg("正常"+str(i),B,0,300+i,B))
+        self.assertFalse(p._router.status(B)["isolated"])
+        self.assertFalse(p._router.admit(msg("使用了「罐装净潮」",B,0,501,A)))
+        self.assertTrue(p._router.admit(msg("使用了「罐装净潮」",A,0,502,A)))
+
+    async def test_group_primary_and_takeover(self):
+        from app.messages import MessagesMixin
+        p,msg=self.route_fixture()
+        seen=[]
+        async def handle(plugin,e):
+            seen.append((e.get_self_id(),e.message_str))
+        with patch.object(MessagesMixin,"on_group_message",handle):
+            for i in range(2):
+                await asyncio.gather(*(p.on_group_message(msg("公共消息"+str(i),u,0,500+i,"99999"))
+                                       for u in (A,B)))
+                await asyncio.sleep(.2)
+            self.assertEqual(len(seen),2)
+            primary=next(u for u in (A,B) if p._router.status(u)["primary"])
+            other=A if primary==B else B
+            p.hubs[primary]=SimpleNamespace(status=lambda:{"connected":False})
+            await p.on_group_message(msg("接管",other,0,505,"99999"))
+            self.assertEqual(seen[-1],(other,"接管"))
+            self.assertTrue(p._router.status(other)["primary"])
+
+    async def test_stuck_reel_recovery(self):
+        p,msg=self.route_fixture()
+        cast=time.time()-620
+        p._state.update(last_cast_ts=cast,last_reel_ts=cast+12,cast_started_ts=cast+12.1,
+                        last_reel_group="99999",next_cast_at=0)
+        self.assertFalse(p._recover_closed_cycle(A))
+        p._state["last_reel_group"]=G
+        self.assertTrue(p._recover_closed_cycle(A))
+        self.assertFalse(p._recover_closed_cycle(A))
+        self.assertNotEqual(p._state["phase"],PHASE_WAIT_BITE)
+        self.assertGreater(p._state["next_cast_at"],time.time())
+        self.hub.send_group_msg.assert_not_awaited()
+
+    async def test_rewritten_timestamp_foreign_repeat(self):
+        p,msg=self.route_fixture()
+        await p.on_group_message(msg("爆竿了，快来！",A,0,10))
+        p._state.update(cycle=36,last_send_ts=0,last_reel_ts=time.time()-35,
+                        phase=PHASE_WAIT_BITE,last_cast_ts=time.time()-25,cast_started_ts=time.time()-23)
+        await p.on_group_message(msg("爆竿了，快来！",B,0,11))
+        self.hub.send_group_msg.assert_awaited_once()
+        await p.on_group_message(msg("咬钩了，快来！",B,0,12))
+        self.assertEqual(self.hub.send_group_msg.await_count,2)

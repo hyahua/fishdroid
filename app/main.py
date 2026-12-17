@@ -27,7 +27,7 @@ from .rare_effects import RareEffectsMixin
 
 from .runtime_524 import RuntimeMixin
 
-VERSION = "5.26.0"
+VERSION = "5.27.0"
 
 
 class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,

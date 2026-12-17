@@ -15,7 +15,8 @@ from datetime import datetime, timedelta
 from . import item_catalog, parser
 from .daily_stats import get_daily_stats
 from .logutil import logger
-from .state import PHASE_WAIT_BITE
+from .state import PHASE_WAIT_BITE, PHASE_COOLDOWN
+from .receiver_527 import Receiver, INCOMING
 
 DEFAULTS = dict(start="", end="", pause=0, resume=0, income=0, failures=0,
                 notify=False, report="", items={})
@@ -143,6 +144,8 @@ class RuntimeMixin:
 
 
     def _init_runtime(self):
+        self._local_block = contextvars.ContextVar("send_block",default=False)
+        self._router = Receiver(self)
         self._written = None
         self._reeling = set()
         self._tick_errors = {}
@@ -342,11 +345,13 @@ class RuntimeMixin:
             if priority in (0,3) and cycle != self._state.get("cycle", 0):
                 self._event("debug", "旧轮次排队指令已取消", cycle=cycle)
                 return False
+            block = self._local_block.set(False)
             token = TICKET.set((uid, priority, expiry, reason, text))
             try:
                 return await super(RuntimeMixin, self)._send(group_id, text, with_at, label, reason)
             finally:
                 TICKET.reset(token)
+                self._local_block.reset(block)
         ok = await self._lanes.setdefault(uid, Lane()).run(priority, expiry-time.monotonic(), send)
         if not ok and time.monotonic() >= expiry:
             self._event("error", "发送队列超时", priority=priority, cycle=cycle)
@@ -363,6 +368,7 @@ class RuntimeMixin:
             return await lane.run(1, 15, reply)
         if ticket:
             uid, priority, expiry, reason, text = ticket
+            self._local_block.set(True)
             if (uid != self._current_uin() or time.monotonic() > expiry or not self.enabled
                     or self.dry_run or (priority >= 2 and uid in self._receipts)
                     or (priority == 3 and (self._pause_reason() or self._rare_cleanse_blocks_cast()
@@ -400,6 +406,7 @@ class RuntimeMixin:
                     return False
                 self._receipts[uid] = (iid, group_id, self.game_bot, time.time(),
                                        asyncio.get_running_loop().create_future())
+            self._local_block.set(False)
         return await super()._send_chain(group_id, chain, *args, **kwargs)
 
     def _receive_item(self, event):
@@ -463,6 +470,7 @@ class RuntimeMixin:
     async def _handle_image(self, comp, expect=None, event=None):
         # The platform adapter has already saved the file when it enters the OCR gate.
         from . import ocr
+        release = RELEASE.get()
         if not self._get("cloud_mode", False):
             return await super()._handle_image(comp, expect, event=event)
         try:
@@ -475,6 +483,8 @@ class RuntimeMixin:
             self._event("debug", "同账号图片处理中")
             return
         self._processing_images.add(uid)
+        if release:
+            release.set()
         state = self._state
         request_key = "bag_asked_ts" if expect == "bag" else "record_ask_ts"
         stamp = state.get(request_key)
@@ -505,9 +515,36 @@ class RuntimeMixin:
             ocr.memory_gate.reset(token)
             self._processing_images.discard(uid)
 
+    def _claim_event(self, key, ttl=5.0, self_id="", mid=""):
+        event = INCOMING.get()
+        if event and key.startswith(("msg:", "bite:", "broadcast_bite:")):
+            text = event.message_str or ""
+            if str(event.get_sender_id()) == self.game_bot and self._router.kind(text):
+                target = self._current_uin()
+                if not self._router.valid_cycle(event, target):
+                    self._event("debug", "忽略过期钓鱼消息")
+                    return False
+                if not key.startswith("broadcast_bite:"):
+                    key += f":cycle={self._state.get('cycle',0)}"
+        return super()._claim_event(key,ttl=ttl,self_id=self_id,mid=mid)
+
     async def on_group_message(self, event):
-        # The protocol consumes events serially. Only release the worker when a
-        # command actually starts waiting for a later game reply.
+        token = self._UIN.set(str(event.get_self_id() or ""))
+        try:
+            if self._router.admit(event):
+                return await self._dispatch_received(event)
+        finally:
+            self._UIN.reset(token)
+
+    async def _dispatch_received(self, event):
+        mark = INCOMING.set(event)
+        try:
+            return await self._process_received(event)
+        finally:
+            INCOMING.reset(mark)
+
+    async def _process_received(self, event):
+        # Release serial adapters while processing images or waiting for game receipts.
         uid = str(event.get_self_id() or "")
         if uid in self._receipts:
             token = self._UIN.set(uid)
@@ -532,6 +569,24 @@ class RuntimeMixin:
             waiter.cancel()
 
 
+    def _recover_closed_cycle(self, uid):
+        s = self._state
+        cast = float(s.get("last_cast_ts") or 0)
+        reel = float(s.get("last_reel_ts") or 0)
+        now = time.time()
+        if (s.get("phase") != PHASE_WAIT_BITE or not 0 < cast < reel <= now
+                or now-cast <= self._bite_deadline(300) or now-reel < 5
+                or not self.group_b or s.get("last_cast_group") != self.group_b
+                or s.get("last_reel_group") != self.group_b or uid in self._reeling
+                or uid in self._bite_sending or s.get("giant_wave_cleanse_inflight")):
+            return False
+        s.update(phase=PHASE_COOLDOWN, cast_pending=True,
+                 next_cast_at=max(now+self.cast_interval, s.get("next_cast_at") or 0))
+        s.pop("reel_retry_at", None)
+        self._event("run","已收竿，解除过期等待",cycle=s.get("cycle",0))
+        self._save_state(force=True)
+        return True
+
     async def _account_tick(self, uid):
         token = self._UIN.set(uid)
         try:
@@ -547,6 +602,8 @@ class RuntimeMixin:
                     self._event("run", "协议已重连，恢复调度")
             if (uid in self._processing_images and self._state.get("phase") != PHASE_WAIT_BITE
                     and not self._state.get("giant_wave_cleanse_inflight")):
+                return
+            if self.enabled and not self.dry_run and self._recover_closed_cycle(uid):
                 return
             _, retry = self._tick_errors.get(uid, (0, 0))
             if (retry > time.monotonic() and self._state.get("phase") != PHASE_WAIT_BITE
@@ -572,6 +629,10 @@ class RuntimeMixin:
             self._UIN.reset(token)
 
     def _log_event(self, text, evt=None, **fields):
+        if evt == "send.fail" and self._local_block.get():
+            self._event("debug", "本地校验取消发送")
+            return super()._log_event("[拦截] 指令失效，未交给协议端", "send.block",
+                                      caller=fields.get("caller",""), reason="local_guard")
         if evt in ("cast.ack_timeout", "send.fail", "offer.send_fail"):
             self._fault("抛竿回执超时" if evt == "cast.ack_timeout" else "发送失败")
         elif evt == "wave.change":
@@ -605,7 +666,7 @@ class RuntimeMixin:
             s = self._accounts.get(uid, {})
             lane = self._lanes.get(uid)
             bucket = get_daily_stats().today(uid)
-            result[uid] = dict(paused=s.get("pause_reason", ""), errors=s.get("fault_streak", 0),
+            result[uid] = dict(receiver=self._router.status(uid), paused=s.get("pause_reason", ""), errors=s.get("fault_streak", 0),
                                queue=len(lane.waiting) if lane else 0,
                                waiting=("104" if s.get("giant_wave_cleanse_inflight") else
                                         self._receipts[uid][0] if uid in self._receipts else

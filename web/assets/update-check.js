@@ -144,7 +144,10 @@
   if(history&&list)summary.append(history,list);
   const diag=document.createElement("details");diag.className="card diag524";
   diag.innerHTML='<summary>运行诊断 · 本次启动</summary><div class="acts" style="margin-top:12px"><select aria-label="诊断账号"></select><select aria-label="事件类型"><option value="">全部事件</option><option value="run">运行</option><option value="offer">献祭</option><option value="error">异常</option><option value="debug">调试</option></select><input type="datetime-local" aria-label="起始时间"><button class="btn" type="button">刷新</button><button class="btn" type="button">导出脱敏诊断</button></div><pre></pre>';
-  one(".pagehead",logs).after(diag);
+  const receiver=document.createElement("details");
+  receiver.className="card diag524";
+  receiver.innerHTML='<summary>群消息接收与延迟</summary><p class="foot">按群分配公共消息处理账号。延迟为最近一条游戏消息的时间差，受设备时钟影响。隔离时仍保留本号回执。</p><div></div>';
+  one(".pagehead",logs).after(diag,receiver);
   const [user,kind]=diag.querySelectorAll("select"), since=one("input",diag);
   let data;
   function render(){
@@ -178,6 +181,15 @@
         if(prev&&data.accounts[prev])select.value=prev;
       }
       if(edit)render();
+      const routes=one("div",receiver);routes.replaceChildren();
+      for(const [uid,a] of Object.entries(data.accounts)){
+        const m=a.receiver;if(!m)continue;
+        const line=document.createElement("p");
+        line.textContent=uid+" · 主收 "+m.primary+" 群 · 备用 "+m.backup+" 群 · 延迟 "+
+          (m.lag_ms==null?"暂无样本":(m.lag_ms/1000).toFixed(1)+" 秒")+" · 排队 "+m.backlog+
+          " · 过期 "+m.stale+" · 跳过 "+m.skipped+(m.isolated?" · 已暂停跨号接收":"");
+        routes.append(line);
+      }
       const root=one("#totals524");root.replaceChildren();
       const t=data.totals,r=data.resources, total=document.createElement("p");
       total.textContent="合计 "+Object.keys(data.accounts).length+" 号 · 有记录 "+t.measured+" 号 · 抛竿 "+t.casts+" · 收益 "+t.income+" · 出红通知 "+t.rare+" · 待送达 "+t.pending_admins;
