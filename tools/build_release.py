@@ -188,6 +188,13 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
     pc["app/main.py"] = pc["app/main.py"].replace(
         b"from .items import ItemsMixin", f"from .{item_module} import ItemsMixin".encode()
     )
+    runtime = "runtime_" + version.replace(".", "_")
+    runtime_path = f"app/{runtime}.py"
+    pc[runtime_path] = pc["app/runtime_524.py"]
+    shared.add(runtime_path)
+    pc["app/main.py"] = pc["app/main.py"].replace(
+        b"from .runtime_524 import RuntimeMixin", f"from .{runtime} import RuntimeMixin".encode()
+    )
     android = {"fish-new/" + n: pc[n] for n in sorted(shared)}
     packages = {
         "pc": (f"fish-meow-core-{version}.zip", pc),

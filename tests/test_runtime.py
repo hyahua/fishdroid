@@ -141,6 +141,7 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         async def send(i):
             await p._notify_rare_admins(A,[A,B],[img(i),img(i+1)],"抛竿")
         await send(1)
+        p._rare_cache[A][0]["ts"] += 1  # wall clock may step back between sends
         self.hub.send_private_msg.side_effect = [True,False,True]
         with patch("app.rare_effects.asyncio.sleep", AsyncMock()):
             await send(3)
@@ -226,6 +227,11 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                 tag_name="v5.24.0",assets=[dict(name="a.zip",id=42)]))), patch("asyncio.sleep",AsyncMock()):
             self.assertEqual(await g.asset(SimpleNamespace(get=get),dict(tag_name="v5.24.0"),"a.zip",6),b"abcdef")
         self.assertEqual(headers[1]["headers"]["Range"],"bytes=3-")
+        resume = self.root/"cache.part"
+        resume.write_bytes(b"abc")
+        self.assertEqual(await GitHubRelease().asset(SimpleNamespace(get=get),dict(tag_name="v5.24.0"),
+                                                    "a.zip",6,resume),b"abcdef")
+        self.assertEqual(headers[-1]["headers"]["Range"],"bytes=3-")
         (self.root/"config").mkdir()
         (self.root/"config/plugin.json").write_bytes(b"{}")
         backup_settings(self.root,self.root,"5.24.0")
@@ -314,3 +320,92 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
             await updater._update(True)
             self.assertEqual(updater.state,"deferred")
             self.assertEqual(asset.await_count,2)
+
+    async def test_wave_only_and_order(self):
+        p=self.p
+        p.conf["auto_cleanse_giant_wave"]=True
+        now=int(time.time())
+        def sample(layers,offset):
+            p._rare_bag(["巨浪"], {"巨浪":layers}, snapshot_ts=now+offset)
+        sample(3,-12)
+        self.assertFalse(p._rare_cleanse_blocks_cast())
+        sample(4,-11)
+        self.assertTrue(p._rare_cleanse_blocks_cast())
+        p._rare_hot_expired(event("手感火热已消失"))
+        sample(4,-10)
+        sample(7,-9)
+        sample(5,-8)
+        sample(None,-7)
+        sample(5,-6)
+        sample(8,-10)
+        sample(6,-5)
+        await asyncio.gather(*p._rare_tasks)
+        self.assertEqual(self.hub.send_private_msg.await_count,6)
+        self.assertEqual(p._state["rare_effect_layers"],6)
+        self.assertFalse(await p.cmd_cast())
+        self.assertFalse(await p.cmd_cast())
+        self.assertEqual(self.hub.send_group_msg.await_count,1)
+        self.assertTrue(p._rare_receipt("使用了「罐装净潮」",event("使用了「罐装净潮」")))
+        self.assertEqual(p._state["rare_effect_layers"],0)
+        sample(8,-1)
+        sample(8,0)
+        self.assertFalse(p._rare_cleanse_blocks_cast())
+        sample(4,1)
+        self.assertTrue(p._rare_cleanse_blocks_cast())
+        await asyncio.gather(*p._rare_tasks)
+        self.assertEqual(self.hub.send_private_msg.await_count,8)
+
+    async def test_cast_wave_no_hot_and_manual_clear(self):
+        p=self.p
+        p._rare_cast("巨浪 每层+5%，本次50%概率触发脱钩",event("",age=2))
+        await asyncio.gather(*p._rare_tasks)
+        self.assertEqual(p._state["rare_effect_layers"],10)
+        self.assertEqual(self.hub.send_private_msg.await_count,2)
+        self.assertFalse(p._rare_cleanse_blocks_cast())
+        msg="使用了「罐装净潮」"
+        self.assertFalse(p._rare_receipt(msg,event(msg,B)))
+        self.assertTrue(p._rare_receipt(msg,event(msg)))
+        self.assertFalse(p._rare_receipt(msg,event(msg)))
+        self.assertEqual(p._state["items"][0]["held"],1)
+        self.assertEqual(p._state["rare_effect_layers"],0)
+
+    async def test_reel_transition_and_late_ack(self):
+        p=self.p
+        now=time.time()
+        p._state.update(phase="cooldown", last_cast_ts=now-30)
+        self.assertTrue(await p.cmd_reel("auto.bite"))
+        p._state.update(last_send_ts=0,phase=PHASE_WAIT_BITE,last_cast_ts=now+1,cast_started_ts=now+2)
+        self.assertFalse(await p.cmd_reel("auto.cast_ack"))
+        self.assertEqual(self.hub.send_group_msg.await_count,1)
+
+    async def test_rules_and_retry(self):
+        p=self.p
+        p.conf["automation_524"]={A:validate(dict(items={"104":dict(wave=5,energy=30)}))}
+        p._state.update(rare_effect_layers=4,last_bag_ts=time.time())
+        p._estimated_stamina=lambda:30
+        self.assertFalse(p._item_allowed("104"))
+        p._state["rare_effect_layers"]=5
+        self.assertTrue(p._item_allowed("104"))
+        p._estimated_stamina=lambda:31
+        self.assertFalse(p._item_allowed("104"))
+        with self.assertRaises(ValueError):
+            validate(dict(items={"104":dict(wave=21)}))
+        self.hub.send_private_msg.side_effect=[True,False,False,False,True]
+        with patch("app.rare_effects.asyncio.sleep",AsyncMock()):
+            await p._notify_rare_admins(A,[A,B],[],"背包")
+            batch=p._rare_cache[A][0]
+            await p._retry_admins(A,batch)
+            await p._retry_admins(A,batch)
+        self.assertFalse(batch["pending"])
+        self.assertEqual([x.args[0] for x in self.hub.send_private_msg.await_args_list],[A,B,B,B,B])
+
+    async def test_history_recover_raw(self):
+        book=type(self.p._offering_book())(self.root)
+        rows=[dict(answer_kind="none",raw_answer="抛竿",cast_offering=True),
+              dict(answer_kind="none",raw_answer="使用 104"),
+              dict(answer_kind="none",raw_answer=" 祭  品 ")]
+        book.records_path.write_text("\n".join(map(json.dumps,rows)),encoding="utf8")
+        recovered=book._read_records()
+        self.assertEqual(recovered[0]["answer"],"抛竿")
+        self.assertNotIn("answer",recovered[1])
+        self.assertEqual(book._sample_answer(recovered[2])[0]," 祭  品 ")

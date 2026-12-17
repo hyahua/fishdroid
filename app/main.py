@@ -27,7 +27,7 @@ from .rare_effects import RareEffectsMixin
 
 from .runtime_524 import RuntimeMixin
 
-VERSION = "5.24.0"
+VERSION = "5.25.0"
 
 
 class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
@@ -186,6 +186,19 @@ class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, Config
         from aiohttp import web
 
         from . import webui
+
+        # Older installers preserve platform-specific schemas.
+        from .webui import config_api
+        original_schema = config_api._schema
+        if not getattr(original_schema, "_wave_labels", False):
+            def wave_schema():
+                schema = original_schema()
+                for key, labels in {'auto_cleanse_giant_wave': {'description': '巨浪超过3层时自动使用104', 'account_label': '巨浪≥4 层时使用 104', 'hint': '账号级开关。背包或抛竿提示确认巨浪超过3层时，确认上次背包快照仍有104后，在下一次抛竿前尝试使用一次。'}, 'forward_rare_catch_images': {'description': '将红色效果窗口截图私聊给管理员', 'account_label': '巨浪≥4 层时通知管理员并发图', 'hint': '账号级开关。巨浪超过3层时，背包或抛竿提示确认后，将上次收竿至确认之间游戏机器人的图片和“出红啦出红啦”私聊给账号与全局管理员。首次达标和层数增加时各通知一次，净化成功后清零。'}}.items():
+                    if key in schema:
+                        schema[key].update(labels)
+                return schema
+            wave_schema._wave_labels = True
+            config_api._schema = wave_schema
 
         last_exc: Exception | None = None
         for attempt in range(20):

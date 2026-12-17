@@ -334,7 +334,10 @@ class CastingMixin:
         word = pick_reel_word(self)
         text = word if word else "收竿"
         ok = await self._send(self.group_b, text, with_at=False, reason="reel." + reason)
+        if not ok and reason in {"auto.cast_ack", "auto.timeout"}:
+            self._state["reel_retry_at"] = time.time() + max(3, min(15, self._state.get("reply_seconds", 0)))
         if ok:
+            self._state.pop("reel_retry_at", None)
             now = time.time()
             self._state["last_reel_ts"] = now
             self._state["last_reel_group"] = str(self.group_b or "")

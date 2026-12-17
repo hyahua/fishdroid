@@ -101,7 +101,7 @@
     '<form class="card"><div class="acts"><select aria-label="策略范围" id="scope524"></select></div>'+
     '<p class="foot" id="inherit524"></p><h2>账号托管</h2><div class="a-grid"></div>'+
     '<p class="foot">使用运行设备的本地时间，可跨午夜。留空或填 0 关闭对应限制。暂停时仍处理已抛出的竿。收益取自现有记录。</p>'+
-    '<details><summary>道具使用限制</summary><p class="foot">仅限制已允许使用的道具，不会额外查询背包。快照有效期填 0 默认 60 分钟。</p><div id="rows524"></div><button type="button" class="btn" id="add524">＋ 添加道具</button></details>'+
+    '<details><summary>道具使用限制</summary><p class="foot">仅限制已允许使用的道具，不会额外查询背包。各项限制同时满足才使用。填 0 关闭对应限制，快照有效期填 0 则为 60 分钟。</p><div id="rows524"></div><button type="button" class="btn" id="add524">＋ 添加道具</button></details>'+
     '<div class="acts" style="margin-top:18px"><button class="btn primary">保存策略</button><button type="button" class="btn" id="reset524">恢复继承</button><button type="button" class="btn" id="resume524">清除连续异常</button></div><p role="status"></p></form>';
   const defaults=one('[data-settings-panel="defaults"]');
   if(defaults){
@@ -114,7 +114,7 @@
   }
   const form=one("form",panel), scope=one("#scope524"), rows=one("#rows524"), note=one('[role="status"]',form);
   const fields={start:"开始时间",end:"停止时间",pause:"暂停体力 ≤",resume:"恢复体力 ≥",income:"当日收益目标",failures:"连续异常暂停次数",report:"每日私聊收益时间",notify:"异常暂停通知"};
-  const itemFields={id:"道具 ID",reserve:"保留数量",daily:"每日上限",cooldown:"冷却（秒）",age:"快照（分）"};
+  const itemFields={id:"道具",wave:"巨浪至少（层）",energy:"体力不高于",reserve:"保留数量",daily:"每日上限",cooldown:"冷却（秒）",age:"快照（分）"};
   function field(parent,key,label,value,type) {
     const wrap=document.createElement("label");
     wrap.textContent=label;
@@ -127,10 +127,14 @@
   for(const [k,v] of Object.entries(fields)) inps[k]=field(one(".a-grid",form),k,v,"",k==="notify"?"bool":["start","end","report"].includes(k)?"time":"number");
   function addItem(id="",val={}) {
     const line=document.createElement("div");line.className="rule";rows.append(line);
-    for (const [key,label] of Object.entries(itemFields)) field(line,key,label,key==="id"?id:val[key]||0,"number");
+    const wrap=document.createElement("label"), pick=document.createElement("select");
+    wrap.textContent="道具";pick.name="id";pick.required=true;pick.add(new Option("选择道具",""));
+    for(const [num,name] of Object.entries(data.catalog))pick.add(new Option(num+" · "+name,num));
+    pick.value=id;wrap.append(pick);line.append(wrap);
+    for (const [key,label] of Object.entries(itemFields)) if(key!=="id")field(line,key,label,val[key]||0,"number");
     const del=document.createElement("button");del.type="button";del.className="btn";del.textContent="移除";del.onclick=()=>line.remove();line.append(del);
   }
-  one("#add524").onclick=()=>addItem();
+  one("#add524").onclick=()=>{if(data)addItem();};
   const summary=document.createElement("div");summary.className="card stats524";
   summary.innerHTML='<h2>今日运行</h2><div id="totals524"></div>';
   one(".pagehead",stats).after(summary);
@@ -142,6 +146,7 @@
   const [user,kind]=diag.querySelectorAll("select"), since=one("input",diag);
   let data;
   function render(){
+    if(!data)return;
     const id=scope.value, actual={...data.defaults,...data.rules["*"],...data.rules[id]};
     one("#inherit524").textContent=id==="*"?"全局默认值。单账号可独立覆盖。":data.rules[id]?"已覆盖全局策略。":"继承全局策略，保存后独立生效。";
     one("#resume524").hidden=id==="*";
@@ -170,19 +175,32 @@
       }
       if(edit)render();
       const root=one("#totals524");root.replaceChildren();
+      const t=data.totals,r=data.resources, total=document.createElement("p");
+      total.textContent="合计 "+Object.keys(data.accounts).length+" 号 · 有记录 "+t.measured+" 号 · 抛竿 "+t.casts+" · 收益 "+t.income+" · 出红通知 "+t.rare+" · 待送达 "+t.pending_admins;
+      root.append(total);
+      one("summary",diag).textContent="运行诊断 · 后台任务 "+r.jobs+" · OCR 在途 "+r.ocr_tasks+" / 缓存 "+r.ocr_cache+" · 图片 "+(r.image_bytes/1048576).toFixed(1)+" MB";
       for(const [uid,a] of Object.entries(data.accounts)){
         const row=document.createElement("div"), value=document.createElement("span");row.className="li";value.className="v";
-        row.textContent=uid;value.textContent="抛竿 "+(a.casts??"—")+" · 收益 "+(a.income??"—")+" · 出红触发 "+a.rare+" · 排队 "+a.queue+(a.waiting?" · 等待 "+a.waiting:"")+(a.paused?" · "+a.paused:"");
-        row.append(value);root.append(row);
+        row.textContent=uid;value.textContent="抛竿 "+(a.casts??"—")+" · 收益 "+(a.income??"—")+" · 巨浪 "+(a.wave??"—")+" · 出红通知 "+a.rare+" · 回执 "+(a.reply_ms?a.reply_ms+" ms":"—")+" · 排队 "+a.queue+(a.waiting?" · 等待 "+a.waiting:"")+(a.paused?" · "+a.paused:"");
+        row.append(value);
+        if(a.pending_admins){
+          const retry=document.createElement("button");retry.type="button";retry.className="btn";
+          retry.textContent="补发未确认通知";
+          retry.onclick=()=>{if(confirm("仅向本账号最早一批未确认的管理员补发。若上次回执丢失，可能重复收到。继续吗？")){
+            retry.disabled=true;load({action:"retry_images",uin:uid}).finally(()=>retry.disabled=false);
+          }};
+          row.append(retry);
+        }
+        root.append(row);
       }
-      paint();note.textContent=body?"已保存，下一轮调度生效。":"";
+      paint();note.textContent=body?.action==="retry_images"?"已安排补发，稍后刷新统计。":body?"已保存，下一轮调度生效。":"";
     }catch(err){note.textContent=one("pre",diag).textContent="操作失败 "+err.message;}
   }
   form.onsubmit=e=>{
-    e.preventDefault();const rules={items:{}};
+    e.preventDefault();if(!data)return;const rules={items:{}};
     for(const [k,el] of Object.entries(inps))rules[k]=k==="notify"?el.value==="1":el.type==="number"?Number(el.value):el.value;
     for(const line of rows.children){
-      const {id,...limits}=Object.fromEntries(Array.from(line.querySelectorAll("input"),el=>[el.name,Number(el.value)]));
+      const {id,...limits}=Object.fromEntries(Array.from(line.querySelectorAll("input,select"),el=>[el.name,Number(el.value)]));
       if(rules.items[id]){note.textContent="同一个道具请只填写一次";return;}
       rules.items[id]=limits;
     }

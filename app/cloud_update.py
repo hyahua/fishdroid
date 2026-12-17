@@ -156,12 +156,14 @@ class GitHubRelease:
                     "github-releases.githubusercontent.com",
                 })
 
-    async def asset(self, session, release: dict, name: str, limit: int) -> bytes:
+    async def asset(self, session, release: dict, name: str, limit: int, resume: Path | None = None) -> bytes:
         tag = release["tag_name"]
         if not tag.startswith("v") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
             raise ValueError("无效的更新地址")
         version_tuple(tag[1:])
         partial = bytearray()
+        if resume and resume.is_file() and not resume.is_symlink() and 0 < resume.stat().st_size < limit:
+            partial.extend(resume.read_bytes())
         for attempt in range(3):
             location = f"{self.base}/download/{tag}/{name}"
             options = {}
@@ -203,6 +205,10 @@ class GitHubRelease:
                         return bytes(partial)
             except (aiohttp.ClientError, TimeoutError, OSError, KeyError, json.JSONDecodeError):
                 if attempt == 2:
+                    if resume and 0 < len(partial) < limit:
+                        temp = resume.with_suffix(".tmp")
+                        temp.write_bytes(partial)
+                        temp.replace(resume)
                     raise
                 if not name.endswith(".zip"):
                     partial.clear()
@@ -298,7 +304,13 @@ class CloudUpdater:
                     self.state, self.detail = "deferred", "该版本曾回滚，请等待新版本或手动导入"
                     return
                 self.state, self.detail = "downloading", spec["version"]
-                package = await release_client.asset(session, release, spec["name"], spec["size"])
+                self.folder.mkdir(parents=True, exist_ok=True)
+                resume = self.folder / (self.platform + "-" + spec["sha256"] + ".part")
+                for old in self.folder.glob(self.platform + "-*.part"):
+                    if old != resume and re.fullmatch(self.platform + r"-[a-f0-9]{64}\.part", old.name):
+                        old.unlink(missing_ok=True)
+                package = await release_client.asset(session, release, spec["name"], spec["size"], resume)
+                resume.unlink(missing_ok=True)
             if len(package) != spec["size"] or hashlib.sha256(package).hexdigest() != spec["sha256"]:
                 raise ValueError("更新包 SHA-256 或大小不符")
             self.folder.mkdir(parents=True, exist_ok=True)

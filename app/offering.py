@@ -25,6 +25,8 @@
 """
 from __future__ import annotations
 
+from functools import lru_cache
+
 import asyncio
 import json
 import re
@@ -202,6 +204,17 @@ def detect_tier(text: str) -> str:
 
 
 def parse_settlement(text: str) -> dict[str, Any] | None:
+    text = str(text or "")
+    result = _cached_settlement(text) if len(text) <= 2048 else _parse_settlement(text)
+    return result.copy() if result else None
+
+
+@lru_cache(maxsize=128)
+def _cached_settlement(text):
+    return _parse_settlement(text)
+
+
+def _parse_settlement(text: str) -> dict[str, Any] | None:
     """解析结算消息；不是结算就返回 None。"""
     t = str(text or "")
     if not t:
@@ -1071,7 +1084,17 @@ class OfferingBook:
                             if not line:
                                 continue
                             try:
-                                rows.append(json.loads(line))
+                                row = json.loads(line)
+                                if not isinstance(row, dict):
+                                    continue
+                                # Recover recorded text only. Never guess from the reward or another account.
+                                raw = row.get("raw_answer")
+                                if (not str(row.get("answer") or "").strip() and isinstance(raw, str)
+                                        and row.get("answer_kind") == "none" and 0 < len(raw) <= 128
+                                        and not any(x in raw for x in ("@", "[CQ:", "\n", "\r"))
+                                        and rankable_answer(raw, row) and clean_answer(raw)):
+                                    row["answer"] = clean_answer(raw)
+                                rows.append(row)
                             except json.JSONDecodeError:
                                 continue
                 except OSError:

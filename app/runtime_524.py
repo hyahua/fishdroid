@@ -17,7 +17,7 @@ from .state import PHASE_WAIT_BITE
 
 DEFAULTS = dict(start="", end="", pause=0, resume=0, income=0, failures=0,
                 notify=False, report="", items={})
-LIMITS = dict(reserve=99999, daily=99999, cooldown=86400, age=1440)
+LIMITS = dict(wave=20, energy=99999, reserve=99999, daily=99999, cooldown=86400, age=1440)
 TICKET = contextvars.ContextVar("outbound", default=None)
 RELEASE = contextvars.ContextVar("receipt_release", default=None)
 
@@ -72,6 +72,8 @@ class Lane:
                     await asyncio.wait_for(self.change.wait(), end - time.monotonic())
                 except asyncio.TimeoutError:
                     return False
+            if time.monotonic() >= end:
+                return False
             self.busy = True
             try:
                 return await send()
@@ -93,6 +95,7 @@ class RuntimeMixin:
         self._tick_jobs = {}
         self._last_cleanup = 0
         self._offline = set()
+        self._retrying_admins = set()
         self._recent_events = {}
         self._rare_cache = {}
         self._rare_locks = {}
@@ -220,6 +223,12 @@ class RuntimeMixin:
             return False
         if rule is None:
             return True
+        if rule.get("wave") and (s.get("rare_effect_layers") or 0) < rule["wave"]:
+            return False
+        if rule.get("energy"):
+            energy = self._estimated_stamina()
+            if energy is None or energy > rule["energy"]:
+                return False
         item = self._find_item(str(iid))
         if (not item or int(item.get("held") or 0) <= rule.get("reserve", 0)
                 or not 0 <= now - (s.get("last_bag_ts") or 0) <= (rule.get("age") or 60)*60
@@ -238,6 +247,22 @@ class RuntimeMixin:
         else:
             usage["blocked_until"] = time.time() + 120
         self._save_state()
+
+    def _receipt_delay(self, start):
+        elapsed = time.time() - start
+        if not 0 < elapsed <= 60:
+            return
+        s = self._state
+        s["reply_seconds"] = round(0.75 * s.get("reply_seconds", elapsed) + 0.25 * elapsed, 3)
+
+    @property
+    def min_interval(self):
+        minimum = super().min_interval
+        ticket = TICKET.get()
+        if not ticket or ticket[1] < 2:
+            return minimum
+        # Never slow a reel or confirmation, nor bypass the configured minimum.
+        return max(minimum, min(5, self._state.get("reply_seconds", 0) / 2))
 
     async def _send(self, group_id, text, with_at, label=None, reason=""):
         uid = self._current_uin()
@@ -284,6 +309,20 @@ class RuntimeMixin:
                                   or self._state.get("giant_wave_cleanse_inflight")
                                   and reason != "auto.giant_wave_cleanse"):
                 return False
+            if reason in ("reel.auto.timeout", "reel.auto.cast_ack", "reel.auto.bite"):
+                s = self._state
+                if ((reason != "reel.auto.bite" and s.get("phase") != PHASE_WAIT_BITE) or
+                        (s.get("last_reel_ts") or 0) >= (s.get("last_cast_ts") or 0) > 0 or
+                        (reason == "reel.auto.cast_ack" and
+                         (s.get("cast_started_ts") or 0) >= (s.get("last_cast_ts") or 0) > 0)):
+                    self._event("debug", "取消过期收竿")
+                    return False
+            if reason == "auto.giant_wave_cleanse" and (
+                    not self._state.get("giant_wave_cleanse_inflight")
+                    or (self._state.get("rare_effect_layers") or 0) <= 3
+                    or not parser.item_held_count(self._state.get("items"), 104)
+                    or not self._item_allowed("104")):
+                return False
             if reason == "item.use":
                 iid = text.split()[-1]
                 if self.group_a != group_id or not self._item_allowed(iid):
@@ -316,6 +355,8 @@ class RuntimeMixin:
             if key in self._receipt_ids:
                 return
             self._receipt_ids.append(key)
+        self._receipt_delay(start)
+        self._event("error" if failed else "run", "道具被拒绝" if failed else "道具已确认", item=int(iid))
         future.set_result(not failed)
 
     async def cmd_use(self, item_id):
@@ -335,7 +376,7 @@ class RuntimeMixin:
             if release:
                 release.set()
             try:
-                ok = await asyncio.wait_for(pending[-1], 20)
+                ok = await asyncio.wait_for(pending[-1], max(20, min(45, self._state.get("reply_seconds", 0)*3)))
             except asyncio.TimeoutError:
                 self._fault("道具回执超时")
                 ok = False
@@ -405,8 +446,14 @@ class RuntimeMixin:
     def _log_event(self, text, evt=None, **fields):
         if evt in ("cast.ack_timeout", "send.fail", "offer.send_fail"):
             self._fault("抛竿回执超时" if evt == "cast.ack_timeout" else "发送失败")
+        elif evt == "wave.change":
+            self._event("run", "巨浪层数变化", layers=fields["layers"])
+        elif evt == "rare.sent":
+            self._event("run", "管理员私聊发送成功", images=fields.get("images", 0))
         elif evt == "send.ok":
-            self._event("run", "指令已发出")
+            self._event("run", "指令已发出", action=str(fields.get("caller", "")).split(".")[0]
+                        if str(fields.get("caller", "")).split(".")[0] in
+                        {"reel","cast","item","auto","manual"} else "other")
         elif evt == "rare.queued":
             self._event("run", "出红条件命中", images=fields.get("images", 0))
             s = self._state
@@ -434,9 +481,20 @@ class RuntimeMixin:
                                         self._receipts[uid][0] if uid in self._receipts else
                                         "护符" if uid in self._charm_requests else ""),
                                rare=s.get("rare_total", 0) if s.get("rare_day") == time.strftime("%Y-%m-%d") else 0,
+                               wave=s.get("rare_effect_layers"),
+                               reply_ms=round(s.get("reply_seconds", 0)*1000),
+                               pending_admins=sum(len(b["pending"]) for b in self._rare_cache.get(uid, [])),
                                income=bucket["income"] if bucket["records"] else None,
                                casts=bucket["casts"] if bucket["records"] else None)
         return result
+
+    async def _retry_admins(self, uid, batch):
+        token = self._UIN.set(uid)
+        try:
+            await self._notify_rare_admins(uid, (), (), "手动补发", retry=batch)
+        finally:
+            self._retrying_admins.discard(uid)
+            self._UIN.reset(token)
 
     async def _runtime_api(self, request):
         from aiohttp import web
@@ -459,6 +517,13 @@ class RuntimeMixin:
                 if body.get("action") == "resume" and uid in accounts:
                     self._accounts[uid].update(fault_streak=0, pause_reason="")
                     self._save_state(force=True)
+                elif body.get("action") == "retry_images" and uid in accounts:
+                    self._prune_rare()
+                    batch = next((b for b in self._rare_cache.get(uid, ()) if b["pending"]), None)
+                    if not batch or uid in self._retrying_admins or self._rare_locks[uid].locked():
+                        raise ValueError("暂无可补发的通知，或正在处理")
+                    self._retrying_admins.add(uid)
+                    self._background(self._retry_admins(uid, batch))
                 elif body.get("action") == "save":
                     value = validate(body["rules"])
                     merged = dict(rules)
@@ -479,7 +544,16 @@ class RuntimeMixin:
                     raise ValueError("未知操作")
             except (KeyError, ValueError, TypeError) as exc:
                 raise web.HTTPBadRequest(text=str(exc))
-        return web.json_response(dict(defaults=DEFAULTS, accounts=self._runtime_status(),
+        from . import ocr
+        current = self._runtime_status()
+        totals = {key: sum(row[key] or 0 for row in current.values())
+                  for key in ("casts", "income", "rare", "pending_admins")}
+        totals["measured"] = sum(row["income"] is not None for row in current.values())
+        resources = dict(jobs=len(self._jobs), ocr_tasks=len(ocr._INFLIGHT), ocr_cache=len(ocr._CACHE),
+                         image_bytes=sum(len(f) for batches in self._rare_cache.values()
+                                         for b in batches for f in b["files"]))
+        return web.json_response(dict(defaults=DEFAULTS, accounts=current, totals=totals, resources=resources,
+                                      catalog={str(i): row[0] for i, row in item_catalog.CATALOG.items()},
                                       rules={k:v for k,v in rules.items() if k in accounts or k=="*"},
                                       events=sorted(self._events, key=lambda e: e["ts"])), headers={"Cache-Control":"no-store"})
 

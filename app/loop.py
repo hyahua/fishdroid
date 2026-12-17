@@ -481,6 +481,8 @@ class LoopMixin:
             last_cast = float(self._state.get("last_cast_ts") or 0)
             waited = now_ts - last_cast if last_cast else 0.0
             ack_ts = float(self._state.get("cast_started_ts") or 0)
+            if now_ts < self._state.get("reel_retry_at", 0):
+                return
             if (
                 last_cast
                 and ack_ts < last_cast

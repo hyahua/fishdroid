@@ -1,4 +1,4 @@
-"""按账号处理手感火热、巨浪和收竿后的图片。"""
+"""按账号跟踪巨浪、净化回执和收竿后的图片。"""
 from __future__ import annotations
 
 import asyncio
@@ -15,86 +15,64 @@ from .state import PHASE_WAIT_BITE
 
 
 class RareEffectsMixin:
-    def _observe_hot(self, present, count=None):
-        """只在进入高次数区间时重置，6→5→4 和重复快照均保持锁定。"""
-        state = self._state
-        active = present and count != 0
-        # 抛竿提示通常没有次数。先提示、后首次读到 6/6 仍是同一次出红。
-        previous = state.get("rare_hot_count")
-        if not active or (count is not None and count >= 4 and previous is not None and 0 < previous < 4):
-            state["rare_effect_notified"] = False
-            state["giant_wave_cleanse_attempted"] = False
-        if not active:
-            state["giant_wave_cleanse_pending"] = False
-        if not active or count is not None:
-            state["rare_hot_count"] = count if active else 0
-        state["rare_effect_hot"] = active
-
     def _rare_bag(self, names, counts, event=None, *, snapshot_ts=None):
-        ts = snapshot_ts if snapshot_ts is not None else self._rare_time(event)
-        if ts and ts < max(self._state.get("rare_cast_ts", 0), self._state.get("rare_bag_ts", 0),
-                           int(self._state.get("rare_window_start") or 0)):
+        stamp = snapshot_ts if snapshot_ts is not None else self._rare_time(event)
+        if not stamp or stamp < int(self._state.get("rare_window_start") or 0):
             return
-        expired_ts = self._state.get("rare_hot_expired_ts", 0)
-        if expired_ts and ts and ts <= expired_ts:
-            return
-        if ts:
-            self._state["rare_bag_ts"] = ts
-        hot_count = counts.get("手感火热")
-        # OCR 的名称命中也可能来自描述或结束提示。背包须读到正的剩余次数。
-        has_hot = "手感火热" in names
-        if has_hot and hot_count is None:
-            self._state["rare_effect_hot"] = False
-        else:
-            self._observe_hot(has_hot, hot_count)
         layers = counts.get("巨浪") if "巨浪" in names else 0
-        if layers is not None:
-            self._state["rare_effect_layers"] = layers
-            if layers <= 3:
-                self._state["giant_wave_cleanse_pending"] = False
-
-        if self._state["rare_effect_hot"] and layers is not None and layers > 3:
-            self._queue_rare_cleanse("背包", layers)
-            self._queue_rare_notification("背包", layers, ts)
-        else:
-            self._state["giant_wave_cleanse_pending"] = False
+        self._wave_sample("背包", layers, stamp)
 
     def _rare_hot_expired(self, event):
-        state = self._state
-        ts = self._rare_time(event) or int(time.time())
-        if ts < max(state.get("rare_cast_ts", 0), state.get("rare_bag_ts", 0),
-                    state.get("rare_hot_expired_ts", 0)):
-            return
-        state["rare_hot_expired_ts"] = ts
-        self._observe_hot(False)
-        self._save_state()
-        self._log_event("[出红] 手感火热结束，取消待净化及更新本轮状态",
-                        evt="rare.hot_expired")
+        # Older protocol adapters still report this event. It has no bearing on waves.
+        self._state["rare_effect_hot"] = False
 
     def _rare_cast(self, text, event):
+        stamp = self._rare_time(event)
+        if not stamp or stamp < int(self._state.get("last_reel_ts") or 0):
+            return
+        sent = self._state.get("last_cast_ts") or 0
+        if sent and stamp >= int(sent) and sent > (self._state.get("rare_cast_ts") or 0):
+            self._receipt_delay(sent)
+        self._state["fault_streak"] = 0
+        layers = parser.giant_wave_layers(text) if "巨浪" in text else 0
+        self._wave_sample("抛竿", layers, stamp)
+
+    def _wave_sample(self, source, layers, stamp):
         state = self._state
-        end = self._rare_time(event)
-        if end and end < max(state.get("rare_cast_ts", 0), state.get("rare_bag_ts", 0),
-                             int(state.get("last_reel_ts") or 0)):
+        if (not stamp or stamp > time.time() + 5 or stamp <= state.get("wave_clear_ts", 0)
+                or stamp < max(state.get("rare_cast_ts", 0), state.get("rare_bag_ts", 0))):
             return
-        if end and end <= state.get("rare_hot_expired_ts", 0):
-            return
-        if end:
-            state["rare_cast_ts"] = end
-        state["fault_streak"] = 0
-        counts = parser.effect_counts(text)
-        self._observe_hot(parser.hot_cast_effect(text), counts.get("手感火热"))
-        layers = parser.giant_wave_layers(text)
-        state["rare_effect_layers"] = layers
-        if not state["rare_effect_hot"] or layers is None or layers <= 3:
+        if type(layers) is not int or not 0 <= layers <= 20:
+            # Unknown is not a zero. A later readable sample must not create a second alert.
             state["giant_wave_cleanse_pending"] = False
-            self._drop_window(self._current_uin())
+            self._event("debug", "巨浪层数不明确")
             return
-        if self.dry_run or not self.enabled:
-            self._drop_window(self._current_uin())
+        key = "rare_cast_ts" if source == "抛竿" else "rare_bag_ts"
+        previous = state.get("rare_effect_layers")
+        latest = max(state.get("rare_cast_ts", 0), state.get("rare_bag_ts", 0))
+        if stamp == latest and previous is not None and layers < previous:
             return
-        self._queue_rare_cleanse("抛竿", layers)
-        self._queue_rare_notification("抛竿", layers, end)
+        state[key] = stamp
+        state["rare_effect_layers"] = layers
+        if layers <= 3:
+            state["rare_effect_notified"] = False
+            state["giant_wave_cleanse_pending"] = False
+            if not state.get("giant_wave_cleanse_inflight"):
+                state["giant_wave_cleanse_attempted"] = False
+        else:
+            if previous is None or layers > previous:
+                state["rare_effect_notified"] = False
+                if not state.get("giant_wave_cleanse_inflight"):
+                    state["giant_wave_cleanse_attempted"] = False
+            self._queue_rare_cleanse(source, layers)
+            if not state.get("rare_effect_notified"):
+                self._queue_rare_notification(source, layers, stamp)
+        if source == "抛竿":
+            self._drop_window(self._current_uin())
+        if previous != layers:
+            self._log_event(f"[巨浪] {source} {previous} → {layers}", evt="wave.change",
+                            layers=layers, source=source)
+        self._save_state()
 
     def _queue_rare_cleanse(self, source, layers):
         state = self._state
@@ -229,16 +207,23 @@ class RareEffectsMixin:
         self._log_event("[出红] 图片读取失败")
         return None
 
-    async def _notify_rare_admins(self, uin, admins, rows, source):
+    async def _notify_rare_admins(self, uin, admins, rows, source, retry=None):
         # Keep only our own in-memory copies. Protocol media may be shared.
         async with self._rare_locks.setdefault(uin, asyncio.Lock()):
-            files = [b for b in await asyncio.gather(*rows, return_exceptions=True)
-                     if isinstance(b, bytes) and b]
-            batch = dict(ts=time.time(), files=files, pending=set(admins))
-            batches = self._rare_cache.setdefault(uin, [])
-            batches.append(batch)
-            del batches[:-3]
             self._prune_rare()
+            batches = self._rare_cache.setdefault(uin, [])
+            if retry is not None:
+                if not any(b is retry for b in batches) or not retry["pending"]:
+                    return
+                batch = retry
+                files = batch["files"]
+            else:
+                files = [b for b in await asyncio.gather(*rows, return_exceptions=True)
+                         if isinstance(b, bytes) and b]
+                batch = dict(ts=time.time(), files=files, pending=set(admins), missing=len(rows)-len(files))
+                batches.append(batch)
+                del batches[:-3]
+                self._prune_rare()
             content = [{"type": "text", "data": {"text": "出红啦出红啦"}}]
             for data in files:
                 src = "base64://" + base64.b64encode(data).decode("ascii")
@@ -261,14 +246,15 @@ class RareEffectsMixin:
                                             evt="rare.sent", images=len(files))
                     except Exception as exc:
                         self._log_event(f"[出红] 私聊异常 {type(exc).__name__}")
-            if batch["pending"] or len(files) != len(rows):
-                self._event("error", "图片转发不完整", missing=len(rows)-len(files),
+            if batch["pending"] or batch["missing"]:
+                self._event("error", "图片转发不完整", missing=batch["missing"],
                             recipients=len(batch["pending"]))
                 self._log_event("[出红] 图片或发送回执不全，暂留缓存")
             else:
                 # All destinations acknowledged. Retire older successful batches.
                 batch["complete"] = True
-                batches[:] = [b for b in batches if b is batch or not b.get("complete")]
+                newest = next((b for b in reversed(batches) if b.get("complete")), None)
+                batches[:] = [b for b in batches if b is newest or not b.get("complete")]
                 self._event("run", "出红转发完成", images=len(files))
 
     def _rare_cleanse_blocks_cast(self) -> bool:
@@ -300,7 +286,7 @@ class RareEffectsMixin:
             return True
         state["giant_wave_cleanse_pending"] = False
         if (not self.auto_cleanse_giant_wave or not self.item_use_enabled or self.dry_run
-                or not self.enabled or not state.get("rare_effect_hot")
+                or not self.enabled
                 or (state.get("rare_effect_layers") or 0) <= 3
                 or state.get("giant_wave_cleanse_attempted")
                 or not self._item_allowed("104")
@@ -332,9 +318,19 @@ class RareEffectsMixin:
     def _rare_receipt(self, text, event=None):
         state = self._state
         if not state.get("giant_wave_cleanse_inflight"):
-            return False
+            # A manually used 104 also clears all layers. Require an explicit owner.
+            stamp = self._rare_time(event)
+            if (not event or not stamp or stamp <= state.get("wave_clear_ts", 0)
+                    or stamp < max(state.get("rare_cast_ts", 0), state.get("rare_bag_ts", 0))
+                    or stamp > time.time()+5 or str(event.get_self_id()) != self._current_uin()
+                    or self._all_mentioned(event) != [self._current_uin()]
+                    or str(event.get_group_id()) != self.group_a
+                    or str(event.get_sender_id()) != self.game_bot
+                    or parser.item_use_failed(text)
+                    or not re.search(r'使用(?:了|成功)\s*[「『"]?罐装净潮', text)):
+                return False
         sent_ts = state.get("giant_wave_cleanse_sent_ts") or 0
-        if not sent_ts:
+        if state.get("giant_wave_cleanse_inflight") and not sent_ts:
             return False
         ts = self._rare_time(event) if event else 0
         if event and (str(event.get_self_id()) != self._current_uin()
@@ -342,7 +338,7 @@ class RareEffectsMixin:
                       or str(event.get_sender_id()) != self.game_bot
                       or (self._all_mentioned(event) and self._all_mentioned(event) != [self._current_uin()])):
             return False
-        if (event and not ts) or (ts and (ts < int(sent_ts) or ts > time.time()+5)):
+        if (event and not ts) or (ts and (ts < int(sent_ts) or ts <= state.get("wave_clear_ts", 0) or ts > time.time()+5)):
             return False
         missing = parser.parse_missing_item(text) == "罐装净潮" or parser.item_missing(text, "罐装净潮")
         failed = missing or parser.item_use_failed(text)
@@ -351,6 +347,9 @@ class RareEffectsMixin:
         if not failed and not re.search(r'使用(?:了|成功)?\s*[「『"]?罐装净潮', text):
             return False
         state["giant_wave_cleanse_inflight"] = False
+        if sent_ts and state.get("wave_clear_ts", 0) < sent_ts:
+            self._receipt_delay(sent_ts)
+        state["giant_wave_cleanse_sent_ts"] = 0
         self._mark_usage("104", not failed)
         item = self._find_item("104")
         if ts and (missing or not failed):
@@ -365,7 +364,9 @@ class RareEffectsMixin:
                 item["held"] = max(0, int(item.get("held") or 0) - 1)
             state["active_effects"] = [x for x in state.get("active_effects", []) if x != "巨浪"]
             state.setdefault("active_effect_layers", {}).pop("巨浪", None)
-            state["rare_effect_layers"] = 0
+            state.update(rare_effect_layers=0, rare_effect_notified=False,
+                         giant_wave_cleanse_pending=False, giant_wave_cleanse_attempted=False,
+                         wave_clear_ts=ts or int(time.time()))
         self._save_state(force=True)
         self._log_event("[净化] 104 被拒绝或缺货，本轮不重试" if failed else "[净化] 104 使用成功")
         return True

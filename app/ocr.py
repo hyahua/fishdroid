@@ -67,6 +67,9 @@ def set_parallel(n: int) -> None:
         _OCR_PARALLEL = max(1, int(n))
     except (TypeError, ValueError):
         _OCR_PARALLEL = 2
+    if _INFLIGHT:
+        # Existing tasks keep their semaphore until the current batch drains.
+        return
     _OCR_SEM = asyncio.Semaphore(_OCR_PARALLEL)
 
 
@@ -208,7 +211,11 @@ async def recognize(path: str | Path) -> tuple[str, list[dict[str, Any]]]:
     if task is None:
         task = asyncio.create_task(_infer(p, key))
         _INFLIGHT[task_key] = task
-        task.add_done_callback(lambda done: _INFLIGHT.pop(task_key, None))
+        def finished(done):
+            _INFLIGHT.pop(task_key, None)
+            if not _INFLIGHT:
+                set_parallel(_OCR_PARALLEL)
+        task.add_done_callback(finished)
     # 单个等待者被取消时，其他账号仍可取得识别结果。
     return await asyncio.shield(task)
 
