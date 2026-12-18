@@ -1276,6 +1276,21 @@ class ItemsMixin:
                 return False
             self._log_event("[体力药] 背包查询发送失败，用过期快照继续决策")
 
+        host=getattr(self,"plugins",None)
+        uid=self._current_uin()
+        if host and host.provider("stamina",uid,self.group_a):
+            choices={}
+            for row in items:
+                if str(row.get("id"))=="104":
+                    continue
+                choice=self._best_stamina_item([row],stamina,stamina_max,cost,allow_without_shortage=allow_without_shortage)
+                if choice:
+                    choices[str(row["id"])]=choice
+            decision=await host.decide("stamina",uid,self.group_a,stamina=stamina,cap=stamina_max,cost=cost,
+                                       candidates={k:v[1] for k,v in choices.items()},suggested=str(best[0]["id"]))
+            if decision.get("item")=="skip":
+                return False
+            best=choices.get(decision.get("item"),best)
         item, gain = best
         self._state["potion_try_ts"] = time.time()
         self._save_state()

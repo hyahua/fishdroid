@@ -601,7 +601,7 @@ class RuntimeMixin:
         token = self._UIN.set(str(event.get_self_id() or ""))
         try:
             plugins=getattr(self,"plugins",None)
-            if plugins and ("on_image" in plugins.subs or "on_ocr" in plugins.subs):
+            if plugins and ("on_image" in plugins.subs or "on_ocr" in plugins.subs or plugins.scan_window):
                 try:
                     plugins.capture(event)
                 except Exception as exc:

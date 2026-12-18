@@ -244,3 +244,27 @@ config 允许 enabled、mode、priority、accounts、settings、overrides。over
 | replay | 传 id、uid、events，每项有 event 和 data，一次最多 20 条。只允许用户主动触发可信插件的回放 |
 
 [插件开发指南](插件开发指南.md)提供事件清单和调试示例。
+
+## 6.0.0 通用插件接口
+
+GET /api/plugins 读取 features 功能名映射、providers 可选策略数组和 routes 按账号保存的绑定。策略含 key、plugin、feature、label、accounts、replaces。控件以服务端声明为准，旧版缺少这些字段时隐藏接管入口。以下操作均向 POST /api/plugins 提交 JSON。
+
+| action | 参数与行为 |
+|---|---|
+| provider | uid 为账号字符串或全局 *，feature 为功能键。key 原样使用服务端返回值，空字符串强制内置，null 删除覆盖。摘要变化后需重新选择 |
+| action_start | 使用插件 id、actions 中的 key、confirm 为当前包 sha256、accounts 为保存的授权账号列表。单号按钮还需 uid，accounts 只含该账号 |
+| action_status | 传 id。读取 running、stage、current、total 和 rows，每项可含 uid、message、patch |
+| action_stop | 传 id。停止后续处理，已发送的查询无法撤回 |
+| widgets | 附带 notices 通知数组，按 id 和 time 去重并以纯文本显示 |
+
+根据清单 actions 逐项生成按钮。展示 label、hint、查询类别、账号范围、policy 和 write 写入范围，用户保存配置并确认后才能启动。全局同时只有一个操作队列。任务结束后重新加载账号覆盖值。禁止在初始化或轮询中调用 action_start。navigation 使用原有插件页面的隔离容器，保持沙箱限制。
+
+详见[插件开发指南](插件开发指南.md)。
+
+## 下载进度
+
+- 热更安装请求接受后，轮询 GET /api/update/cloud。target 为目标版本。state 为 downloading 时读取 progress.received、progress.total 和 progress.attempt，分别表示已收字节、包大小和本次尝试序号。断点续传含上次保留的字节。服务器若改为返回完整包，已收字节会重新计数。
+- verifying 表示校验更新包，waiting 表示等账号收竿，installing 表示安装中。重启后以 current 与目标版本相同为成功依据。failed 或 deferred 时展示 detail 并关闭进度条。勿把下载完成当作安装成功。
+- POST /api/plugins 的 catalog、download、rollback 请求可以附加 transfer，每个请求使用独立的 32 位小写十六进制随机字符串。原请求继续返回原有结果。插件检查与确认安装分两次请求，各使用独立的 transfer。
+- 原请求执行期间向同一接口提交 `{"action":"transfer_status","transfer":"对应的任务标识"}`，返回 stage 和可用的 received、total。阶段包括 connecting、catalog、downloading、verifying 和 installing。total 缺失或为零时使用不定进度条。任务未登记或已经结束时返回空对象，以原请求判定成败。在原请求结束后停止轮询。默认界面每 400 毫秒查询一次，空闲时不轮询。
+- 完整日志与报告图片可以读取浏览器响应流。响应经过压缩时勿用压缩后的 Content-Length 除解压后的字节数。浏览器另存文件的落盘进度由浏览器管理。

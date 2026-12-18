@@ -35,6 +35,40 @@ class FakeReply:
 
 
 class ReleaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_download_progress_resume_and_restart(self):
+        for status,expected in [(206, 4), (200, 2)]:
+            with tempfile.TemporaryDirectory() as tmp:
+                part = Path(tmp)/"file.part"
+                part.write_bytes(b"ab")
+                client = cloud_update.GitHubRelease()
+                client.progress = {}
+                reply = FakeReply(status, headers={"Content-Range":"bytes 2-5/6"})
+                async def stream(_):
+                    self.assertEqual(client.progress["received"], expected-2)
+                    yield b"cd" if status == 206 else b"ab"
+                    self.assertEqual(client.progress["received"], expected)
+                    yield b"ef" if status == 206 else b"cdef"
+                reply.content.iter_chunked = stream
+                payload = await client.asset(SimpleNamespace(get=lambda *a,**kw:reply),
+                                             {"tag_name":"v6.0.0"},"app.zip",6,part)
+                self.assertEqual(payload,b"abcdef")
+                self.assertEqual(client.progress,dict(total=6,received=6,attempt=1))
+
+    async def test_progress_retry(self):
+        github = cloud_update.GitHubRelease()
+        github.progress = {}
+        reply = FakeReply(200)
+        async def stream(_):
+            yield b"ab"
+            raise ConnectionError("broken")
+        reply.content.iter_chunked = stream
+        resume = FakeReply(206,b"cd",{"Content-Range":"bytes 2-3/4"})
+        responses = iter([reply,resume])
+        session = SimpleNamespace(get=lambda *a,**kw:next(responses))
+        with patch.object(github,"_metadata",AsyncMock(return_value={"tag_name":"v6.0.0","assets":[{"id":1,"name":"file.zip"}]})), patch("app.cloud_update.asyncio.sleep",AsyncMock()):
+            self.assertEqual(await github.asset(session,{"tag_name":"v6.0.0"},"file.zip",4),b"abcd")
+        self.assertEqual(github.progress,dict(total=4,received=4,attempt=2))
+
     async def test_public_release_redirect(self):
         calls = []
         release = {"tag_name": "v5.23.7"}

@@ -164,7 +164,10 @@ class GitHubRelease:
         partial = bytearray()
         if resume and resume.is_file() and not resume.is_symlink() and 0 < resume.stat().st_size < limit:
             partial.extend(resume.read_bytes())
+        progress = getattr(self, "progress", None) if name.endswith(".zip") else None
         for attempt in range(3):
+            if progress is not None:
+                progress.update(received=len(partial), total=limit, attempt=attempt+1)
             location = f"{self.base}/download/{tag}/{name}"
             options = {}
             try:
@@ -196,10 +199,14 @@ class GitHubRelease:
                             if resp.status == 416:
                                 partial.clear()
                             raise ConnectionError(f"附件下载 HTTP {resp.status}")
+                        if progress is not None:
+                            progress["received"] = len(partial)
                         async for chunk in resp.content.iter_chunked(65536):
                             if len(partial) + len(chunk) > limit:
                                 raise ValueError("更新下载超出签名大小")
                             partial.extend(chunk)
+                            if progress is not None:
+                                progress["received"] = len(partial)
                         if name.endswith(".zip") and len(partial) != limit:
                             raise ConnectionError("下载不完整")
                         return bytes(partial)
@@ -240,13 +247,14 @@ class CloudUpdater:
         self.platform = "android" if os.getenv("FISH_CLOUD_ANDROID") else "pc"
         self.task = None
         self.offer = None
+        self.progress = {}
         self.state = "idle"
         self.detail = ""
         self.draining = False
         self.install_lock = asyncio.Lock()
 
     def status(self):
-        return {"platform":self.platform,"current":self.plugin.VERSION,"state":self.state,
+        return {"target":(self.offer or {}).get("version",""),"progress":dict(self.progress),"platform":self.platform,"current":self.plugin.VERSION,"state":self.state,
                 "detail":self.detail,"last_result":read_json(self.folder / "result.json")}
 
     async def close(self) -> None:
@@ -279,6 +287,7 @@ class CloudUpdater:
         return False
 
     async def _update(self, install: bool) -> None:
+        self.progress = {}
         self.state, self.detail = "checking", "正在检查 GitHub Releases"
         try:
             release_client = GitHubRelease()
@@ -303,6 +312,8 @@ class CloudUpdater:
                 if failed.get("state") == "failed" and failed.get("version") == spec["version"]:
                     self.state, self.detail = "deferred", "该版本曾回滚，请等待新版本或手动导入"
                     return
+                self.progress = dict(received=0, total=spec["size"], attempt=1)
+                release_client.progress = self.progress
                 self.state, self.detail = "downloading", spec["version"]
                 self.folder.mkdir(parents=True, exist_ok=True)
                 resume = self.folder / (self.platform + "-" + spec["sha256"] + ".part")
@@ -311,6 +322,7 @@ class CloudUpdater:
                         old.unlink(missing_ok=True)
                 package = await release_client.asset(session, release, spec["name"], spec["size"], resume)
                 resume.unlink(missing_ok=True)
+            self.state = "verifying"
             if len(package) != spec["size"] or hashlib.sha256(package).hexdigest() != spec["sha256"]:
                 raise ValueError("更新包 SHA-256 或大小不符")
             self.folder.mkdir(parents=True, exist_ok=True)

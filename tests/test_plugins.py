@@ -15,9 +15,11 @@ A, B = t.A, t.B
 def pack(code, name="sample", scope="account", **kw):
     manifest = dict(id=name, name=name, version="1.0.0", api_version=1, scope=scope,
                     events=["before_cast"], permissions=["control_cast"], mode="takeover")
+    schema=kw.pop("schema",None)
     manifest.update(kw)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
+        if schema: z.writestr("config.schema.json",json.dumps(schema))
         z.writestr("manifest.json", json.dumps(manifest))
         z.writestr("main.py", "def handle(c):\n    "+code)
     return buf.getvalue()
@@ -366,6 +368,44 @@ class PluginsTest(unittest.IsolatedAsyncioTestCase):
         self.host.market_read = AsyncMock(side_effect=lambda path, limit: doc if path=="catalog.json" else raw)
         return item
 
+    async def test_market_progress_concurrent_cleanup(self):
+        import asyncio
+        from unittest.mock import patch
+        h = self.host
+        async def fake(body):
+            status = h.market_progress()
+            status.update(received=body["size"])
+            await asyncio.sleep(0)
+            self.assertEqual(status["received"],body["size"])
+            if body["size"]==2:
+                raise ValueError("failed")
+            return True
+        with patch.object(h,"extras",fake):
+            results = await asyncio.gather(*(h.tracked_market(dict(transfer=str(n)*32,size=n))
+                                             for n in (1,2)),return_exceptions=True)
+        self.assertIs(results[0],True)
+        self.assertIsInstance(results[1],ValueError)
+        self.assertFalse(h.market_transfers)
+
+    async def test_market_progress_stream(self):
+        from unittest.mock import patch, MagicMock
+        from types import SimpleNamespace
+        h = self.host
+        key = "a"*32
+        async def stream(_):
+            yield b"ab"
+            self.assertEqual(h.market_transfers[key][1],dict(stage="downloading",total=4,received=2))
+            yield b"cd"
+        client = MagicMock()
+        client.__aenter__.return_value = MagicMock()
+        client.__aenter__.return_value.get.return_value.__aenter__.return_value = SimpleNamespace(
+            status=200,headers={},content_length=None,content=SimpleNamespace(iter_chunked=stream))
+        async def fake(body):
+            return await h.market_read("example.zip",4)
+        with patch("aiohttp.ClientSession",return_value=client), patch.object(h,"extras",fake):
+            self.assertEqual(await h.tracked_market(dict(transfer=key)),b"abcd")
+        self.assertFalse(h.market_transfers)
+
     async def test_market_dynamic_cache(self):
         self.market_fixture()
         for force in (False, False, True):
@@ -381,7 +421,7 @@ class PluginsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.host.market_read.await_count, 1)
 
     async def test_market_min_version(self):
-        self.market_fixture(min_core_version="6.0.0")
+        self.market_fixture(min_core_version=f"{int(self.p.VERSION.split('.')[0])+1}.0.0")
         with self.assertRaises(ValueError):
             await self.host.catalog_package("sample")
         self.assertEqual(self.host.market_read.await_count, 1)
@@ -400,3 +440,245 @@ class PluginsTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.host.catalog_package("sample")
         self.assertEqual(self.host.market_read.await_count, 1)
+
+    async def setup_action(self):
+        await self.install("return {'query':'record'} if c['event']=='on_action' else {'accepted':True,'settings_patch':{} if c['settings']['value'] else {'value':c['data']['boxes'][0]['text']}}",
+                           name="sample",api_version=4,scope="hybrid",mode="enhance",
+                           schema={"value":{"type":"string","default":""}},
+                           actions={"sync":{"label":"同步","query":"record","write":["value"]}},
+                           events=["on_action","on_query"],permissions=["panel","read_images","shared_ocr","query_record","write_settings"])
+        h=self.host
+        h.scan_timeout=.05
+        h.scan_idle=.01
+        h.scan_gap=0
+        self.p.hubs[B]=self.hub
+        self.hub._connections[B]=1
+        for uid in (A,B):
+            self.p._accounts.setdefault(uid,{})["phase"]="cooldown"
+        return dict(id="sample",key="sync",action="action_start",accounts=[A,B],confirm=h.entries["sample"]["sha256"])
+
+    async def strategy(self,feature,code,permission=None,**spec):
+        await self.install(code,api_version=4,events=["on_decide"],
+                           permissions=permission or ["control_"+feature],
+                           providers={"sample_mode":dict(label="测试",feature=feature,**spec)})
+        await self.host.prepare()
+        choice=self.host.choices()[0]["key"]
+        await self.route(feature,choice)
+        return choice
+
+    async def route(self,feature,key,uid="*"):
+        import sys
+        module=sys.modules[Plugins.__module__]
+        return await self.host.select_provider(dict(uid=uid,feature=feature,key=key),module.save,module.encode)
+
+    async def test_provider_override_reload_disable(self):
+        key=await self.strategy("reel","return dict(action='HANDLED',text='测试收竿')")
+        await self.route("reel","",A)
+        self.assertIsNone(self.host.provider("reel",A,t.G))
+        self.assertEqual(self.host.provider("reel",B,t.G)[0],"sample")
+        await self.route("reel",None,A)
+        self.assertEqual((await self.host.decide("reel",A,t.G))["text"],"测试收竿")
+        self.assertEqual(Plugins(self.p,self.root).routes["*"]["reel"],key)
+        await self.host.change(dict(action="disable_all"))
+        self.assertIsNone(self.host.provider("reel",A,t.G))
+
+    async def test_reel_one_send(self):
+        import time
+        await self.strategy("reel","return dict(action='HANDLED',text='测试收竿',delay_ms=30)")
+        self.p._state.update(last_cast_ts=time.time()-10,phase="cooldown")
+        self.p._send_chain=AsyncMock(return_value=True)
+        first,second=await asyncio.gather(self.p.cmd_reel("auto.bite"),self.p.cmd_reel("auto.bite"))
+        self.assertEqual((first,second),(True,False))
+        self.assertFalse(await self.p.cmd_reel("auto.bite"))
+        self.p._send_chain.assert_awaited_once()
+        self.assertTrue(any(getattr(c,"text","")=="测试收竿" for c in self.p._send_chain.await_args.args[1]))
+
+    async def test_provider_timeout_fallback(self):
+        import time
+        await self.strategy("reel","import time; time.sleep(2); return dict(action='HANDLED',text='late')")
+        self.p._state.update(last_cast_ts=time.time()-10,phase="cooldown")
+        self.p._send_chain=AsyncMock(return_value=True)
+        self.assertTrue(await asyncio.wait_for(self.p.cmd_reel("auto.bite"),1.2))
+        self.p._send_chain.assert_awaited_once()
+        self.assertFalse(any(getattr(c,"text","")=="late" for c in self.p._send_chain.await_args.args[1]))
+
+    async def test_provider_mode_scope(self):
+        from unittest.mock import patch
+        from app.loop import LoopMixin
+        await self.strategy("mode","return dict(action='HANDLED',command='抛竿 测试',cost=7,wait_bite=False,interval=20)",replaces="invert")
+        p=self.p
+        p._state.update(phase="cooldown",next_cast_at=0)
+        observed=[]
+        async def tick(obj):
+            observed.append((obj.fishing_mode(),obj.cast_command(),obj.custom_cast_cost(),obj.custom_wait_bite()))
+        with patch.object(LoopMixin,"_tick_one",tick):
+            await p._tick_one()
+        self.assertEqual(observed,[("custom","抛竿 测试",7,False)])
+        self.assertEqual(p.fishing_mode(),"invert")
+        p.conf.update(fishing_mode="rotate")
+        self.assertIsNone(self.host.provider("mode",A,t.G))
+
+    async def test_provider_invalid_mode(self):
+        await self.strategy("mode","return dict(action='HANDLED',command='丢弃 1')")
+        self.assertFalse(await self.host.decide("mode",A,t.G))
+
+    async def test_provider_hook(self):
+        await self.strategy("item","return dict(action='HANDLED',items=['42'])",["use_item"])
+        self.assertEqual((await self.host.dispatch("before_item_plan",A,{"items":["25","42"]}))["items"],["42"])
+        self.assertFalse(await self.host.dispatch("before_item_plan",A,{"items":["25"]}))
+
+    async def test_provider_denied(self):
+        with self.assertRaises(ValueError):
+            await self.strategy("reel","pass",["read_profile"])
+        with self.assertRaises(ValueError):
+            await self.install("pass",api_version=4,events=["on_action"],permissions=["panel"],
+                               actions={"sync":{"label":"test","query":"record"}})
+
+    async def test_provider_changed_cycle(self):
+        import time
+        await self.strategy("reel","return dict(action='HANDLED',delay_ms=180)")
+        self.p._state.update(last_cast_ts=time.time()-10,phase="cooldown")
+        self.p._send_chain=AsyncMock(return_value=True)
+        task=asyncio.create_task(self.p.cmd_reel("auto.bite"))
+        await asyncio.sleep(.04)
+        self.p._state["last_cast_ts"]=time.time()
+        self.assertFalse(await task)
+        self.p._send_chain.assert_not_awaited()
+
+
+    async def test_match_ownership(self):
+        from unittest.mock import patch
+        import time
+        args=await self.setup_action()
+        h=self.host
+        h.scan_timeout=2
+        h.config["sample"]["overrides"][B]={"value":"保留昵称"}
+        boxes=[dict(text=s,x0=x,y0=y,y1=y+24) for s,x,y in
+               [("测试角色",200,400),("ID:1234",680,400),("Level 18",200,447),("当前体力",670,495)]]
+        def card(uid,age=0):
+            return t.OneBotEvent(dict(self_id=A,group_id=t.G,user_id=t.BOT,time=int(time.time())-age,
+               message=[dict(type="at",data=dict(qq=uid)),dict(type="image",data=dict(file=uid+str(age)))]))
+        self.p._image_bytes=AsyncMock(side_effect=[b"late",b"other",b"ok",b"ok2"])
+        with patch.object(t.ocr,"recognize",AsyncMock(return_value=("record",boxes))):
+            h.action_request(args)
+            with self.assertRaises(ValueError):
+                h.action_request(args)
+            for j,uid in enumerate((A,B)):
+                for _ in range(100):
+                    if h.scan_window and h.scan_window[1]==uid:
+                        break
+                    await asyncio.sleep(.01)
+                self.assertEqual(self.hub.send_group_msg.await_count,j+1)
+                self.assertEqual(self.hub.send_group_msg.await_args.kwargs["self_id"],uid)
+                if not j:
+                    for ev in (card(A,60),card(B,1)):
+                        h.capture(ev)
+                        await asyncio.gather(*h.pictures)
+                    self.assertFalse(h.scan_window[4].done())
+                h.capture(card(uid))
+                await asyncio.gather(*h.pictures)
+            await h.scan_task
+        self.assertEqual(h.options("sample",A)["value"],"测试角色")
+        self.assertEqual(h.options("sample",B)["value"],"保留昵称")
+        self.assertEqual(json.loads(h.index.read_bytes())["sample"]["overrides"][A]["value"],"测试角色")
+
+    async def test_match_busy_and_timeout(self):
+        args=await self.setup_action()
+        self.p._accounts[A]["phase"]="wait_bite"
+        self.host.action_request(args)
+        await self.host.scan_task
+        self.hub.send_group_msg.assert_awaited_once()
+        self.assertEqual(self.hub.send_group_msg.await_args.kwargs["self_id"],B)
+        self.assertFalse(self.host.config["sample"]["overrides"])
+
+    async def test_match_permissions_and_stop(self):
+        args=await self.setup_action()
+        h=self.host
+        with self.assertRaises(ValueError):
+            h.action_request(dict(args,accounts=[B]))
+        self.p.conf.update(dry_run=True)
+        with self.assertRaises(ValueError):
+            h.action_request(args)
+        self.p.conf.update(dry_run=False)
+        h.action_request(args)
+        h.action_request(dict(args,action="action_stop"))
+        await h.scan_task
+        self.hub.send_group_msg.assert_not_awaited()
+
+    async def test_v4_no_partial_write(self):
+        from unittest.mock import patch
+        await self.install("return dict(settings_patch={'flag':True},policy_value=True)",api_version=4,mode="enhance",
+                           schema={"flag":{"type":"boolean","default":False}},permissions=["write_policy","write_settings","panel"],
+                           events=["on_action"],actions={"run":{"label":"运行","scope":"account","policy":"item_use_enabled","write":["flag"]}})
+        h=self.host
+        with patch.object(self.p,"_set_account_override") as setter:
+            h.action_request(dict(id="sample",action="action_start",key="run",uid=A,accounts=[A],
+                                  confirm=h.entries["sample"]["sha256"]))
+            await h.scan_task
+            setter.assert_not_called()
+        self.assertFalse(h.config["sample"]["overrides"])
+        self.assertIn("失败",h.action_status["rows"][0]["message"])
+
+    async def test_v4_no_unlisted_write(self):
+        await self.install("return dict(settings_patch={'flag':True})",api_version=4,mode="enhance",
+                           schema={"flag":{"type":"boolean","default":False}},permissions=["write_settings","panel"],
+                           events=["on_action"],actions={"run":{"label":"运行"}})
+        h=self.host
+        h.scan_gap=0
+        h.action_request(dict(id="sample",action="action_start",key="run",accounts=[A,B],
+                              confirm=h.entries["sample"]["sha256"]))
+        await h.scan_task
+        self.assertFalse(h.config["sample"]["overrides"])
+        self.assertTrue(all("失败" in row["message"] for row in h.action_status["rows"]))
+
+    async def test_v4_recovery_deadline(self):
+        import time
+        from unittest.mock import AsyncMock
+        await self.strategy("recovery","return dict(action='HANDLED',ack_timeout=20,bite_timeout=40)")
+        self.p._state.update(phase="wait_bite",last_cast_ts=time.time()-60,cast_started_ts=time.time()-59)
+        self.p._handle_bite_timeout=AsyncMock()
+        await self.p._tick_one()
+        self.p._handle_bite_timeout.assert_awaited_once()
+
+    async def test_v4_bite_custom(self):
+        import time
+        await self.strategy("bite","return dict(action='HANDLED',bite=c['data']['text'].endswith('test'))",
+                            ["control_bite","read_messages"])
+        self.p._state.update(phase="wait_bite",last_cast_ts=time.time()-15)
+        self.p._send_chain=AsyncMock(return_value=True)
+        await self.p._dispatch_received(t.event("test"))
+        self.p._send_chain.assert_awaited_once()
+        self.assertEqual(self.p._state["phase"],"cooldown")
+
+    async def test_v4_provider_group_limit(self):
+        await self.strategy("reel","return dict(action='HANDLED',text='ok')")
+        self.host.config["sample"]["groups"]={A:[]}
+        self.assertIsNone(self.host.provider("reel",A,t.G))
+        self.assertTrue(self.host.provider("reel",B,t.G))
+
+    async def test_v4_account_pause(self):
+        from unittest.mock import patch
+        from app.loop import LoopMixin
+        await self.strategy("account","return dict(action='HANDLED',pause=True)")
+        self.p._state.update(phase="cooldown")
+        with patch.object(LoopMixin,"_tick_one",AsyncMock()) as tick:
+            await self.p._tick_one()
+            tick.assert_not_awaited()
+            self.p._state.update(phase="wait_bite")
+            await self.p._tick_one()
+            tick.assert_awaited_once()
+
+    async def test_v4_command_override(self):
+        await self.strategy("command","return dict(action='HANDLED',reply='claimed')",
+                            ["control_command","read_messages","reply"],commands=["/收益"])
+        self.assertFalse(await self.host.decide("command",A,t.G,command="/发送"))
+        self.assertEqual((await self.host.decide("command",A,t.G,command="/收益"))["reply"],"claimed")
+
+    async def test_v4_no_cross_feature_override(self):
+        await self.strategy("recovery","return dict(action='HANDLED',mode='custom',command='抛竿')")
+        self.assertFalse(await self.host.decide("recovery",A,t.G))
+
+    async def test_v4_stamina_eligibility(self):
+        await self.strategy("stamina","return dict(action='HANDLED',item='123')")
+        self.assertFalse(await self.host.decide("stamina",A,t.G,candidates={"24":10}))
+        self.assertEqual((await self.host.decide("stamina",A,t.G,candidates={"123":1}))["item"],"123")

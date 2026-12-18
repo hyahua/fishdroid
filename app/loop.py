@@ -496,10 +496,12 @@ class LoopMixin:
             if (
                 last_cast
                 and ack_ts < last_cast
-                and waited > CAST_ACK_TIMEOUT_SECONDS
+                and waited > self._plan().get("ack_timeout",CAST_ACK_TIMEOUT_SECONDS)
             ):
+                self.plugins.emit("on_recovery",self._current_uin(),reason="cast_ack",waited=waited)
                 await self._handle_cast_ack_timeout(waited)
             elif waited > self._bite_deadline(BITE_TIMEOUT_SECONDS):
+                self.plugins.emit("on_recovery",self._current_uin(),reason="bite_timeout",waited=waited)
                 await self._handle_bite_timeout(waited)
             return
 

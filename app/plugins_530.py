@@ -18,6 +18,9 @@ import zipfile
 from collections import deque
 from copy import deepcopy
 
+if __name__ != "__main__":
+    from . import plugin_api4 as v4
+
 LOG = logging.getLogger("fishing")
 ROOT = Path(__file__).resolve().parents[1]
 ID = re.compile(r"[a-z][a-z0-9_]{1,39}")
@@ -107,7 +110,7 @@ MARKET = "https://raw.githubusercontent.com/hyahua/fishdroid-plugins/main/"
 def check_v3(m, files):
     perms=set(m["permissions"])
     events=set(m["events"])
-    if m["api_version"]!=3:
+    if m["api_version"]<3:
         m.pop("aliases",None)
         return
     for evt,perm in (("on_event","read_segments"),("on_trigger","read_messages"),
@@ -142,6 +145,7 @@ def check_v3(m, files):
 
 class PluginAPI3:
     def init_v3(self):
+        self.market_transfers = {}
         self.market_lock = asyncio.Lock()
         self.market_expiry = 0
         self.history={}
@@ -184,10 +188,13 @@ class PluginAPI3:
         stamp=int(self.p._rare_time(event) or time.time())
         data=dict(group=group,sender=sender,message_id=mid,text=text,time=stamp)
         for n,m in self.entries.items():
-            if m["api_version"]!=3 or not self.live(n,self.generation) or not self.active(n,uid) or not self.permitted(n,uid,group):
+            if m["api_version"]<3 or not self.live(n,self.generation) or not self.active(n,uid) or not self.permitted(n,uid,group):
                 continue
             if "read_history" in m["permissions"]:
                 self.history.setdefault((n,uid),deque(maxlen=50)).append(data)
+            if "on_raw_message" in m["events"]:
+                raw=getattr(event.message_obj,"raw_message",None)
+                self.emit("on_raw_message",uid,n,raw=raw[:4000] if isinstance(raw,str) else text,**data)
             if "on_event" in m["events"]:
                 self.emit("on_event",uid,n,segments=parts,**data)
             if "on_trigger" in m["events"]:
@@ -203,6 +210,8 @@ class PluginAPI3:
         perms=m["permissions"]
         if "panel" in result and "panel" in perms:
             self.cards[name]=str(result["panel"])[:1000]
+        if "notify" in result and "notify" in perms and m["api_version"]>=4:
+            self.notices[name]={"time":time.time(),"text":str(result["notify"])[:200]}
         if "widget" in result and "widget" in perms:
             self.widgets[name]=str(result["widget"])[:160]
         if "wait" in result:
@@ -264,7 +273,7 @@ class PluginAPI3:
                          time=time.time(),state=state,shared=shared,mode="observe",debug=True)
                 if "read_profile" in m["permissions"]:
                     ctx["profiles"]=self.profiles(n)
-                if m["api_version"]==3:
+                if m["api_version"]>=3:
                     self.context_v3(n,ctx)
                     ctx.pop("history",None)
                 msg=dict(instance=[n,uid],context=ctx,path=str(self.path(self.config[n])),sha256=m["sha256"])
@@ -277,6 +286,23 @@ class PluginAPI3:
                 proc.kill()
             await proc.wait()
 
+    async def tracked_market(self, body):
+        token = body.get("transfer")
+        if token is None:
+            return await self.extras(body)
+        require(isinstance(token, str) and re.fullmatch("[a-f0-9]{32}", token))
+        require(token not in self.market_transfers and len(self.market_transfers) < 32, "下载任务繁忙")
+        status = {"stage":"connecting"}
+        self.market_transfers[token] = (asyncio.current_task(), status)
+        try:
+            return await self.extras(body)
+        finally:
+            self.market_transfers.pop(token, None)
+
+    def market_progress(self):
+        current = asyncio.current_task()
+        return next((status for task,status in self.market_transfers.values() if task is current), {})
+
     async def market_read(self, path, limit):
         import aiohttp
         try:
@@ -284,9 +310,15 @@ class PluginAPI3:
                 async with client.get(MARKET + path, allow_redirects=False) as response:
                     require(response.status == 200, "插件仓库暂不可用，请稍后刷新")
                     raw = bytearray()
+                    progress = self.market_progress()
+                    catalog = path == "catalog.json"
+                    size = 0 if response.headers.get("Content-Encoding") else response.content_length
+                    progress.update(stage="catalog" if catalog else "downloading",
+                                    total=(size or 0) if catalog else limit, received=0)
                     async for chunk in response.content.iter_chunked(65536):
                         require(len(raw) + len(chunk) <= limit, "插件仓库文件过大")
                         raw.extend(chunk)
+                        progress["received"] = len(raw)
                     return bytes(raw)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise ValueError("无法连接插件仓库，请检查网络或使用本地安装") from exc
@@ -313,7 +345,7 @@ class PluginAPI3:
                     minimum = version(entry["min_core_version"])
                     items[n] = {key: entry[key] for key in
                                 ("id","name","version","min_core_version","api_version","size","sha256")}
-                    items[n]["compatible"] = minimum <= version(self.p.VERSION) and entry["api_version"] <= 3
+                    items[n]["compatible"] = minimum <= version(self.p.VERSION) and entry["api_version"] <= 4
             except (KeyError, TypeError, ValueError, RecursionError) as exc:
                 raise ValueError("插件目录格式错误，请稍后刷新") from exc
             self.market_items = items
@@ -326,6 +358,7 @@ class PluginAPI3:
         old = self.entries.get(n)
         require(not old or version(old["version"]) <= version(entry["version"]), "本地插件版本更高")
         raw = await self.market_read("examples/plugins/" + n + ".zip", entry["size"])
+        self.market_progress()["stage"] = "verifying"
         require(len(raw) == entry["size"] and digest(raw) == entry["sha256"],
                 "插件包与目录不一致，请刷新目录后重试")
         m = await asyncio.to_thread(self.inspect, raw)
@@ -339,7 +372,12 @@ class PluginAPI3:
         action=body["action"]
         n=body.get("id","")
         if action=="widgets":
-            return {"has_widgets":any("widget" in m["permissions"] and self.live(k,self.generation) for k,m in self.entries.items()),
+            return {"pages":[dict(id=n,label=m["navigation"]) for n,m in self.entries.items()
+                             if m["api_version"]==4 and m.get("navigation") and self.live(n,self.generation)],
+                    "notices":[dict(id=n,**msg) for n,msg in self.notices.items()
+                               if self.live(n,self.generation) and time.time()-msg["time"]<90],
+                    "has_widgets":any("notify" in m["permissions"] and self.live(k,self.generation)
+                                      for k,m in self.entries.items()) or any("widget" in m["permissions"] and self.live(k,self.generation) for k,m in self.entries.items()),
                     "widgets":[{"name":self.entries[n]["name"],"text":w} for n,w in self.widgets.items()
                                if w and self.live(n,self.generation)]}
         if action=="catalog":
@@ -356,6 +394,7 @@ class PluginAPI3:
             if "confirm" not in body:
                 return {"manifest":m}
             require(m["sha256"]==body["confirm"])
+            self.market_progress()["stage"] = "installing"
             return await self.change(dict(action="install",confirm=m["sha256"],zip=base64.b64encode(raw).decode()))
         require(n in self.entries)
         if action=="replay":
@@ -404,9 +443,9 @@ def unpack(raw, root, engine, platform):
                 and {"manifest.json","main.py"}<=set(names))
         require(z.getinfo("manifest.json").file_size<16384)
         api=json.loads(z.read("manifest.json")).get("api_version")
-        v2=api in (2,3)
+        v2=api in (2,3,4)
         basic={"manifest.json","main.py","config.schema.json","README.md","icon.png","manifest.sig"}
-        if api==3:basic.add("page.html")
+        if api>=3:basic.add("page.html")
         require(v2 or len(raw)<=MAX)
         for n in names:
             if n in basic:
@@ -428,7 +467,7 @@ def unpack(raw, root, engine, platform):
         trusted = allow.is_file() and digest(raw) in allow.read_text("ascii").split()
     require(len(files["manifest.json"]) < 16384 and len(files.get("config.schema.json", b"")) < 32768)
     m = json.loads(files["manifest.json"])
-    require(isinstance(m, dict) and ID.fullmatch(m["id"]) and type(m["api_version"]) is int and m["api_version"] in (1,2,3), "插件 ID 或 API 版本无效")
+    require(isinstance(m, dict) and ID.fullmatch(m["id"]) and type(m["api_version"]) is int and m["api_version"] in (1,2,3,4), "插件 ID 或 API 版本无效")
     require(isinstance(m["name"], str) and 0 < len(m["name"]) <= 50)
     version(m["version"])
     require(version(m.get("min_core_version", "5.30.0")) <= version(engine), "请先升级核心")
@@ -436,8 +475,8 @@ def unpack(raw, root, engine, platform):
     require(m["scope"] in ("global", "account", "hybrid"))
     require(m.setdefault("mode", "observe") in ("observe", "enhance", "takeover"))
     require(type(m.setdefault("priority", 500)) is int and 1 <= m["priority"] <= 1000)
-    require(strings(m["events"], EVENTS | V2_EVENTS | V3_EVENTS if api==3 else EVENTS | V2_EVENTS if v2 else EVENTS), "未订阅事件")
-    perms = strings(m.setdefault("permissions", []), PERMS | V2_PERMS | V3_PERMS if api==3 else PERMS | V2_PERMS if v2 else PERMS)
+    require(strings(m["events"], EVENTS | V2_EVENTS | V3_EVENTS | (v4.EVENTS if api==4 else set()) if api>=3 else EVENTS | V2_EVENTS if v2 else EVENTS), "未订阅事件")
+    perms = strings(m.setdefault("permissions", []), PERMS | V2_PERMS | V3_PERMS | (v4.PERMS if api==4 else set()) if api>=3 else PERMS | V2_PERMS if v2 else PERMS)
     if v2:
         require(version(engine)>=version("5.31.0"))
         require(("task.py" in files)==("background_task" in perms))
@@ -465,9 +504,11 @@ def unpack(raw, root, engine, platform):
         require(ID.fullmatch(k) and isinstance(spec, dict))
         field(spec, spec["default"])
         require(spec.get("scope", "account") in ("global", "account"))
-    if api==3:require(version(engine)>=version("5.32.0"))
+    if api>=3:require(version(engine)>=version("5.32.0"))
     check_v3(m,files)
     m["schema"] = schema
+    if api==4:require(version(engine)>=version("6.0.0"),"API 4 需要主程序 6.0.0")
+    v4.validate_manifest(m)
     m["trusted"] = trusted
     m["signed"] = "manifest.sig" in files
     m["sha256"] = digest(raw)
@@ -623,7 +664,7 @@ class PluginJobs:
                 and self.config[name]["enabled"] and any(name in v for v in self.subs.values()))
 
     def image_subs(self):
-        return set(self.subs.get("on_image",()))|set(self.subs.get("on_ocr",()))
+        return set(self.subs.get("on_image",()))|set(self.subs.get("on_ocr",()))|set(self.subs.get("on_query",()))
 
     def capture(self, event):
         if not self.started or not self.p.enabled or self.p.dry_run or len(self.pictures) >= 32:
@@ -637,6 +678,8 @@ class PluginJobs:
         ts = self.p._rare_time(event) or time.time()
         for part in [c for c in parts if isinstance(c,Image)][:8]:
             for name in self.image_subs():
+                if name not in self.subs.get("on_image",()) and name not in self.subs.get("on_ocr",()) and not (self.scan_window and name==self.scan_window[0]):
+                    continue
                 if not self.active(name,uid) or not self.permitted(name,uid,group):
                     continue
                 candidates = [a for a in self.config[name]["accounts"] if self.active(name,a)
@@ -649,12 +692,16 @@ class PluginJobs:
                 if ident in self.inflight:
                     continue
                 self.inflight.add(ident)
-                task = asyncio.create_task(self.fetch_image(name,self.generation,part,group,ts,candidates))
+                window = self.scan_window
+                if window and (window[0]!=name or targets!={window[1]} or window[1] not in candidates
+                               or window[2]!=group or self.p._rare_time(event)<window[3]):
+                    window=None
+                task = asyncio.create_task(self.fetch_image(name,self.generation,part,group,ts,candidates,window))
                 task.add_done_callback(lambda _,key=ident:self.inflight.discard(key))
                 self.pictures.add(task)
                 task.add_done_callback(self.pictures.discard)
 
-    async def fetch_image(self,name,generation,part,group,ts,candidates):
+    async def fetch_image(self,name,generation,part,group,ts,candidates,window=None):
         try:
             async with self.media_slots:
                 for attempt in range(2):
@@ -670,22 +717,35 @@ class PluginJobs:
                 return
             key = (name,group,sha,tuple(sorted(candidates)))
             now = time.monotonic()
+            if window and sha in self.profile_hashes:
+                key += ("profile",window[3])
             if now-self.media_seen.get(key,-1e9)<300:
                 return
             if len(self.media_seen)>=512:
                 self.media_seen.pop(next(iter(self.media_seen)))
             self.media_seen[key]=now
             data = dict(group=group,sha256=sha,timestamp=ts,targets=candidates)
-            if name in self.subs.get("on_image",()):
+            if not window and name in self.subs.get("on_image",()):
                 await self.dispatch("on_image",candidates[0],data,only=name,media=raw)
-            if name in self.subs.get("on_ocr",()) and self.live(name,generation):
-                from . import ocr
-                with tempfile.TemporaryDirectory() as tmp:
-                    path=Path(tmp)/"source.png"
-                    await asyncio.to_thread(path.write_bytes,raw)
-                    text,boxes=await asyncio.wait_for(ocr.recognize(path),45)
-                    if self.live(name,generation):
-                        await self.dispatch("on_ocr",candidates[0],dict(data,text=text[:6000],boxes=boxes[:150]),only=name)
+            try:
+                if window or name in self.subs.get("on_ocr",()):
+                    from . import ocr
+                    with tempfile.TemporaryDirectory() as tmp:
+                        path=Path(tmp)/"source.png"
+                        region=self.entries[name].get("ocr_region") if self.entries[name]["api_version"]==4 else None
+                        image=await asyncio.to_thread(self.region_image,raw,region) if region else raw
+                        await asyncio.to_thread(path.write_bytes,image)
+                        text,boxes=await asyncio.wait_for(ocr.recognize(path),45)
+                        if window and window is self.scan_window and not window[4].done():
+                            if await self.query_reply(window,text,boxes):
+                                self.profile_hashes.append(sha)
+                                return
+                        if name in self.subs.get("on_ocr",()) and self.live(name,generation):
+                            await self.dispatch("on_ocr",candidates[0],dict(data,text=text[:6000],boxes=boxes[:150]),only=name)
+            except Exception as exc:
+                self.note(name,"图片识别失败 "+type(exc).__name__)
+            if window and name in self.subs.get("on_image",()) and self.live(name,generation):
+                await self.dispatch("on_image",candidates[0],data,only=name,media=raw)
         except Exception as exc:
             self.note(name,"图片读取失败 "+type(exc).__name__)
 
@@ -818,7 +878,7 @@ class PluginJobs:
             require("send_private" in perms and msg["event"] in ("on_timer","on_panel","on_command","on_schedule"))
             uid=uid or str(item["uid"])
         elif item.get("to")=="group":
-            require("send_group" in perms and msg["event"] in ("on_panel","on_timer","on_schedule","on_trigger","on_command"))
+            require("send_group" in perms and msg["event"] in ("on_action","on_query","on_panel","on_timer","on_schedule","on_trigger","on_command"))
             uid=uid or str(item["uid"])
             group=str(item.get("group",group))
             require(group and self.permitted(name,uid,group))
@@ -885,8 +945,9 @@ if __name__ == "__main__":
     sys.exit(0)
 
 
-class Plugins(PluginAPI3,PluginJobs):
+class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
     def __init__(self, owner, root=ROOT):
+        self.profile_hashes=deque(maxlen=128)
         self.init_v3()
         self.init_jobs()
         self.p = owner
@@ -911,6 +972,7 @@ class Plugins(PluginAPI3,PluginJobs):
         self.seen = {}
         self.generation = 0
         self.started = False
+        self.init_extensions()
         if self.index.is_file():
             try:
                 self.config = json.loads(self.index.read_bytes())
@@ -932,6 +994,9 @@ class Plugins(PluginAPI3,PluginJobs):
             except Exception:
                 LOG.exception("插件索引不可用，继续运行核心")
                 self.config, self.entries, self.subs = {}, {}, {}
+
+    async def store_config(self,updated):
+        await asyncio.to_thread(save,self.index,encode(updated))
 
     def inspect(self, raw):
         return unpack(raw, self.root, self.p.VERSION, self.platform)
@@ -990,10 +1055,13 @@ class Plugins(PluginAPI3,PluginJobs):
                                for d,v in self.entries[k]["min_versions"].items())):
                     active.discard(k)
         self.subs = {}
-        self.needs_messages=any("read_history" in self.entries[k]["permissions"] for k in active)
+        self.needs_messages=any("on_raw_message" in self.entries[k]["events"] or "read_history" in self.entries[k]["permissions"] for k in active)
         for k in sorted(active, key=lambda i: (-self.config[i]["priority"], self.config[i]["order"], i)):
             for evt in self.entries[k]["events"]:
                 self.subs.setdefault(evt, []).append(k)
+            for hook,feature in v4.HOOKS.items():
+                if any(x["feature"]==feature for x in self.entries[k].get("providers",{}).values()):
+                    self.subs.setdefault(hook,[])
 
     async def kill(self):
         proc, self.proc = self.proc, None
@@ -1007,7 +1075,7 @@ class Plugins(PluginAPI3,PluginJobs):
 
     async def rpc(self, msg):
         n=msg.get("instance",[""])[0]
-        if n and self.entries[n]["api_version"]==3:
+        if n and self.entries[n]["api_version"]>=3:
             proc=self.independent.get(n)
             if proc is None or proc.returncode is not None:
                 proc=self.independent[n]=await self.new_worker()
@@ -1038,7 +1106,7 @@ class Plugins(PluginAPI3,PluginJobs):
         settings.update(row["overrides"].get(uid, {}))
         ctx = dict(event=event, uid=uid, settings=settings, state=state.get(key, {}),
                    data=payload, mode=row["mode"], time=time.time(), account={})
-        if m["api_version"]==3:self.context_v3(name,ctx)
+        if m["api_version"]>=3:self.context_v3(name,ctx)
         if "read_profile" in perms:
             ctx["profiles"]=self.profiles(name)
         if event=="on_command" and m["api_version"]==1:
@@ -1054,6 +1122,8 @@ class Plugins(PluginAPI3,PluginJobs):
             s = self.p._accounts.get(uid, {})
             account = ctx["account"]
             account.update({k:s.get(k) for k in ("phase", "cycle", "casts", "stamina", "last_cast_ts", "last_reel_ts")})
+            if "read_policy" in perms:
+                account["policy"]={k:self.p._acc_get_for(uid,k,None) for k in v4.POLICIES}
             if "read_bag" in perms and isinstance(s.get("items"),list):
                 account["items"] = [{k:it.get(k) for k in ("id","name","held")} for it in (s.get("items") or [])[:300] if isinstance(it,dict)]
             if "read_effects" in perms:
@@ -1064,15 +1134,20 @@ class Plugins(PluginAPI3,PluginJobs):
         started = time.monotonic()
         stats = self.stats.setdefault(name, dict(calls=0, errors=0, streak=0, ms=0))
         stats["calls"] += 1
+        received = False
         try:
             msg = dict(instance=[name, uid if scope == "account" else "*"],
                        path=str(self.path(row)), sha256=row["sha256"], context=ctx)
             answer = await asyncio.wait_for(self.rpc(msg), timeout=limit)
+            received = True
             require("error" not in answer, answer.get("error", "执行异常"))
             result = answer["result"]
             require(isinstance(result, dict))
             action = result.get("action", "PASS")
             require(action in ("PASS","MODIFY","HANDLED","BLOCK","DEFER"), "返回值无效")
+            if event=="on_decide":
+                v4.validate_decision(payload,result)
+                require("job" not in result and "publish" not in result and "wait" not in result)
             if action == "MODIFY" or (action == "HANDLED" and event in ("before_item_plan","before_bait_plan","before_offering")):
                 if event in ("before_item_plan","before_bait_plan"):
                     strings(result["items"], set(payload["items"]))
@@ -1082,7 +1157,7 @@ class Plugins(PluginAPI3,PluginJobs):
                     raise ValueError("此事件不支持修改")
             if event == "before_cast" and action != "PASS":
                 require(type(result.get("seconds",5)) is int and 1 <= result.get("seconds",5) <= 300)
-            if m["api_version"]==3:self.returned(name,uid,event,payload,result)
+            if m["api_version"]>=3:self.returned(name,uid,event,payload,result)
             require(isinstance(answer["state"], dict) and isinstance(answer["shared"], dict))
             next_state = dict(state)
             next_state[key] = answer["state"]
@@ -1102,14 +1177,15 @@ class Plugins(PluginAPI3,PluginJobs):
                 self.note(name, result["log"])
             return result
         except asyncio.CancelledError:
-            if m["api_version"]==3:
+            if m["api_version"]>=3:
                 await self.drop_worker(name)
             else:
                 await self.kill()
             raise
         except Exception as e:
-            if m["api_version"]==3:
-                await self.drop_worker(name)
+            if m["api_version"]>=3:
+                if not received:
+                    await self.drop_worker(name)
             elif not isinstance(e, (ValueError, KeyError, TypeError)) or isinstance(e, json.JSONDecodeError):
                 await self.kill()
                 if self.started and self.subs:
@@ -1138,10 +1214,14 @@ class Plugins(PluginAPI3,PluginJobs):
 
 
     async def dispatch(self, event, uid, payload=None, only=None, media=None):
+        if event in v4.HOOKS and self.routes:
+            choice=await self.hook(event,uid,payload or {})
+            if choice is not None:
+                return choice
         if event not in self.subs:
             return {}
-        decision = event in DECISIONS or event=="before_bait_plan"
-        end = time.monotonic() + (.2 if decision else 2)
+        decision = event in DECISIONS or event in ("before_bait_plan","on_decide")
+        end = time.monotonic() + (.15 if event=="on_decide" and (payload or {}).get("feature") in ("bite","reel") else .2 if decision else 2)
         generation = self.generation
         data = dict(payload or {})
         result = {}
@@ -1172,6 +1252,8 @@ class Plugins(PluginAPI3,PluginJobs):
                 if event=="on_command" and m["api_version"]>=2 and (row["mode"]=="observe" or "reply" not in m["permissions"]):
                     continue
                 response = await self.invoke(name, event, uid, data, min(.2 if decision else .6, left),media)
+                if event in v4.EVENTS and only:
+                    return response
                 if event=="on_command" and m["api_version"]>=2 and "job" in response and not response.get("reply"):
                     return {"name":name,"queued":True}
                 if not decision or row["mode"] == "observe" or not row["enabled"]:
@@ -1261,7 +1343,7 @@ class Plugins(PluginAPI3,PluginJobs):
 
     async def warm(self):
         for n in {n for v in self.subs.values() for n in v}:
-            if self.entries[n]["api_version"]==3 and n not in self.independent:
+            if self.entries[n]["api_version"]>=3 and n not in self.independent:
                 try:
                     proc=self.independent[n]=await self.new_worker()
                     await asyncio.wait_for(self.exchange(proc,{"evict":""}),5)
@@ -1294,6 +1376,9 @@ class Plugins(PluginAPI3,PluginJobs):
 
     async def close(self):
         self.started = False
+        if self.scan_task and not self.scan_task.done():
+            self.scan_window=None
+            await asyncio.gather(self.scan_task,return_exceptions=True)
         await self.stop_jobs()
         if not (self.subs or self.proc or self.jobs or self.timer or self.independent):
             return
@@ -1326,7 +1411,7 @@ class Plugins(PluginAPI3,PluginJobs):
 
     def view(self):
         active = {n for names in self.subs.values() for n in names}
-        return dict(accounts=[u for u in self.p._all_uins() if u.isdigit()],
+        return dict(features=v4.FEATURES,providers=self.choices(),routes=self.routes,accounts=[u for u in self.p._all_uins() if u.isdigit()],
                     groups={u:sorted(self.groups(u)) for u in self.p._all_uins() if u.isdigit()},
                     plugins=[dict(manifest=m,widget=self.widgets.get(k,"") if k in active else "",previous=(self.root/(k+".previous")).is_file(),panel=self.cards.get(k,""), queued=len(self.queues.get(k,())),
                                   busy=bool(k in self.runners and not self.runners[k].done()), config=self.config[k], stats=self.stats.get(k, {}),
@@ -1442,6 +1527,7 @@ class Plugins(PluginAPI3,PluginJobs):
             self.waits.clear()
             for n in changed:
                 self.widgets.pop(n,None)
+                self.notices.pop(n,None)
                 await self.drop_worker(n)
             if action=="remove":
                 (self.root/(name+".previous")).unlink(missing_ok=True)
@@ -1524,7 +1610,16 @@ class Plugins(PluginAPI3,PluginJobs):
                 buf.extend(chunk)
             data=json.loads(buf)
             require(isinstance(data, dict))
-            if data.get("action") in ("catalog","download","rollback","page","history","replay","widgets"):
+            if data.get("action") in ("action_start","action_stop","action_status"):
+                return web.json_response(self.action_request(data))
+            if data.get("action")=="provider":
+                return web.json_response(await self.select_provider(data,save,encode))
+            if data.get("action") == "transfer_status":
+                job = self.market_transfers.get(data.get("transfer"))
+                return web.json_response(job[1] if job else {},headers={"Cache-Control":"no-store"})
+            if data.get("action") in ("catalog","download","rollback"):
+                return web.json_response(await self.tracked_market(data))
+            if data.get("action") in ("page","history","replay","widgets"):
                 return web.json_response(await self.extras(data))
             if data.get("action") in ("panel","files"):
                 n=data["id"]
@@ -1549,7 +1644,7 @@ OBSERVED = {"record.snapshot":"on_record_update", "wave.change":"on_wave_change"
             "cast.ack_timeout":"on_cast_timeout", "cast.timeout_reel":"on_cast_timeout"}
 
 
-class PluginMixin:
+class PluginMixin(v4.StrategyMixin):
     def _log_event(self, text, evt=None, **fields):
         result = super()._log_event(text, evt, **fields)
         p = getattr(self, "plugins", None)
@@ -1664,7 +1759,10 @@ class PluginMixin:
             if reason.startswith("auto.bite"):
                 self.plugins.emit("on_bite", self._current_uin())
             self.plugins.emit("before_reel", self._current_uin())
-        ok = await super().cmd_reel(reason)
+        if reason.startswith("auto.") and not self.dry_run and self.plugins.provider("reel",self._current_uin(),self.group_b):
+            ok=await self.run_reel(reason,super().cmd_reel)
+        else:
+            ok = await super().cmd_reel(reason)
         if self.plugins.subs:
             self.plugins.emit("after_reel", self._current_uin(), ok=bool(ok), dry_run=self.dry_run)
         return ok

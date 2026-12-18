@@ -1,0 +1,40 @@
+{
+  "id": "strategy_demo",
+  "name": "抛收竿策略示例",
+  "version": "1.0.0",
+  "min_core_version": "6.0.0",
+  "api_version": 4,
+  "scope": "account",
+  "mode": "takeover",
+  "permissions": [
+    "control_reel",
+    "control_mode",
+    "control_recovery"
+  ],
+  "events": [
+    "on_decide"
+  ],
+  "providers": {
+    "fast": {
+      "feature": "reel",
+      "label": "直接收竿"
+    },
+    "timed": {
+      "feature": "reel",
+      "label": "短延时收竿"
+    },
+    "plain": {
+      "feature": "mode",
+      "label": "普通竿模式"
+    },
+    "replace": {
+      "feature": "mode",
+      "label": "仅倒转改用普通竿",
+      "replaces": "invert"
+    },
+    "adaptive": {
+      "feature": "recovery",
+      "label": "按最近咬钩时长调整超时"
+    }
+  }
+}

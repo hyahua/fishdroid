@@ -1,0 +1,555 @@
+"""Version 4 contract. Plugins supply decisions, the host owns delivery and receipts."""
+import asyncio
+import contextvars
+import json
+import io
+import re
+import time
+from copy import deepcopy
+
+EVENTS = {"on_action","on_query","on_decide","on_recovery","on_raw_message"}
+PERMS = {"query_record","query_bag","write_settings","control_reel","control_mode",
+         "control_bite","control_recovery","control_command","read_raw","control_account","control_stamina","control_shade","read_policy","write_policy","notify"}
+POLICIES = {"item_use_enabled","item_discard_enabled","bait_dual_enabled","offering_skip_shade","offering_stats_enabled"}
+FEATURES = {"account":"账号运行计划","stamina":"体力恢复","shade":"幽影等待","reel":"收竿策略","mode":"钓鱼模式","bite":"咬钩识别","recovery":"超时恢复",
+            "command":"指令接管","item":"道具计划","bait":"鱼饵计划","offering":"献祭选择",
+            "discard":"丢弃判断","use":"道具使用","cast":"抛竿时机"}
+HOOKS = {"before_item_plan":"item","before_bait_plan":"bait","before_offering":"offering",
+         "before_discard":"discard","before_item_use":"use","before_cast":"cast"}
+RIGHTS = dict(item="use_item",bait="control_bait",offering="control_offering",
+              discard="control_discard",use="use_item",cast="control_cast")
+QUERIES = {"record":"钓鱼记录","bag":"背包"}
+MODES = {"invert","rotate","weave","custom","starhole"}
+KEY = re.compile(r"[a-z][a-z0-9_]{0,39}")
+PLAN = contextvars.ContextVar("plugin_plan",default=None)
+REEL = contextvars.ContextVar("plugin_reel",default=None)
+
+
+def check(ok, message="插件扩展声明无效"):
+    if not ok:
+        raise ValueError(message)
+
+
+def validate_manifest(m):
+    if m["api_version"] != 4:
+        m.pop("actions",None)
+        m.pop("providers",None)
+        return
+    perms = set(m["permissions"])
+    events = set(m["events"])
+    if "on_raw_message" in events:
+        check({"read_raw","read_messages"} <= perms)
+    if m.get("navigation"):
+        check("custom_page" in perms and clean_text(m["navigation"],12))
+    if m.get("ocr_region") is not None:
+        box=m["ocr_region"]
+        check("shared_ocr" in perms and isinstance(box,list) and len(box)==4)
+        check(all(type(v) in (float,int) and 0<=v<=1 for v in box) and box[0]<box[2] and box[1]<box[3])
+    for field in ("actions","providers"):
+        specs = m.setdefault(field,{})
+        check(isinstance(specs,dict) and len(specs)<=20)
+        for key,spec in specs.items():
+            check(KEY.fullmatch(key) and isinstance(spec,dict))
+            check(isinstance(spec.get("label"),str) and 0<len(spec["label"].strip())<=36)
+            if field=="actions":
+                check("on_action" in events and "panel" in perms and m["mode"]!="observe")
+                if spec.get("policy"):
+                    check(spec["policy"] in POLICIES and "write_policy" in perms and spec.get("scope")=="account")
+                if spec.get("hint"):
+                    check(clean_text(spec["hint"],150))
+                query = spec.get("query")
+                if query:
+                    check(query in QUERIES and "query_"+query in perms and "on_query" in events)
+                    check({"read_images","shared_ocr"}<=perms and m["scope"]=="hybrid")
+                keys = spec.get("write",[])
+                check(isinstance(keys,list) and all(k in m["schema"] and
+                      m["schema"][k].get("scope")!="global" for k in keys))
+                check(not keys or ("write_settings" in perms and m["scope"]!="global"))
+                check(spec.get("scope","accounts") in ("account","accounts"))
+            else:
+                f=spec.get("feature")
+                check(f in FEATURES and m["mode"]=="takeover" and "on_decide" in events)
+                check(RIGHTS.get(f,"control_"+f) in perms,"接管权限不完整")
+                check(not spec.get("replaces") or spec["replaces"] in MODES)
+                if f in ("bite","command","shade"):
+                    check("read_messages" in perms)
+                if f=="command":
+                    commands=spec.get("commands")
+                    check(isinstance(commands,list) and 0<len(commands)<=20 and "reply" in perms
+                          and all(re.fullmatch(r"/?[\w-]{1,30}",c) for c in commands))
+
+
+def clean_text(text,limit):
+    return isinstance(text,str) and 0<len(text.strip())<=limit and not re.search(r"[\x00-\x1f\[\]]",text)
+
+
+def validate_decision(data,result):
+    feature=data["feature"]
+    if result.get("action","PASS")=="PASS":
+        return
+    check(result.get("action")=="HANDLED","接管结果需要 HANDLED 或 PASS")
+    allowed = {
+        "account":{"pause"}, "shade":{"seconds"}, "stamina":{"item"},
+        "reel":{"text","delay_ms","retry_seconds"}, "bite":{"bite"},
+        "mode":{"mode","command","interval","cost","wait_bite"} if result.get("mode","custom")=="custom" else {"mode"},
+        "recovery":{"ack_timeout","bite_timeout"}, "command":{"reply"},
+        "item":{"items"}, "bait":{"items"}, "offering":{"answer"},
+        "discard":{"block"}, "use":{"block"}, "cast":{"delay"},
+    }
+    check(set(result)<=allowed[feature]|{"action","log","panel","widget","notify"},"接管结果含未授权字段")
+    if feature=="account":
+        check(type(result.get("pause")) is bool)
+    elif feature=="shade":
+        check(type(result.get("seconds")) is int and 1<=result["seconds"]<=300)
+    elif feature=="stamina":
+        check(result.get("item") in data["candidates"] or result.get("item")=="skip")
+    elif feature=="reel":
+        check(clean_text(result.get("text","收竿"),40))
+        check(type(result.get("delay_ms",0)) is int and 0<=result.get("delay_ms",0)<=2000)
+        check(type(result.get("retry_seconds",5)) is int and 2<=result.get("retry_seconds",5)<=60)
+    elif feature=="mode":
+        check(result.get("mode","custom") in MODES)
+        if result.get("mode","custom")=="custom":
+            check(clean_text(result.get("command"),100) and result["command"].startswith("抛竿"))
+            check(type(result.get("interval",300)) is int and 1<=result.get("interval",300)<=86400)
+            check(type(result.get("cost",0)) is int and 0<=result.get("cost",0)<=10000)
+            check(type(result.get("wait_bite",True)) is bool)
+    elif feature=="bite":
+        check(type(result.get("bite")) is bool)
+    elif feature=="recovery":
+        for key in ("ack_timeout","bite_timeout"):
+            check(type(result.get(key,120)) is int and 10<=result.get(key,120)<=900)
+    elif feature=="command":
+        check(clean_text(result.get("reply"),500))
+    elif feature in ("item","bait"):
+        items=result.get("items")
+        check(isinstance(items,list) and len(items)==len(set(items)) and set(items)<=set(data["items"]))
+    elif feature=="offering":
+        check(re.fullmatch(r"[\w ]{1,40}",result.get("answer","")) and result["answer"].strip())
+    elif feature in ("discard","use"):
+        check(type(result.get("block")) is bool)
+    elif feature=="cast":
+        check(type(result.get("delay")) is int and 0<=result["delay"]<=300)
+
+
+class Extensions:
+    scan_task=None
+    scan_window=None
+    scan_timeout=40
+    scan_gap=3
+    scan_idle=45
+
+    @staticmethod
+    def region_image(raw,box):
+        from PIL import Image
+        with Image.open(io.BytesIO(raw)) as im:
+            check(im.width*im.height<=30000000)
+            area=im.crop(tuple(round(v*(im.width if j%2==0 else im.height)) for j,v in enumerate(box)))
+            buf=io.BytesIO()
+            area.save(buf,format="PNG")
+            return buf.getvalue()
+
+    def init_extensions(self):
+        self.notices={}
+        self.routes={}
+        self.route_file=self.root/"providers.json"
+        if self.route_file.is_file():
+            try:
+                doc=json.loads(self.route_file.read_bytes())
+                check(isinstance(doc,dict))
+                for uid,row in doc.items():
+                    check(isinstance(row,dict) and set(row)<=FEATURES.keys())
+                    check(all(isinstance(v,str) and (not v or len(v.split(":"))==3) for v in row.values()))
+                self.routes=doc
+            except Exception:
+                self.note("core","功能接管配置不可读，使用内置策略")
+
+    def choices(self):
+        return [dict(key=n+":"+key+":"+m["sha256"],plugin=n,label=m["name"]+" · "+spec["label"],
+                     feature=spec["feature"],accounts=self.config[n]["accounts"],replaces=spec.get("replaces",""))
+                for n,m in self.entries.items() if self.live(n,self.generation) and self.config[n]["mode"]=="takeover"
+                for key,spec in m.get("providers",{}).items()]
+
+    async def select_provider(self,body,save,encode):
+        uid,feature,key=body["uid"],body["feature"],body["key"]
+        async with self.changes:
+            check(uid=="*" or uid in self.p._all_uins())
+            check(feature in FEATURES)
+            if key not in ("",None):
+                check(any(row["key"]==key and row["feature"]==feature and
+                          (uid=="*" or uid in row["accounts"]) for row in self.choices()),"请先启用并授权对应插件")
+            updated=deepcopy(self.routes)
+            row=updated.setdefault(uid,{})
+            if key is None:
+                row.pop(feature,None)
+            else:
+                row[feature]=key
+            await asyncio.to_thread(save,self.route_file,encode(updated))
+            self.routes=updated
+            self.note("core",feature+" 接管设置已变更")
+        return self.view()
+
+    def provider(self,feature,uid,group):
+        if not self.routes or not self.started or self.p.dry_run or not self.p.enabled:
+            return None
+        key=self.routes.get(uid,{}).get(feature,self.routes.get("*",{}).get(feature))
+        if not key:
+            return None
+        name,mode,sha=key.split(":")
+        if not self.live(name,self.generation) or not self.active(name,uid):
+            return None
+        m=self.entries[name]
+        spec=m.get("providers",{}).get(mode)
+        if not spec or m["sha256"]!=sha or spec["feature"]!=feature or self.config[name]["mode"]!="takeover":
+            return None
+        if not group or not self.permitted(name,uid,group):
+            return None
+        if spec.get("replaces") and spec["replaces"]!=self.p.base_mode():
+            return None
+        return name,mode
+
+    async def decide(self,feature,uid,group,**data):
+        choice=self.provider(feature,uid,group)
+        if not choice:
+            return {}
+        name,mode=choice
+        generation=self.generation
+        if feature=="command" and data["command"] not in self.entries[name]["providers"][mode]["commands"]:
+            return {}
+        payload=dict(data,feature=feature,provider=mode,group=group,base_mode=self.p.base_mode())
+        result=await self.dispatch("on_decide",uid,payload,only=name)
+        if (result.get("action")!="HANDLED" or generation!=self.generation
+                or self.provider(feature,uid,group)!=choice):
+            return {}
+        return dict(result,name=name)
+
+    def action_request(self,body):
+        name=body["id"]
+        check(name in self.entries)
+        status=getattr(self,"action_status",{})
+        running=bool(self.scan_task and not self.scan_task.done())
+        if body["action"]=="action_start":
+            check(not running,"已有任务在执行")
+            check(self.live(name,self.generation) and self.config[name]["mode"]!="observe","请先启用并保存插件")
+            m=self.entries[name]
+            key=body["key"]
+            spec=m["actions"][key]
+            accounts=list(dict.fromkeys(self.config[name]["accounts"]))
+            if spec.get("scope")=="account":
+                check(body.get("uid") in accounts)
+                accounts=[body["uid"]]
+            check(accounts and body.get("confirm")==m["sha256"] and sorted(body.get("accounts",[]))==sorted(accounts),
+                  "账号或插件已变更，请刷新后确认")
+            check(any(self.action_enabled(uid) for uid in accounts),"授权账号均未启用或处于干跑模式")
+            status=self.action_status=dict(id=name,key=key,gen=self.generation,total=len(accounts),
+                                           rows=[],current="",stage="准备执行")
+            self.scan_task=asyncio.create_task(self.run_actions(name,accounts,spec,status))
+            running=True
+        if status.get("id")!=name or status.get("gen")!=self.generation:
+            return dict(running=False,rows=[])
+        if body["action"]=="action_stop" and running:
+            status["stop"]=True
+            status["stage"]="正在停止"
+            self.scan_window=None
+        return dict(status,running=running)
+
+    def action_enabled(self,uid):
+        mark=self.p._UIN.set(uid)
+        try:
+            return self.p.enabled and not self.p.dry_run
+        finally:
+            self.p._UIN.reset(mark)
+
+    def action_live(self,name,status):
+        return (not status.get("stop") and self.live(name,status["gen"]))
+
+    async def run_actions(self,name,accounts,spec,status):
+        try:
+            for index,uid in enumerate(accounts):
+                if not self.action_live(name,status):
+                    break
+                status.update(current=uid,stage="执行中")
+                mark=self.p._UIN.set(uid)
+                try:
+                    result=await self.run_action(name,uid,spec,status)
+                except Exception as exc:
+                    result=dict(message="操作失败 "+type(exc).__name__)
+                finally:
+                    self.p._UIN.reset(mark)
+                    self.scan_window=None
+                status["rows"].append(dict(uid=uid,**result))
+                self.note(name,spec["label"]+" · 尾号 "+uid[-4:]+" · "+result["message"])
+                if spec.get("query") and index+1<len(accounts) and self.action_live(name,status):
+                    status.update(current="",stage="等待下一账号")
+                    await asyncio.sleep(self.scan_gap)
+        finally:
+            status.update(current="",stage="已完成" if self.action_live(name,status) else "已停止")
+
+    async def run_action(self,name,uid,spec,status):
+        p=self.p
+        group,bot=p.group_a,p.game_bot
+        query=spec.get("query")
+        def valid():
+            return (self.action_live(name,status) and self.action_enabled(uid) and self.active(name,uid) and
+                    (not query or self.permitted(name,uid,group) and p.group_a==group and p.game_bot==bot))
+        if not valid() or query and (not group.isdecimal() or not bot.isdecimal()):
+            return dict(message="账号或查询群未授权")
+        data=dict(key=status["key"])
+        if query:
+            data["group"]=group
+        result=await self.dispatch("on_action",uid,data,only=name)
+        if query and result.get("query")==query:
+            hub=p.hubs.get(uid)
+            if not hub or (hasattr(hub,"_connections") and uid not in hub._connections):
+                return dict(message="账号离线")
+            def ready():
+                return (valid() and p._stats_ready(group) and not p._state.get("refresh_stage")
+                        and not p._expect and uid not in p._receipts and uid not in p._reeling
+                        and not p._state.get("giant_wave_cleanse_inflight")
+                        and time.time()-float(p._state.get("last_send_ts") or 0)>=p.min_interval)
+            status.update(stage="等待空闲")
+            deadline=time.monotonic()+self.scan_idle
+            while not ready():
+                if not valid() or time.monotonic()>=deadline:
+                    return dict(message="忙碌或已停止，跳过")
+                await asyncio.sleep(1)
+            future=asyncio.get_running_loop().create_future()
+            def sending():
+                if not ready():
+                    return False
+                self.scan_window=(name,uid,group,int(time.time()),future)
+                return True
+            content=[dict(type="at",data=dict(qq=bot)),dict(type="text",data=dict(text=" "+QUERIES[query]))]
+            if not await p._plugin_send_group(uid,group,content,sending):
+                return dict(message="发送失败或账号忙碌")
+            status["stage"]="等待回图"
+            deadline=time.monotonic()+self.scan_timeout
+            while not future.done():
+                if not valid() or time.monotonic()>=deadline:
+                    return dict(message="未收到可确认的回图")
+                await asyncio.wait([future],timeout=1)
+            result=future.result()
+        if not valid():
+            return dict(message="已停止")
+        patch=result.get("settings_patch",{})
+        check(isinstance(patch,dict) and set(patch)<=set(spec.get("write",[])))
+        if "policy_value" in result:
+            check(not patch,"请分开修改账号策略和插件设置")
+            check(spec.get("policy") in POLICIES and type(result["policy_value"]) is bool)
+            async with self.changes:
+                check(valid())
+                p._set_account_override(uid,spec["policy"],result["policy_value"])
+        if patch:
+            async with self.changes:
+                async with self.lock:
+                    check(valid())
+                    updated=deepcopy(self.config)
+                    updated[name]["overrides"].setdefault(uid,{}).update(patch)
+                    self.validate(self.entries[name],updated[name])
+                    await self.store_config(updated)
+                    self.config=updated
+        return dict(message=str(result.get("message","已执行" if result else "插件未响应"))[:100],patch=patch)
+
+    async def query_reply(self,window,text,boxes):
+        name,uid,group,_,future=window
+        if window is not self.scan_window or future.done():
+            return False
+        status=self.action_status
+        reply=await self.dispatch("on_query",uid,dict(key=status["key"],group=group,text=text[:6000],boxes=boxes[:150]),only=name)
+        if not reply.get("accepted") or window is not self.scan_window or future.done():
+            return False
+        future.set_result(reply)
+        return True
+
+
+    async def hook(self,event,uid,data):
+        feature=HOOKS[event]
+        group=data.get("group") or str(self.p._acc_get_for(uid,"group_b" if feature=="cast" else "group_a",""))
+        answer=await self.decide(feature,uid,group,**{k:v for k,v in data.items() if k!="group"})
+        if answer:
+            return {k:v for k,v in answer.items() if k in ("items","block","answer","delay","name")}
+        return None
+
+
+class StrategyMixin:
+    def base_mode(self):
+        return super().fishing_mode()
+
+    def _plan(self):
+        plan=PLAN.get()
+        if plan and plan[0] is self and plan[1]==self._current_uin() and plan[2] is asyncio.current_task():
+            return plan[3]
+        return {}
+
+    def fishing_mode(self):
+        return self._plan().get("mode") or self.base_mode()
+
+    def custom_cast_command(self):
+        return self._plan().get("command") or super().custom_cast_command()
+
+    def custom_trigger_stamina(self):
+        plan=self._plan()
+        return bool(plan.get("cost")) if "command" in plan else super().custom_trigger_stamina()
+
+    def custom_cast_cost(self):
+        return self._plan().get("cost",super().custom_cast_cost())
+
+    def custom_interval_seconds(self):
+        return self._plan().get("interval",super().custom_interval_seconds())
+
+    def custom_wait_bite(self):
+        return self._plan().get("wait_bite",super().custom_wait_bite())
+
+    async def _tick_one(self):
+        host=self.plugins
+        uid=self._current_uin()
+        if not host.routes or self.dry_run or not self.enabled:
+            return await super()._tick_one()
+        stamp=self._state.get("last_cast_ts")
+        phase=self._state.get("phase")
+        data={}
+        if phase in ("idle","cooldown") and not self._expect and not self._state.get("refresh_stage"):
+            account=await host.decide("account",uid,self.group_b,stamina=self._estimated_stamina())
+            if account.get("pause") and not self._pending_charm() and not self._state.get("giant_wave_cleanse_inflight"):
+                return
+        if phase=="wait_bite":
+            data=await host.decide("recovery",uid,self.group_b,waited=max(0,time.time()-(stamp or time.time())),
+                                   ack=self._state.get("cast_started_ts",0),samples=self._state.get("bite_samples",[])[-12:])
+        elif (phase in ("idle","cooldown") and time.time()>=float(self._state.get("next_cast_at") or 0)
+              and not self._pause_reason() and not self._expect):
+            data=await host.decide("mode",uid,self.group_b,stamina=self._estimated_stamina(),
+                                   cycle=self._state.get("cycle",0))
+            if data:
+                data.setdefault("mode","custom")
+                if data["mode"]=="custom":
+                    data.setdefault("wait_bite",True)
+                    data.setdefault("interval",300)
+                    data.setdefault("cost",0)
+        if phase!=self._state.get("phase") or stamp!=self._state.get("last_cast_ts"):
+            return
+        token=PLAN.set((self,uid,asyncio.current_task(),data))
+        try:
+            return await super()._tick_one()
+        finally:
+            PLAN.reset(token)
+
+    def _bite_deadline(self,minimum):
+        return self._plan().get("bite_timeout") or super()._bite_deadline(minimum)
+
+    async def _send(self,group_id,text,with_at,label=None,reason=""):
+        ticket=REEL.get()
+        if (ticket and ticket[0] is self and reason.startswith("reel.")
+                and ticket[1]==self._current_uin()):
+            if self._state.get("last_cast_ts")!=ticket[2]:
+                return False
+            if ticket[3] and self.plugins.provider("reel",ticket[1],group_id)==ticket[4]:
+                text=ticket[3]
+        return await super()._send(group_id,text,with_at,label,reason)
+
+    async def run_reel(self,reason,send):
+        p=self.plugins
+        uid=self._current_uin()
+        state=self._state
+        cast=state.get("last_cast_ts")
+        active=getattr(self,"_active_plugin_reels",None)
+        if active is None:
+            self._active_plugin_reels=active={}
+        if uid in active:
+            return False
+        if cast and (state.get("last_reel_ts") or 0)>=cast and state.get("last_reel_group")==self.group_b:
+            return False
+        active[uid]=cast
+        try:
+            route=p.provider("reel",uid,self.group_b)
+            result=await p.decide("reel",uid,self.group_b,reason=reason,
+                                  waited=time.time()-(cast or time.time()),at_count=state.get("at_count",0),
+                                  samples=state.get("bite_samples",[])[-12:])
+            if result.get("delay_ms"):
+                await asyncio.sleep(result["delay_ms"]/1000)
+            if (self._state is not state or state.get("last_cast_ts")!=cast or not self.enabled
+                    or self.dry_run or uid!=self._current_uin()):
+                return False
+            token=REEL.set((self,uid,cast,result.get("text"),route))
+            try:
+                ok=await send(reason)
+            finally:
+                REEL.reset(token)
+            if not ok and result.get("retry_seconds") and state.get("last_cast_ts")==cast:
+                state["reel_retry_at"]=time.time()+result["retry_seconds"]
+            return ok
+        finally:
+            active.pop(uid,None)
+
+    def _set_shade_hold(self,uin,group_id,target=None,**kwargs):
+        hold=super()._set_shade_hold(uin,group_id,target,**kwargs)
+        owner=str(target or uin or "")
+        host=getattr(self,"plugins",None)
+        if hold and host and host.routes and "on_decide" in host.subs and len(host.jobs)<64:
+            async def adjust():
+                token=self._UIN.set(owner)
+                try:
+                    decision=await host.decide("shade",owner,str(group_id),text=hold["prompt_tail"],
+                                                seconds=int(hold["until"]-hold["prompt_ts"]))
+                    if decision and self._state.get("shade_hold") is hold:
+                        hold["until"]=hold["prompt_ts"]+decision["seconds"]
+                        self._save_state(force=True)
+                finally:
+                    self._UIN.reset(token)
+            try:
+                loop=asyncio.get_running_loop()
+            except RuntimeError:
+                return hold
+            task=loop.create_task(adjust())
+            host.jobs.add(task)
+            task.add_done_callback(host.jobs.discard)
+        return hold
+
+    async def _dispatch_received(self,event):
+        host=self.plugins
+        if host.routes and self.enabled and not self.dry_run:
+            uid=str(event.get_self_id())
+            group=str(event.get_group_id())
+            text=str(event.message_str or "").strip()
+            sender=str(event.get_sender_id())
+            if group and text and sender!=self.game_bot and host.provider("command",uid,group) and self._console_allowed(event):
+                parts=text.split(maxsplit=1)
+                choice=await host.decide("command",uid,group,command=parts[0],args=parts[1][:300] if len(parts)>1 else "")
+                if choice and len(host.jobs)<64:
+                    if self._command_seen(event,group,text):
+                        task=self._background(self.extension_reply(uid,group,choice,host.generation))
+                        host.jobs.add(task)
+                        task.add_done_callback(host.jobs.discard)
+                    return
+            if (text and sender==self.game_bot and group==self.group_b and host.provider("bite",uid,group)
+                    and self._state.get("phase")=="wait_bite" and self._all_mentioned(event)==[uid]
+                    and self._router.valid_cycle(event,uid) and not self._shade_hold_active(group_id=group)):
+                from .components import Image
+                cast=self._state.get("last_cast_ts") or 0
+                kind=self._router.kind(text)
+                if (kind in ("bite","") and cast and time.time()-cast>=1.5
+                        and not any(isinstance(c,Image) for c in event.get_messages())):
+                    choice=await host.decide("bite",uid,group,text=text[:1000],builtin=kind=="bite",waited=time.time()-cast)
+                    if choice and self._state.get("last_cast_ts")==cast and self._state.get("phase")=="wait_bite":
+                        if not choice["bite"] and kind=="bite":
+                            return
+                        if choice["bite"] and not kind and self._router.valid_cycle(event,uid):
+                            self._bite_sending.add(uid)
+                            try:
+                                ok=await self.cmd_reel("auto.bite")
+                                if ok and self._state.get("last_cast_ts")==cast:
+                                    self._state.update(phase="cooldown",cast_pending=True,next_cast_at=time.time()+self.cast_interval)
+                                    self._save_state()
+                            finally:
+                                self._bite_sending.discard(uid)
+                            return
+        return await super()._dispatch_received(event)
+
+    async def extension_reply(self,uid,group,result,gen):
+        host=self.plugins
+        for _ in range(300):
+            if not host.live(result["name"],gen) or not self.enabled or self.dry_run:
+                return
+            if self._profit_ready(group) and not self._pending_charm() and uid not in self._receipts:
+                await self._send(group,"[插件] "+result["reply"],with_at=False,reason="plugin.reply")
+                return
+            await asyncio.sleep(1)
