@@ -168,6 +168,10 @@ class PluginAPI3:
         uid=ctx["uid"]
         ctx["limits"]=m["limits"]
         ctx["platform"]=self.platform
+        if m["api_version"]==4:
+            ctx["capabilities"]=["custom_api","api_sharing","image_filter","threshold_fallback"]
+        if "image_filter" in m:
+            ctx["image_filter"]=m["image_filter"].get("window","always")
         if "read_history" in m["permissions"] and uid:
             ctx["history"]=[r for r in self.history.get((name,uid),()) if self.permitted(name,uid,r["group"])][-20:]
         if ctx["event"]=="on_trigger":
@@ -276,6 +280,15 @@ class PluginAPI3:
                 if m["api_version"]>=3:
                     self.context_v3(n,ctx)
                     ctx.pop("history",None)
+                if "api_imports" in m:
+                    ctx["imports"]={}
+                if "custom_api" in m:
+                    group=ctx["data"].get("group")
+                    require(not group or self.permitted(n,uid,group))
+                    ctx["api"]=v4.custom_results(self,n,row["event"],uid,ctx["data"],ctx["settings"],{})
+                    if ctx["api"] is None:
+                        out.append({"filtered":True})
+                        continue
                 msg=dict(instance=[n,uid],context=ctx,path=str(self.path(self.config[n])),sha256=m["sha256"])
                 reply=await asyncio.wait_for(self.exchange(proc,msg),1)
                 state,shared=reply.get("state",{}),reply.get("shared",{})
@@ -507,6 +520,18 @@ def unpack(raw, root, engine, platform):
     if api>=3:require(version(engine)>=version("5.32.0"))
     check_v3(m,files)
     m["schema"] = schema
+    if {"custom_api","api_imports","api_exports"}.intersection(m):
+        require(version(m.get("min_core_version","5.30.0")) >= version("6.1.0"),
+                "自定义接口需声明最低主程序版本 6.1.0，避免旧版忽略筛选")
+    if "image_filter" in m:
+        rule=m["image_filter"]
+        require(api==4 and isinstance(rule,dict) and {"on_image","on_ocr"} & set(m["events"])
+                and set(rule)<={"group","window","enabled_setting"}, "图片筛选配置无效")
+        require(rule.get("group") in ("A","B") and rule.get("window","always") in ("always","reel_to_cast"))
+        require(rule.get("window")!="reel_to_cast" or rule["group"]=="B")
+        if "enabled_setting" in rule:
+            key=rule["enabled_setting"]
+            require(isinstance(key,str) and schema.get(key,{}).get("type")=="boolean")
     if api==4:require(version(engine)>=version("6.0.0"),"API 4 需要主程序 6.0.0")
     v4.validate_manifest(m)
     m["trusted"] = trusted
@@ -630,6 +655,7 @@ class PluginJobs:
         self.media_users=set()
         self.next_media_check=0
         self.inflight=set()
+        self.image_notes={}
         self.outgoing=set()
         self.runners = {}
         self.queues = {}
@@ -638,6 +664,14 @@ class PluginJobs:
         self.pictures = set()
         self.media_slots = asyncio.Semaphore(2)
         self.job_slots = asyncio.Semaphore(1)
+
+    def image_note(self,name,stage,detail=""):
+        key=(name,stage)
+        now=time.monotonic()
+        if now-self.image_notes.get(key,-100)<30:
+            return
+        self.image_notes[key]=now
+        self.note(name,"图片 · "+stage+" "+detail)
 
     def options(self, name, uid):
         row = self.config[name]
@@ -666,6 +700,18 @@ class PluginJobs:
     def image_subs(self):
         return set(self.subs.get("on_image",()))|set(self.subs.get("on_ocr",()))|set(self.subs.get("on_query",()))
 
+    def image_eligible(self,name,account,group,stamp):
+        rule=self.entries[name]["image_filter"]
+        if group!=str(self.p._acc_get_for(account,"group_"+rule["group"].lower(),"")):
+            return False
+        key=rule.get("enabled_setting")
+        if key and not self.options(name,account)[key]:
+            return False
+        if rule.get("window")!="reel_to_cast":
+            return True
+        state=self.p._accounts.get(account) or {}
+        return v4.reel_window(state,group,stamp)
+
     def capture(self, event):
         if not self.started or not self.p.enabled or self.p.dry_run or len(self.pictures) >= 32:
             return
@@ -675,7 +721,8 @@ class PluginJobs:
             return
         parts = event.get_messages()
         targets = {str(c.qq) for c in parts if isinstance(c, At)}
-        ts = self.p._rare_time(event) or time.time()
+        stamp = self.p._rare_time(event)
+        ts = stamp or time.time()
         for part in [c for c in parts if isinstance(c,Image)][:8]:
             for name in self.image_subs():
                 if name not in self.subs.get("on_image",()) and name not in self.subs.get("on_ocr",()) and not (self.scan_window and name==self.scan_window[0]):
@@ -687,21 +734,45 @@ class PluginJobs:
                     and str(self.p._acc_get_for(a,"game_bot_qq","")) == sender]
                 if not candidates or len(self.pictures)>=32:
                     continue
+                window = self.scan_window
+                if window and (window[0]!=name or targets!={window[1]} or window[1] not in candidates
+                               or window[2]!=group or stamp<window[3]):
+                    window=None
+                # An explicit query is a separate operation, never a passive sample.
+                m=self.entries[name]
+                rule=m.get("image_filter")
+                custom=any(r["event"]=="before_image" for r in m.get("custom_api",{}).values())
+                target_api={}
+                if not window:
+                    if not v4.IMAGE_EVENTS.intersection(m["events"]):
+                        continue
+                    if rule:
+                        candidates=[a for a in candidates if self.image_eligible(name,a,group,stamp)]
+                    if custom:
+                        facts=dict(group=group,timestamp=stamp or None,mentioned=bool(targets))
+                        for a in candidates:
+                            result=v4.custom_results(self,name,"before_image",a,facts,self.options(name,a))
+                            if result is not None:
+                                target_api[a]=result
+                        candidates=list(target_api)
+                    if not candidates:
+                        self.image_note(name,"订阅条件未命中")
+                        continue
+                    if rule or custom:
+                        self.image_note(name,"订阅命中",f"候选 {len(candidates)}")
                 source=part.path or part.url or part.file or ""
                 ident=(name,group,source,tuple(sorted(candidates)))
+                if (rule or custom) and window:
+                    ident+=("query",window[3])
                 if ident in self.inflight:
                     continue
                 self.inflight.add(ident)
-                window = self.scan_window
-                if window and (window[0]!=name or targets!={window[1]} or window[1] not in candidates
-                               or window[2]!=group or self.p._rare_time(event)<window[3]):
-                    window=None
-                task = asyncio.create_task(self.fetch_image(name,self.generation,part,group,ts,candidates,window))
+                task = asyncio.create_task(self.fetch_image(name,self.generation,part,group,ts,candidates,window,target_api))
                 task.add_done_callback(lambda _,key=ident:self.inflight.discard(key))
                 self.pictures.add(task)
                 task.add_done_callback(self.pictures.discard)
 
-    async def fetch_image(self,name,generation,part,group,ts,candidates,window=None):
+    async def fetch_image(self,name,generation,part,group,ts,candidates,window=None,target_api=None):
         try:
             async with self.media_slots:
                 for attempt in range(2):
@@ -717,14 +788,23 @@ class PluginJobs:
                 return
             key = (name,group,sha,tuple(sorted(candidates)))
             now = time.monotonic()
-            if window and sha in self.profile_hashes:
+            m=self.entries[name]
+            rule=m.get("image_filter")
+            isolated=bool(rule or any(r["event"]=="before_image" for r in m.get("custom_api",{}).values()))
+            if window and (isolated or sha in self.profile_hashes):
                 key += ("profile",window[3])
             if now-self.media_seen.get(key,-1e9)<300:
+                if isolated:
+                    self.image_note(name,"跳过重复图片")
                 return
             if len(self.media_seen)>=512:
                 self.media_seen.pop(next(iter(self.media_seen)))
             self.media_seen[key]=now
             data = dict(group=group,sha256=sha,timestamp=ts,targets=candidates)
+            if target_api:
+                data["target_api"]=target_api
+            if rule and not window:
+                data["image_filter"]=rule.get("window","always")
             if not window and name in self.subs.get("on_image",()):
                 await self.dispatch("on_image",candidates[0],data,only=name,media=raw)
             try:
@@ -740,11 +820,11 @@ class PluginJobs:
                             if await self.query_reply(window,text,boxes):
                                 self.profile_hashes.append(sha)
                                 return
-                        if name in self.subs.get("on_ocr",()) and self.live(name,generation):
+                        if not (window and isolated) and name in self.subs.get("on_ocr",()) and self.live(name,generation):
                             await self.dispatch("on_ocr",candidates[0],dict(data,text=text[:6000],boxes=boxes[:150]),only=name)
             except Exception as exc:
                 self.note(name,"图片识别失败 "+type(exc).__name__)
-            if window and name in self.subs.get("on_image",()) and self.live(name,generation):
+            if window and not isolated and name in self.subs.get("on_image",()) and self.live(name,generation):
                 await self.dispatch("on_image",candidates[0],data,only=name,media=raw)
         except Exception as exc:
             self.note(name,"图片读取失败 "+type(exc).__name__)
@@ -759,6 +839,8 @@ class PluginJobs:
         self.queues.clear()
         self.media_seen.clear()
         self.inflight.clear()
+        self.image_notes.clear()
+        self.api_values.clear()
 
     def enqueue(self,name,event,uid,payload,job,media):
         m=self.entries[name]
@@ -770,7 +852,7 @@ class PluginJobs:
             return False
         if event=="on_timer" and any(x[:2]==(event,uid) for x in queue):
             return True
-        queue.append((event,uid,payload,job,media))
+        queue.append((event,uid,payload,job,time.monotonic(),media))
         if name not in self.runners or self.runners[name].done():
             self.runners[name]=asyncio.create_task(self.run_queue(name,self.generation))
         return True
@@ -791,7 +873,7 @@ class PluginJobs:
                 rest=[x for x in queue if x[0]!="on_image"]
                 queue.clear()
                 queue.extend(ready+rest)
-            event,uid,data,job,media=queue.popleft()
+            event,uid,data,job,enqueued,media=queue.popleft()
             try:
                 if not self.active(name,uid):
                     continue
@@ -805,7 +887,10 @@ class PluginJobs:
                     msg["profiles"]=self.profiles(name)
                 msg["limits"]=self.entries[name].get("limits",{})
                 async with self.job_slots:
+                    started=time.monotonic()
                     answer=await self.child(home,msg,media)
+                    if event in v4.IMAGE_EVENTS:
+                        self.image_note(name,"后台任务",f"排队 {int((started-enqueued)*1000)} ms · 耗时 {int((time.monotonic()-started)*1000)} ms")
                 if not self.live(name,generation):
                     return
                 if "error" in answer:
@@ -1047,6 +1132,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 field(spec, v)
 
     def reindex(self):
+        self.api_values.clear()
         active = {k for k in self.entries if self.config[k]["enabled"] and k not in self.pending_restart}
         for _ in range(len(active)):
             for k in list(active):
@@ -1131,6 +1217,12 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             if "read_stats" in perms:
                 from .daily_stats import get_daily_stats
                 account["today"] = get_daily_stats().today(uid)
+        if "api_imports" in m:
+            ctx["imports"]=self.api_inputs(name,uid,ctx["data"])
+        if "custom_api" in m:
+            ctx["api"]=v4.custom_results(self,name,event,uid,ctx["data"],settings,ctx.get("imports",{}))
+            if ctx["api"] is None:
+                return {}
         started = time.monotonic()
         stats = self.stats.setdefault(name, dict(calls=0, errors=0, streak=0, ms=0))
         stats["calls"] += 1
@@ -1157,6 +1249,11 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     raise ValueError("此事件不支持修改")
             if event == "before_cast" and action != "PASS":
                 require(type(result.get("seconds",5)) is int and 1 <= result.get("seconds",5) <= 300)
+            exports=result.get("api_values") if "api_exports" in m else None
+            if exports is not None:
+                require(isinstance(exports,dict) and set(exports)<=m["api_exports"].keys()
+                        and len(encode(exports))<=4096 and uid and payload.get("group")
+                        and self.permitted(name,uid,payload["group"]),"共享结果无效或未授权")
             if m["api_version"]>=3:self.returned(name,uid,event,payload,result)
             require(isinstance(answer["state"], dict) and isinstance(answer["shared"], dict))
             next_state = dict(state)
@@ -1172,6 +1269,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 require(event not in (DECISIONS|{"before_bait_plan"}) or (event=="on_command" and "reply" in perms and row["mode"]!="observe"))
                 if not self.enqueue(name,event,uid,payload,result["job"],media):
                     return {}
+            if exports:
+                self.publish_values(name,uid,payload,exports)
             stats["streak"] = 0
             if result.get("log"):
                 self.note(name, result["log"])

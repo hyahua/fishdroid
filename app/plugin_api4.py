@@ -1,6 +1,7 @@
 """Version 4 contract. Plugins supply decisions, the host owns delivery and receipts."""
 import asyncio
 import contextvars
+import math
 import json
 import io
 import re
@@ -30,7 +31,140 @@ def check(ok, message="插件扩展声明无效"):
         raise ValueError(message)
 
 
+# Plugin-local, bounded queries. No evaluation of Python or object attributes in the host.
+ACCOUNT_FIELDS = ("phase", "cycle", "casts", "stamina", "last_cast_ts", "last_reel_ts")
+IMAGE_EVENTS = {"on_image", "on_ocr"}
+_MISSING = object()
+
+
+def validate_sharing(m):
+    for field in ("api_exports", "api_imports"):
+        if field not in m:
+            continue
+        bindings = m[field]
+        check(m["api_version"] == 4 and "bus" in m["permissions"] and isinstance(bindings, dict)
+              and 1 <= len(bindings) <= 16, "自定义接口共享需要 API 4 和 bus 权限")
+        for key, spec in bindings.items():
+            check(KEY.fullmatch(key) and isinstance(spec, dict))
+            if field == "api_exports":
+                check(set(spec) == {"ttl", "to"} and type(spec["ttl"]) is int and 1 <= spec["ttl"] <= 3600)
+                peers = spec["to"]
+                check(isinstance(peers, list) and 1 <= len(peers) <= 16 and
+                      all(isinstance(n, str) and KEY.fullmatch(n) and n != m["id"] for n in peers))
+            else:
+                check(set(spec) == {"plugin", "key"} and spec["plugin"] in m["requires"]
+                      and isinstance(spec["key"], str) and KEY.fullmatch(spec["key"]))
+
+
+def validate_custom_api(m):
+    rules = m["custom_api"]
+    check(m["api_version"] == 4 and isinstance(rules, dict) and 0 < len(rules) <= 16,
+          "custom_api 需要 API 4，支持 1 到 16 个定义")
+
+    def field(path, event):
+        check(isinstance(path, str) and re.fullmatch(r"[a-z_]+\.[A-Za-z0-9_]{1,64}", path),
+              "自定义 API 字段路径无效")
+        scope, key = path.split(".")
+        allowed = {
+            "account": ACCOUNT_FIELDS,
+            "settings": m["schema"],
+            "imports": m.get("api_imports", {}),
+            "meta": {"group_a", "group_b", "reel_to_cast"},
+        }
+        if scope == "data":
+            if event == "before_image":
+                check(key in ("timestamp", "group", "mentioned"))
+        else:
+            check(key in allowed.get(scope, ()), "自定义 API 字段未开放")
+
+    for name, spec in rules.items():
+        check(KEY.fullmatch(name) and isinstance(spec, dict))
+        check(set(spec) <= {"event", "all", "any", "filter"} and ("all" in spec) != ("any" in spec))
+        event = spec.get("event")
+        check(isinstance(event, str) and (event in m["events"] or
+              (event == "before_image" and IMAGE_EVENTS.intersection(m["events"]))),
+              "自定义 API 只能绑定已订阅的事件")
+        check(type(spec.get("filter", False)) is bool)
+        conditions = spec.get("all", spec.get("any"))
+        check(isinstance(conditions, list) and 1 <= len(conditions) <= 8)
+        for condition in conditions:
+            check(isinstance(condition, list) and len(condition) == 3)
+            left, op, right = condition
+            field(left, event)
+            check(op in ("eq", "ne", "gt", "ge", "lt", "le", "contains"))
+            if isinstance(right, dict):
+                check(set(right) == {"ref"})
+                field(right["ref"], event)
+            else:
+                check(type(right) in (bool, int, float, str) and len(str(right)) <= 160)
+                check(not isinstance(right, float) or math.isfinite(right))
+
+
+def matches(left, op, right):
+    if left is _MISSING or right is _MISSING or left is None or right is None:
+        return False
+    if op == "contains":
+        return isinstance(left, str) and isinstance(right, str) and right in left
+    numeric = type(left) in (int, float) and type(right) in (int, float)
+    if not numeric and not (type(left) is type(right) and type(left) in (bool, str)):
+        return False
+    if op == "eq":
+        return left == right
+    if op == "ne":
+        return left != right
+    if not numeric:
+        return False
+    return {"gt": left > right, "ge": left >= right, "lt": left < right, "le": left <= right}[op]
+
+
+def reel_window(state, group, stamp):
+    try:
+        reel = float(state.get("last_reel_ts") or 0)
+        cast = float(state.get("last_cast_ts") or 0)
+        return bool(group and state.get("last_reel_group") == group and reel > cast
+                    and stamp and 0 < int(reel) <= stamp <= time.time()+1)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def custom_results(host, name, event, uid, data, settings, imports=None):
+    """Evaluate only the plugin's own bindings. None suppresses this subscriber only."""
+    results = {}
+    rules = host.entries[name].get("custom_api", {})
+    if not rules:
+        return results
+    state = host.p._accounts.get(uid, {}) if uid else {}
+    if imports is None:
+        imports = host.api_inputs(name, uid, data)
+    group = str(data.get("group") or "")
+    def read(path):
+        scope, key = path.split(".")
+        if scope == "meta":
+            if not uid or not group:
+                return _MISSING
+            if key == "reel_to_cast":
+                stamp = data.get("timestamp") if event == "before_image" else time.time()
+                return reel_window(state, group, stamp)
+            return group == str(host.p._acc_get_for(uid, key, ""))
+        return {"account":state, "settings":settings, "data":data, "imports":imports}[scope].get(key, _MISSING)
+
+    for key, rule in rules.items():
+        if rule["event"] != event:
+            continue
+        conditions = rule.get("all", rule.get("any"))
+        combine = all if "all" in rule else any
+        results[key] = combine(matches(read(left), op, read(right["ref"]) if isinstance(right, dict)
+                                       else right) for left, op, right in conditions)
+        if rule.get("filter") and not results[key]:
+            return None
+    return results
+
+
+
 def validate_manifest(m):
+    validate_sharing(m)
+    if "custom_api" in m:
+        validate_custom_api(m)
     if m["api_version"] != 4:
         m.pop("actions",None)
         m.pop("providers",None)
@@ -149,7 +283,42 @@ class Extensions:
             area.save(buf,format="PNG")
             return buf.getvalue()
 
+    def api_inputs(self, name, uid, data):
+        group = data.get("group")
+        values = {}
+        if (not uid or not group or not self.live(name,self.generation)
+                or not self.active(name,uid) or not self.permitted(name, uid, group)):
+            return values
+        now = time.monotonic()
+        for alias, spec in self.entries[name].get("api_imports", {}).items():
+            src, key = spec["plugin"], spec["key"]
+            if not self.live(src, self.generation) or not self.active(src, uid) or not self.permitted(src, uid, group):
+                continue
+            export = self.entries[src].get("api_exports", {}).get(key)
+            if not export or name not in export["to"]:
+                continue
+            ident = (src, uid, group, key)
+            if ident in self.api_values:
+                until, value = self.api_values[ident]
+                if now < until:
+                    values[alias] = deepcopy(value)
+                else:
+                    del self.api_values[ident]
+        return values
+
+    def publish_values(self, name, uid, data, values):
+        now = time.monotonic()
+        for key, value in values.items():
+            ident = (name, uid, data["group"], key)
+            self.api_values.pop(ident, None)
+            if value is not None:
+                if len(self.api_values) >= 512:
+                    del self.api_values[next(iter(self.api_values))]
+                ttl = self.entries[name]["api_exports"][key]["ttl"]
+                self.api_values[ident] = (now + ttl, deepcopy(value))
+
     def init_extensions(self):
+        self.api_values={}
         self.notices={}
         self.routes={}
         self.route_file=self.root/"providers.json"

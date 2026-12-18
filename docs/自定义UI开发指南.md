@@ -268,3 +268,7 @@ GET /api/plugins 读取 features 功能名映射、providers 可选策略数组�
 - POST /api/plugins 的 catalog、download、rollback 请求可以附加 transfer，每个请求使用独立的 32 位小写十六进制随机字符串。原请求继续返回原有结果。插件检查与确认安装分两次请求，各使用独立的 transfer。
 - 原请求执行期间向同一接口提交 `{"action":"transfer_status","transfer":"对应的任务标识"}`，返回 stage 和可用的 received、total。阶段包括 connecting、catalog、downloading、verifying 和 installing。total 缺失或为零时使用不定进度条。任务未登记或已经结束时返回空对象，以原请求判定成败。在原请求结束后停止轮询。默认界面每 400 毫秒查询一次，空闲时不轮询。
 - 完整日志与报告图片可以读取浏览器响应流。响应经过压缩时勿用压缩后的 Content-Length 除解压后的字节数。浏览器另存文件的落盘进度由浏览器管理。
+
+## 6.1.0 自定义条件与插件结果共享
+
+在安装确认和已安装插件详情中查看 manifest 的可选字段。image_filter 显示群角色和窗口，custom_api 显示条件名。api_exports 显示输出名、接收插件列表和有效秒数。api_imports 显示依赖插件及结果键。字段缺失时隐藏对应说明，渲染时使用纯文本。运行时结果仅通过授权事件交付，不在控制台公开共享值。可在现有插件日志筛选和导出中查看图片订阅未命中、候选数、重复图片、读取异常、排队与耗时等记录。新增图片统计按插件和阶段限频，不包含图片路径或账号标识，插件自身输出的其他日志仍需妥善保管。

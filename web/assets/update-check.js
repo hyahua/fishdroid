@@ -1181,6 +1181,10 @@ body.lake-ui{flex-direction:column}
     m.missing_modules?.length?"缺少模块 "+m.missing_modules.join("、"):"",
     m.aliases?Object.keys(m.aliases).join(" · "):"",
     m.commands.length?"指令  "+m.commands.join(" "):"",
+    m.image_filter?"图片订阅  群 "+m.image_filter.group+" · "+(m.image_filter.window==="reel_to_cast"?"收竿后至下次抛竿前":"不限时间"):"",
+    m.custom_api?"自定义条件  "+Object.keys(m.custom_api).join(" · "):"",
+    m.api_imports?"读取插件结果  "+Object.values(m.api_imports).map(x=>x.plugin+"."+x.key).join(" · "):"",
+    m.api_exports?"共享结果  "+Object.entries(m.api_exports).map(([k,v])=>k+" → "+v.to.join("、")+"（"+v.ttl+" 秒）").join(" · "):"",
     m.requires.length?"需要  "+m.requires.join(" "):"",
     m.conflicts.length?"冲突  "+m.conflicts.join(" "):"",
     m.signed?"项目签名已验证":m.trusted?"已在设备核准":"未签名，需在设备核准后才能启用"].filter(Boolean).join("\n");

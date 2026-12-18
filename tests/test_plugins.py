@@ -303,6 +303,156 @@ class PluginsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.stats["sample"]["calls"],2)
         self.assertEqual(h.state["sample"][A]["k"],"daily")
 
+    async def test_custom_api_real_threshold(self):
+        from unittest.mock import Mock
+        await self.install("return dict(action='MODIFY',answer='替代') if c['data']['threshold_fallback'] is True else None",
+                           api_version=4,events=["before_offering"],permissions=["control_offering"],mode="enhance")
+        await self.host.prepare()
+        p=self.p
+        p.conf.update(offering_min_stamina=29,offering_custom_word="")
+        book=Mock()
+        book.has_skipped_pending_for.return_value=False
+        p._offering_book=lambda:book
+        p._offering_fallback_word=lambda:"相同候选"
+        p._send_chain=AsyncMock(return_value=True)
+        p._reel_side_effect=Mock()
+        p._shade_targets_for=lambda *a,**kw:[A]
+        p._shade_identity=lambda *a,**kw:([A],"mock")
+        text="火精灵 献上贡品"
+        for mid,source,value,expected in [(1,"today_below_threshold",20,"替代"),(2,"today",30,"相同候选"),
+                                          (3,"history",30,"相同候选")]:
+            book.recommend_info.return_value=dict(answer="相同候选",answer_kind="none",source=source,today_best=value,
+                                                  n=1,max=value,days=1,avg=value)
+            await p._send_offering(t.G,t.event(text,mid=mid),text)
+            self.assertEqual(p._send_chain.await_args.args[1][-1].text,expected)
+            book.record_answer.assert_called_with(t.G,A,expected,"none")
+
+    async def test_image_filter_scoped_query(self):
+        from unittest.mock import patch
+        import time
+        h=self.host
+        group_a="20002"
+        self.p.conf.update(group_a=group_a,group_b=t.G)
+        await self.install("c['state']['window']=c['image_filter'];c['state']['event']=c['event']",
+            api_version=4,scope="hybrid",mode="enhance",min_core_version="6.1.0",
+            events=["on_ocr","on_action","on_query"],permissions=["shared_ocr","read_images","query_record","panel"],
+            actions={"sync":{"label":"test","query":"record"}},
+            schema={"enabled_pic":{"type":"boolean","default":True}},
+            image_filter={"group":"B","window":"reel_to_cast","enabled_setting":"enabled_pic"})
+        now=int(time.time())
+        self.p._image_bytes=AsyncMock(return_value=b"demo")
+        async def send(group,stamp,mention=None):
+            parts=[dict(type="image",data={"file":"img.png"})]
+            if mention:
+                parts.insert(0,dict(type="at",data={"qq":mention}))
+            h.capture(t.OneBotEvent(dict(self_id=A,user_id=t.BOT,group_id=group,time=stamp,message=parts)))
+            await asyncio.gather(*h.pictures)
+        self.p._state.update(last_reel_ts=now-1,last_reel_group=t.G)
+        with patch.object(t.ocr,"recognize",AsyncMock(return_value=("ok",[]))) as ocr:
+            await send(group_a,now)
+            await send(t.G,now-5)
+            await send(t.G,now,B)
+            h.config["sample"]["overrides"][A]={"enabled_pic":False}
+            await send(t.G,now)
+            self.p._image_bytes.assert_not_awaited()
+            h.config["sample"]["overrides"][A]={}
+            await send(t.G,now)
+            await send(t.G,now)
+            ocr.assert_awaited_once()
+            self.assertEqual(h.state["sample"][A],dict(window="reel_to_cast",event="on_ocr"))
+            h.action_status={"key":"sync"}
+            h.scan_window=("sample",A,group_a,now,asyncio.get_running_loop().create_future())
+            await send(group_a,now,A)
+            self.assertEqual(h.state["sample"][A]["event"],"on_query")
+            h.scan_window=None
+
+    async def test_custom_api_offering(self):
+        rules={"low":{"event":"before_offering","filter":True,
+                      "all":[["data.threshold_fallback","eq",True],["meta.group_a","eq",True]]}}
+        await self.install("return dict(action='MODIFY',answer='新词' if c['api']['low'] else '错误')",
+            api_version=4,min_core_version="6.1.0",events=["before_offering"],
+            permissions=["control_offering"],custom_api=rules)
+        h=self.host
+        await h.prepare()
+        for flag in [False,1,None,"true"]:
+            self.assertFalse(await h.dispatch("before_offering",A,dict(group=t.G,answer="原词",threshold_fallback=flag)))
+        self.assertFalse(await h.dispatch("before_offering",A,dict(group=t.G,answer="原词")))
+        got=await h.dispatch("before_offering",A,dict(group=t.G,answer="原词",threshold_fallback=True))
+        self.assertEqual(got["answer"],"新词")
+        self.assertEqual(h.stats["sample"]["calls"],1)
+        replay=await h.replay("sample",A,[dict(event="before_offering",data=dict(group=t.G,threshold_fallback=False))])
+        self.assertEqual(replay["results"],[{"filtered":True}])
+
+    async def test_custom_api_invalid(self):
+        rule=dict(event="before_cast",all=[["account.phase","eq","idle"]])
+        for wrong in [dict(event="on_message"),dict(all=[]),dict(filter=1),
+                      dict(all=[["account.secret","eq",True]]),dict(all=[["settings.invalid","eq",0]]),
+                      dict(all=[["account.phase","run","x"]]),dict(any=[["data.text","eq",True]])]:
+            with self.assertRaises(ValueError):
+                self.host.inspect(pack("pass",api_version=4,min_core_version="6.1.0",custom_api={"ok":dict(rule,**wrong)}))
+        for kw in [dict(custom_api={"ok":rule},min_core_version="6.0.1"),
+                   dict(api_exports={"ready":{"ttl":20,"to":["bb"]}}),
+                   dict(permissions=["bus"],api_imports={"val":{"plugin":"aa","key":"ready"}}),
+                   dict(permissions=["bus"],api_exports={"ready":{"ttl":0,"to":["bb"]}}),
+                   dict(image_filter={"group":"B"})]:
+            with self.assertRaises(ValueError):
+                self.host.inspect(pack("pass",api_version=4,**dict({"min_core_version":"6.1.0"},**kw)))
+
+    async def test_custom_api_share_isolation(self):
+        common=dict(api_version=4,min_core_version="6.1.0",events=["on_message"],permissions=["bus","read_messages"])
+        await self.install("return dict(api_values={'score':c['data']['score']})",name="aa",**common,
+            api_exports={"score":{"ttl":120,"to":["bb"]}})
+        for name in ("bb","cc"):
+            await self.install("c['state']['score']=c['imports']['value']",name=name,**common,requires=["aa"],
+                api_imports={"value":{"plugin":"aa","key":"score"}},
+                custom_api={"enough":{"event":"on_message","filter":True,
+                                      "any":[["imports.value","ge",{"ref":"settings.min_score"}]]}},
+                schema={"min_score":{"type":"integer","default":5}})
+        h=self.host
+        await h.dispatch("on_message",A,dict(group=t.G,score=6),only="aa")
+        for uid,name in [(A,"cc"),(B,"bb"),(A,"bb")]:
+            await h.dispatch("on_message",uid,dict(group=t.G),only=name)
+        self.assertEqual(h.state["bb"][A]["score"],6)
+        self.assertNotIn(B,h.state["bb"])
+        self.assertNotIn(A,h.state["cc"])
+        self.assertEqual(h.api_inputs("bb",A,{"group":"99999"}),{})
+        h.config["aa"]["groups"]={A:[]}
+        self.assertEqual(h.api_inputs("bb",A,{"group":t.G}),{})
+        h.config["aa"]["groups"]={}
+        h.api_values["aa",A,t.G,"score"]=(0,6)
+        self.assertEqual(h.api_inputs("bb",A,{"group":t.G}),{})
+        await h.dispatch("on_message",A,dict(group=t.G,score=7),only="aa")
+        self.assertTrue(h.api_values)
+        h.reindex()
+        self.assertFalse(h.api_values)
+
+    async def test_custom_api_before_image(self):
+        import time
+        from unittest.mock import patch
+        await self.install("c['state'].update(c['data'])",api_version=4,scope="hybrid",
+            min_core_version="6.1.0",events=["on_ocr"],permissions=["shared_ocr","read_images"],
+            custom_api={"fresh":{"event":"before_image","filter":True,
+                                 "all":[["meta.group_b","eq",True],["meta.reel_to_cast","eq",True],
+                                        ["data.mentioned","eq",False]]}})
+        h=self.host
+        now=int(time.time())
+        self.p._image_bytes=AsyncMock(return_value=b"image")
+        def image(stamp):
+            return t.OneBotEvent(dict(self_id=A,user_id=t.BOT,group_id=t.G,time=stamp,
+                message=[dict(type="image",data=dict(file="demo.png"))]))
+        self.p._accounts.setdefault(B,{}).update(last_reel_ts=now-1,last_reel_group=t.G)
+        h.capture(image(now-3))
+        self.assertFalse(h.pictures)
+        with patch.object(t.ocr,"recognize",AsyncMock(return_value=("ok",[]))):
+            h.capture(image(now))
+            self.p._accounts[B]["last_cast_ts"]=now+1
+            await asyncio.gather(*h.pictures)
+        self.p._image_bytes.assert_awaited_once()
+        self.assertEqual(h.state["sample"][B]["target_api"],{B:{"fresh":True}})
+        self.assertEqual(h.state["sample"][B]["targets"],[B])
+
+
+
     async def test_v3_bus(self):
         await self.install("return dict(publish=dict(topic='done',value=42))",name="aa",
             api_version=3,events=["on_panel"],permissions=["panel","bus"])

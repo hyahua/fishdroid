@@ -3364,6 +3364,7 @@ class OfferingMixin:
                 )
 
         threshold_skipped = False
+        threshold_fallback = False
         if threshold > 0:
             info_src = info.get("source") if info else ""
             today_best = info.get("today_best") if info else None
@@ -3410,6 +3411,7 @@ class OfferingMixin:
                 # 今日/历史/自定义都没有达到阈值：用收竿随机词继续上供
                 fallback = self._offering_fallback_word()
                 if fallback:
+                    threshold_fallback = True
                     answer = fallback
                     answer_kind = "none"
                     self._log_event(
@@ -3489,7 +3491,11 @@ class OfferingMixin:
             answer = f"@{self.game_bot}{answer[4:]}"
         plugins = getattr(self, "plugins", None)
         if plugins and "before_offering" in plugins.subs and target in local and answer_kind == "none":
-            choice = await plugins.dispatch("before_offering", target, {"answer":answer})
+            choice = await plugins.dispatch("before_offering", target, {
+                "answer": answer,
+                "group": str(group_id),
+                "threshold_fallback": threshold_fallback,
+            })
             answer = choice.get("answer", answer)
         chain = self._offering_chain(answer, answer_kind, msg_id)
         # 献祭必须由被 @ 的号自己回复。多账号同群时，收到提示的 hub 不一定
