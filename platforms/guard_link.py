@@ -8,7 +8,8 @@ import os
 import threading
 
 
-def install(guard):
+def install(guard, compat=None):
+    global sync_aliases
     try:
         from . import anchor as adapter
     except ImportError:
@@ -23,6 +24,9 @@ def install(guard):
     if windows != hasattr(guard, "recover"):
         return
     homes = adapter.HOMES_DIR
+    if compat:
+        refresh_filter = compat.bind(adapter)
+        sync_aliases = compat.sync
     original_start, original_stop = adapter.start, adapter.stop
     original_login, original_restart = adapter.login_state, adapter.restart
     locks = [threading.RLock() for _ in range(32)]
@@ -55,6 +59,8 @@ def install(guard):
     def start(uin, *, timeout=25.0):
         uid = str(uin)
         home = adapter.home_dir(uid)
+        if compat and not managed(uid) and uid.isascii() and uid.isdigit():
+            refresh_filter(uid)
         if not managed(uid):
             if legacy(home):
                 pid = adapter._read_pid(home / "serve.pid")

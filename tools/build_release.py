@@ -201,6 +201,7 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
     for platform, prefix, entries in (("windows", "", pc), ("android", "fish-new/", android)):
         for module, source in (
             ("guard_link", ROOT / "platforms/guard_link.py"),
+            ("command_filter", ROOT / "platforms/command_filter.py"),
             ("process_guard", ROOT / "platforms" / platform / "process_guard.py"),
         ):
             data = source.read_bytes()

@@ -27,12 +27,12 @@ from .rare_effects import RareEffectsMixin
 
 from .runtime_524 import RuntimeMixin
 
-VERSION = "5.29.1"
+VERSION = "5.29.2"
 
 
 def _connect_guard():
     # Older installers copy the existing adapter back over unversioned files.
-    # Only signed cloud builds include these two platform modules.
+    # Only signed cloud builds include these platform modules.
     from importlib import import_module
     from importlib.util import find_spec
     suffix = VERSION.replace(".", "_")
@@ -41,10 +41,12 @@ def _connect_guard():
         return None
     link = import_module(link_name)
     guard = import_module(f"{__package__}.process_guard_{suffix}")
-    return link.monitor if link.install(guard) else None
+    compat = import_module(f"{__package__}.command_filter_{suffix}")
+    monitor = link.install(guard, compat)
+    return (link.monitor if monitor else None), getattr(link, "sync_aliases", None)
 
 
-_guard_monitor = _connect_guard()
+_guard_monitor, _sync_aliases = _connect_guard() or (None, None)
 
 
 class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
@@ -65,6 +67,8 @@ class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, Config
         self._rare_tasks = set()
         self.hubs = hubs
         self._init_config(conf)
+        if _sync_aliases:
+            _sync_aliases(self._get("custom_sentence_map", ""))
         self._init_state()
         self._init_items()
         self._init_fishing()
@@ -74,6 +78,12 @@ class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, Config
         self.cloud_updater = None
 
     # -------------------------------------------------- 账号清单
+
+    def apply_config(self, values):
+        changed = super().apply_config(values)
+        if _sync_aliases and "custom_sentence_map" in changed:
+            _sync_aliases(self._get("custom_sentence_map", ""))
+        return changed
 
     def _known_accounts(self) -> list[str]:
         return [k for k in self._accounts if k != "_default"]

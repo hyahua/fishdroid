@@ -210,6 +210,8 @@ class ProfitMixin:
         """解析并排队 /收益；能立即发就发，否则等 tick。"""
         now = time.time()
         current = self._current_uin()
+        if sender and sender == current:
+            diag("profit.self_received", "DEBUG", uin=current, gid=group_id, mid=mid or "-")
         try:
             parsed = parse_profit_args(body, now)
             targets = expand_targets(
@@ -291,6 +293,7 @@ class ProfitMixin:
             self_id=current or "",
             mid=mid,
         ):
+            diag("profit.duplicate", "DEBUG", uin=current, gid=group_id, mid=mid or "-")
             return
 
         self._profit_queue.append(
@@ -319,6 +322,8 @@ class ProfitMixin:
         )
         if self._profit_ready(group_id):
             await self._flush_profit()
+        else:
+            diag("profit.waiting", "DEBUG", uin=current, gid=group_id, mid=mid or "-")
 
     async def _flush_profit(self) -> bool:
         """发送排队中的收益回复；重入时直接返回，避免重复发。"""
