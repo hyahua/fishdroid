@@ -1,0 +1,15 @@
+{
+  "id": "income_sum",
+  "name": "今日收益合计",
+  "scope": "global",
+  "api_version": 1,
+  "version": "1.0.0",
+  "mode": "observe",
+  "events": [
+    "on_timer"
+  ],
+  "permissions": [
+    "read_stats"
+  ],
+  "commands": []
+}

@@ -1027,3 +1027,175 @@ body.lake-ui{flex-direction:column}
   offline.observe(document.body,{childList:true});
   paint();
 })();
+
+;(()=>{
+  const link=document.querySelector(".ui-12 .nav [data-view-link=settings]");
+  if(!link)return;
+  const el=(parent,tag,text,cls)=>{
+    const node=document.createElement(tag);
+    if(text!=null)node.textContent=text;
+    if(cls)node.className=cls;
+    parent.append(node);return node;
+  };
+  const nav=el(link.parentNode,"a","插件");
+  nav.href="#plugins";nav.id="plugins530";link.after(nav);
+  el(document.head,"style",[
+    "@media(max-width:980px){body.ui-12 .nav{grid-template-columns:repeat(6,minmax(0,1fr))}}",
+    "@media(max-width:520px){body.ui-12 .nav a{font-size:12px;gap:0}body.ui-12 .nav a svg{display:none}}",
+    "#plug530{width:min(760px,96vw);max-height:90dvh;margin:auto;padding:0;border:1px solid var(--line);border-radius:18px;color:var(--ink);background:var(--mica);overflow:auto;overflow-wrap:anywhere;font-size:14px}",
+    "#plug530::backdrop{background:#102b4177}#plug530 :is(section,details){margin:12px;padding:14px;border-radius:13px;background:var(--layer);border:1px solid var(--line)}",
+    "#plug530 summary{font-weight:700;cursor:pointer}#plug530 p{color:var(--sub);margin:10px 0;line-height:1.6;white-space:pre-wrap}",
+    "#plug530 .pr,#plug530 label{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:9px 0}",
+    "#plug530 .pr b{margin-right:auto;font-size:16px}#plug530 .pt{position:sticky;top:0;background:var(--mica);padding:7px 14px;z-index:1;margin:0}",
+    "#plug530 :is(input,select,button){width:auto;max-width:100%;min-width:0;color:inherit;border:1px solid var(--line);border-radius:8px;background:var(--layer);padding:8px;font:inherit}",
+    "#plug530 input[type=checkbox]{width:17px;height:17px;accent-color:var(--accent)}#plug530 button{cursor:pointer}#plug530 button.primary{background:var(--accent);color:var(--fd-accent-ink)}",
+    "#plug530 button:disabled{opacity:.45}#plug530 a{color:var(--accent)}#plug530 small{color:var(--sub)}"
+  ].join("\n"));
+  const dlg=el(document.body,"dialog");dlg.id="plug530";
+  const row=p=>el(p,"div",null,"pr");
+  const button=(p,label,fn,primary=false)=>{
+    const b=el(p,"button",label,primary?"primary":"");b.type="button";
+    b.onclick=async()=>{b.disabled=true;try{await fn()}catch(e){alert(e.message)}finally{b.disabled=false}};
+    return b;
+  };
+  const scopes={global:"全局",account:"按账号",hybrid:"混合"};
+  const modes={observe:"观察",enhance:"增强",takeover:"接管"};
+  const perms={read_bag:"背包",read_effects:"效果",read_stats:"收益",read_messages:"群消息",reply:"回复指令",use_item:"调整用道具",control_cast:"推迟抛竿",control_discard:"阻止丢弃",control_offering:"调整献祭词"};
+  const summary=m=>[m.name+"  v"+m.version+" · "+scopes[m.scope]+" · "+modes[m.mode],
+    "权限  "+(m.permissions.map(k=>perms[k]).join("、")||"无额外权限"),
+    m.commands.length?"指令  "+m.commands.join(" "):"",
+    m.requires.length?"需要  "+m.requires.join(" "):"",
+    m.conflicts.length?"冲突  "+m.conflicts.join(" "):"",
+    m.signed?"项目签名已验证":m.trusted?"已在设备核准":"未签名，需在设备核准后才能启用"].filter(Boolean).join("\n");
+  async function api(body){
+    const token=new URLSearchParams(location.search).get("token")||localStorage.getItem("fishing.token")||"";
+    const res=await fetch("/api/plugins",{method:body?"POST":"GET",headers:{"X-Token":token,"Content-Type":"application/json"},cache:"no-store",body:body?JSON.stringify(body):undefined});
+    if(res.status===403)throw Error("请使用控制台管理口令重新登录");
+    const data=await res.json();
+    if(!res.ok)throw Error(data.error||"操作失败");
+    return data;
+  }
+  const choose=(ext,fn)=>{
+    const input=document.createElement("input");input.type="file";input.accept=ext;
+    input.onchange=async()=>{try{const f=input.files[0];if(f)await fn(f)}catch(e){alert(e.message)}};
+    input.click();
+  };
+  async function install(f){
+    if(f.size>393216)throw Error("插件包最大 384 KiB");
+    const bytes=new Uint8Array(await f.arrayBuffer());
+    let binary="";
+    for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
+    const zip=btoa(binary), {manifest:m,exists}=await api({action:"inspect",zip});
+    if(confirm(summary(m)+"\nSHA-256\n"+m.sha256+"\n"+(exists?"覆盖并停用当前插件？":"安装后默认停用，继续吗？")))
+      render(await api({action:"install",zip,confirm:m.sha256}));
+  }
+  function field(parent,label,spec,v,change){
+    const wrap=el(parent,"label",label);
+    const select=spec.type==="select", bool=spec.type==="boolean",num=["number","integer"].includes(spec.type);
+    const input=el(wrap,select?"select":"input");
+    if(select)for(const val of spec.options)el(input,"option",val).value=val;
+    else input.type=bool?"checkbox":num?"number":"text";
+    if(bool)input.checked=v;
+    else input.value=v;
+    if(num){input.min=spec.min??-1e9;input.max=spec.max??1e9;input.step=spec.type==="integer"?1:"any"}
+    input.oninput=()=>change(bool?input.checked:num?input.valueAsNumber:input.value);
+    return input;
+  }
+  function render(data){
+    dlg.replaceChildren();
+    const top=row(dlg);top.classList.add("pt");
+    el(top,"b","插件管理");button(top,"刷新",async()=>render(await api()));
+    button(top,"关闭",()=>dlg.close());
+    const box=el(dlg,"section"), tools=row(box);
+    button(tools,"＋ 安装 ZIP",()=>choose(".zip",install),true);
+    button(tools,"全部停用",async()=>{if(confirm("停用全部插件并退出插件进程？"))render(await api({action:"disable_all"}))}).disabled=!data.plugins.length;
+    const doc=el(tools,"a","开发指南与示例");doc.href="https://github.com/hyahua/fishdroid/blob/main/docs/插件开发指南.md";doc.target="_blank";doc.rel="noopener";
+    el(box,"p",data.plugins.length?"已启用 "+data.plugins.filter(x=>x.active).length+" / "+data.plugins.length+" · 工作进程"+(data.worker?"运行中":"未启动")+"。数字越大越先执行，同分按列表顺序。":"还没有安装插件。自动钓鱼照常运行，无需设置。");
+    el(box,"small","插件能以主程序的系统权限运行 Python 代码。只安装来源可信的插件。");
+    const list=data.plugins.sort((a,b)=>b.config.priority-a.config.priority||a.config.order-b.config.order);
+    const ids=list.map(x=>x.manifest.id);
+    let drag=-1;
+    async function move(i,j){
+      if(i<0||j<0||j>=list.length||i===j)return;
+      if(list[i].config.priority!==list[j].config.priority)throw Error("先将两个插件设为相同优先级");
+      const next=ids.slice();next.splice(j,0,...next.splice(i,1));
+      render(await api({action:"order",ids:next}));
+    }
+    list.forEach(({manifest:m,config,stats,active,pending},i)=>{
+      const id=m.id, card=el(dlg,"details");
+      const title=el(card,"summary",(active?"运行中":pending?"待重启":"已停用")+" · "+m.name+"  /  "+scopes[m.scope]+"  /  "+config.priority);
+      title.draggable=true;title.ondragstart=()=>{drag=i};title.ondragover=e=>e.preventDefault();
+      title.ondrop=e=>{e.preventDefault();move(drag,i).catch(e=>alert(e.message));drag=-1};
+      el(card,"p",summary(m));
+      el(card,"small",id+" · 调用 "+(stats.calls||0)+" 次 · 异常 "+(stats.errors||0)+" 次 · 上次 "+(stats.ms||0)+" ms");
+      if(!m.signed)el(card,"p","设备核准文件 plugins/trusted.sha256，每行一个摘要。核准后重载。\n"+m.sha256);
+      const editor=el(card,"div");
+      let draft;
+      function edit(src){
+        editor.replaceChildren();
+        const {enabled,accounts,settings,overrides,priority,mode}=src;
+        draft=JSON.parse(JSON.stringify({enabled,accounts,settings,overrides,priority,mode}));
+        const opts=row(editor);
+        field(opts,"启用",{type:"boolean"},enabled,v=>draft.enabled=v);
+        field(opts,"优先级",{type:"integer",min:1,max:1000},priority,v=>draft.priority=v);
+        const keys=Object.keys(modes);
+        field(opts,"模式",{type:"select",options:keys.slice(0,keys.indexOf(m.mode)+1).map(k=>modes[k])},modes[mode],v=>draft.mode=keys.find(k=>modes[k]===v));
+        for(const [k,s] of Object.entries(m.schema))field(editor,s.label||k,s,settings[k]??s.default,v=>draft.settings[k]=v);
+        el(editor,"p",m.scope==="global"?"允许汇总以下账号的事件。留空时仅运行全局任务。":"勾选生效账号。未单独设置的选项继承上方配置。");
+        const batch=row(editor), selections=[];
+        for(const uid of data.accounts){
+          const group=el(editor,"div"), sub=el(group,"div");
+          function toggle(on){
+            draft.accounts=draft.accounts.filter(a=>a!==uid);
+            sub.replaceChildren();
+            if(!on){delete draft.overrides[uid];return}
+            draft.accounts.push(uid);
+            if(m.scope==="global")return;
+            const specs=Object.entries(m.schema).filter(([,s])=>s.scope!=="global");
+            if(!specs.length)return;
+            const panel=el(sub,"details");el(panel,"summary","单独设置 "+uid);
+            for(const [k,s] of specs){
+              const line=row(panel);
+              const input=field(line,s.label||k,s,draft.overrides[uid]?.[k]??draft.settings[k]??s.default,v=>(draft.overrides[uid]??={})[k]=v);
+              input.disabled=!Object.hasOwn(draft.overrides[uid]||{},k);
+              field(line,"继承",{type:"boolean"},input.disabled,v=>{
+                input.disabled=v;
+                if(v){if(draft.overrides[uid])delete draft.overrides[uid][k]}
+                else input.oninput();
+              });
+            }
+          }
+          const check=field(group,uid,{type:"boolean"},accounts.includes(uid),toggle);
+          group.append(sub);toggle(check.checked);selections.push(check);
+        }
+        for(const all of [true,false])button(batch,all?"全选":"清空",()=>selections.forEach(c=>{c.checked=all;c.oninput()}));
+        draft.accounts=draft.accounts.filter(a=>data.accounts.includes(a));
+        for(const k in draft.overrides)if(!draft.accounts.includes(k))delete draft.overrides[k];
+      }
+      edit(config);
+      const actions=row(card);
+      button(actions,"保存",async()=>{
+        if(draft.enabled&&!confirm(summary(m)+"\n授权账号  "+draft.accounts.join("、")+"\n确认启用并保存？"))return;
+        render(await api({action:"save",id,config:draft,confirm:m.sha256}));
+      },true);
+      button(actions,"恢复默认",()=>edit({enabled:false,priority:m.priority,mode:m.mode,settings:{},accounts:[],overrides:{}}));
+      button(actions,"上移",()=>move(i,i-1));button(actions,"下移",()=>move(i,i+1));
+      button(actions,"重载",async()=>render(await api({action:"reload",id}))).disabled=!m.hot_reload;
+      button(actions,"导出",()=>{
+        const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify({id,config:draft})],{type:"application/json"}));
+        a.download=id+".json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+      });
+      button(actions,"导入",()=>choose(".json",async f=>{
+        if(f.size>1048576)throw Error("配置过大");
+        const obj=JSON.parse(await f.text());if(obj.id!==id)throw Error("插件 ID 不一致");
+        edit({...obj.config,enabled:false});
+      }));
+      button(actions,"卸载",async()=>{
+        if(confirm("卸载 "+m.name+"？"))render(await api({action:"remove",id,purge:confirm("同时删除运行数据？取消则保留数据。")}));
+      });
+    });
+    const logs=el(dlg,"details");el(logs,"summary","最近日志 · "+data.logs.length);
+    el(logs,"p",data.logs.slice().reverse().map(v=>v.join("  ")).join("\n")||"暂无记录");
+  }
+  nav.onclick=async e=>{e.preventDefault();try{render(await api());dlg.showModal()}catch(err){alert(err.message)}};
+})();

@@ -27,7 +27,9 @@ from .rare_effects import RareEffectsMixin
 
 from .runtime_524 import RuntimeMixin
 
-VERSION = "5.29.2"
+from .plugins_530 import Plugins, PluginMixin
+
+VERSION = "5.30.0"
 
 
 def _connect_guard():
@@ -49,7 +51,7 @@ def _connect_guard():
 _guard_monitor, _sync_aliases = _connect_guard() or (None, None)
 
 
-class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
+class Main(PluginMixin, RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
              CastingMixin, StaminaMixin, RecordsMixin, MessagesMixin, ProfitMixin,
              LoopMixin, OfferingMixin, ConsoleMixin, CommandMixin):
     VERSION = VERSION
@@ -76,6 +78,7 @@ class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, Config
         self._bite_sending: set[str] = set()
         self._web_runner = None
         self.cloud_updater = None
+        self.plugins = Plugins(self)
 
     # -------------------------------------------------- 账号清单
 
@@ -83,6 +86,9 @@ class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, Config
         changed = super().apply_config(values)
         if _sync_aliases and "custom_sentence_map" in changed:
             _sync_aliases(self._get("custom_sentence_map", ""))
+        if changed and getattr(self, "plugins", None):
+            for uid in self._all_uins() if "on_config" in self.plugins.subs else ():
+                self.plugins.emit("on_config", uid)
         return changed
 
     def _known_accounts(self) -> list[str]:
@@ -151,6 +157,7 @@ class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, Config
         from .cloud_update import CloudUpdater, ROOT, atomic_json
         self.cloud_updater = CloudUpdater(self)
         await self._start_webui()
+        self.plugins.start()
         nonce = os.environ.get("FISH_CLOUD_HEALTH_NONCE")
         if nonce and (not self.webui_enable or self._web_runner is not None):
             health = ROOT / "data/cloud-update/health.json"
@@ -191,6 +198,7 @@ class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, Config
                 self._UIN.reset(token)
 
     async def on_unloaded(self) -> None:
+        await self.plugins.close()
         watch = getattr(self, "_guard_watch", None)
         if watch:
             watch.cancel()

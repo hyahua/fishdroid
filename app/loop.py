@@ -919,6 +919,10 @@ class LoopMixin:
             free=free,
             next_cast_at=self._state.get("next_cast_at"),
         )
+        plugins = getattr(self, "plugins", None)
+        if plugins and "before_cast" in plugins.subs and not self.dry_run:
+            if await self._plugin_delay(action or mode):
+                return
         self._state["last_cast_kind"] = action or mode
         cast_ok = await self.cmd_cast(reason="auto.cast", action=action)
         if not cast_ok and not self.dry_run:

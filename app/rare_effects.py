@@ -111,6 +111,9 @@ class RareEffectsMixin:
             return
         layers = counts.get("巨浪") if "巨浪" in names else 0
         self._wave_sample("背包", layers, stamp)
+        if getattr(self, "plugins", None) and self.plugins.subs:
+            self.plugins.emit("on_bag_update", self._current_uin())
+            self.plugins.emit("on_effect_change", self._current_uin(), source="背包")
 
     def _rare_hot_expired(self, event):
         # Older protocol adapters still report this event. It has no bearing on waves.
@@ -130,6 +133,9 @@ class RareEffectsMixin:
         self._state["fault_streak"] = 0
         layers = parser.giant_wave_layers(text) if "巨浪" in text else 0
         self._wave_sample("抛竿", layers, stamp)
+        if getattr(self, "plugins", None) and self.plugins.subs:
+            self.plugins.emit("on_cast_notice", self._current_uin())
+            self.plugins.emit("on_effect_change", self._current_uin(), source="抛竿")
 
     def _wave_sample(self, source, layers, stamp):
         state = self._state

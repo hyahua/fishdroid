@@ -1,0 +1,7 @@
+{
+  "greeting": {
+    "type": "string",
+    "label": "回复文字",
+    "default": "鱼讯正常，祝你满载而归！"
+  }
+}

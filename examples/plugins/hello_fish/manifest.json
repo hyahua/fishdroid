@@ -1,0 +1,17 @@
+{
+  "id": "hello_fish",
+  "name": "问候指令",
+  "scope": "account",
+  "api_version": 1,
+  "version": "1.0.0",
+  "mode": "enhance",
+  "events": [
+    "on_command"
+  ],
+  "permissions": [
+    "reply"
+  ],
+  "commands": [
+    "/问好"
+  ]
+}

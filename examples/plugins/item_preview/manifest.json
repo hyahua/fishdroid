@@ -1,0 +1,15 @@
+{
+  "id": "item_preview",
+  "name": "道具计划预览",
+  "scope": "hybrid",
+  "api_version": 1,
+  "version": "1.0.0",
+  "mode": "enhance",
+  "events": [
+    "before_item_plan"
+  ],
+  "permissions": [
+    "use_item"
+  ],
+  "commands": []
+}

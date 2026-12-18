@@ -214,3 +214,18 @@ ZIP 根目录可带 `launcher.json`，用于控制启动器配色与圆角。可
 - 检查桌面宽度和手机宽度，确认小屏上的账号编辑、深浅色主题和长名称可用。
 - 用测试账号验证开关关闭、模板继承、恢复默认和日志刷新。
 - 从 ZIP 导入、启用、切回默认，再恢复旧主题。检查所有资源从主题目录正常加载。
+
+## 5.30.0 插件管理
+
+默认 UI 使用独立对话框，自定义 UI 可按需接入。GET /api/plugins 返回 accounts、plugins、logs、worker。每个插件有 manifest、config、stats、active 和 pending。按 config.priority 降序、config.order 升序呈现。旧版若返回 404，应隐藏此入口。请求沿用 X-Token，同源 POST 发送 application/json。所有插件名称、设置和日志都应作为纯文本渲染。
+
+| POST 的 action | 参数 |
+| --- | --- |
+| inspect | zip 为原始 ZIP 的 Base64，返回 manifest 和 exists |
+| install | zip、confirm，后者为预览返回的 manifest.sha256，覆盖也会停用 |
+| save | id、config，启用时需展示权限并提供 confirm 摘要 |
+| order | ids 为全部插件 ID 排列，仅影响同优先级顺序 |
+| reload / remove | id，卸载可传 purge 为 true 清理状态 |
+| disable_all | 停用全部插件 |
+
+config 允许 enabled、mode、priority、accounts、settings、overrides。overrides 按账号 ID 存储差异值，删除字段即恢复继承。global 不支持单号覆盖。导入配置先停用并核对当前账号。错误时显示返回的 error。请区分 enabled、active 和 pending，安装并不代表已经运行。更多说明见[插件开发指南](插件开发指南.md)。

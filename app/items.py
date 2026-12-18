@@ -1826,7 +1826,17 @@ class ItemsMixin:
         spirit_gain = 0
         karma_gain = 0
 
+        plugins = getattr(self, "plugins", None)
+        if plans and plugins and "before_item_plan" in plugins.subs and not self.dry_run:
+            lookup = {str(i): (i, reason) for i, reason in plans}
+            if len(lookup) == len(plans) and "104" not in lookup:
+                decision = await plugins.dispatch("before_item_plan", self._current_uin(), {"items":list(lookup)})
+                if "items" in decision:
+                    plans = [lookup[i] for i in decision["items"]]
         for item_id, reason in plans:
+            if plugins and "before_item_use" in plugins.subs and str(item_id) != "104" and not self.dry_run:
+                if (await plugins.dispatch("before_item_use", self._current_uin(), {"item":str(item_id)})).get("block"):
+                    continue
             self._last_use_failed = False
             self._log_event(f"[决策] 使用 {item_id}：{reason}")
             if not await self.cmd_use(str(item_id)) and not self.dry_run:

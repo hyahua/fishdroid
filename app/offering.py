@@ -2696,6 +2696,9 @@ class OfferingMixin:
             self_id=str(event.get_self_id() or ""), mid=mid,
         ):
             return
+        if is_bot and (variant or is_end_text) and getattr(self, "plugins", None) and self.plugins.subs:
+            for owner in set(record_targets) & set(local_targets):
+                self.plugins.emit("on_settlement" if is_end_text else "on_offering", owner)
         if is_shade:
             for target in shade_ids or ["-"]:
                 is_local = target in local_targets
@@ -3484,6 +3487,10 @@ class OfferingMixin:
         # 统计里只有「@bot + tail」占位（该组全是历史脏数据）时，用配置的机器人 QQ 回落
         if answer.startswith("@bot") and not re.match(r"^@(\d{5,12})", answer) and self.game_bot:
             answer = f"@{self.game_bot}{answer[4:]}"
+        plugins = getattr(self, "plugins", None)
+        if plugins and "before_offering" in plugins.subs and target in local and answer_kind == "none":
+            choice = await plugins.dispatch("before_offering", target, {"answer":answer})
+            answer = choice.get("answer", answer)
         chain = self._offering_chain(answer, answer_kind, msg_id)
         # 献祭必须由被 @ 的号自己回复。多账号同群时，收到提示的 hub 不一定
         # 就是目标号（例如其他号的 pending 把提示认走），这里显式指定 target

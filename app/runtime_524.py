@@ -383,6 +383,7 @@ class RuntimeMixin:
             self._local_block.set(True)
             if (uid != self._current_uin() or time.monotonic() > expiry or not self.enabled
                     or self.dry_run or (priority >= 2 and uid in self._receipts and reason != "item.retry25")
+                    or (reason == "plugin.reply" and not self._profit_ready(group_id))
                     or (reason == "item.retry25" and not self._retry25_ready(uid, group_id, text))
                     or (priority == 3 and (self._pause_reason() or self._rare_cleanse_blocks_cast()
                                            or self._offering_hold_active(self.group_b)
@@ -595,6 +596,9 @@ class RuntimeMixin:
     async def _process_received(self, event):
         # Release serial adapters while processing images or waiting for game receipts.
         uid = str(event.get_self_id() or "")
+        plugins = getattr(self, "plugins", None)
+        if plugins and ("on_message" in plugins.subs or "on_catch" in plugins.subs):
+            self._plugin_message(uid, event)
         if uid in self._receipts:
             token = self._UIN.set(uid)
             try:
@@ -810,4 +814,6 @@ class RuntimeMixin:
 
     def _bind_runtime(self, app):
         app.router.add_get("/api/automation", self._runtime_api)
+        app.router.add_get("/api/plugins", self.plugins.api)
+        app.router.add_post("/api/plugins", self.plugins.api)
         app.router.add_post("/api/automation", self._runtime_api)

@@ -196,6 +196,13 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
     pc["app/main.py"] = pc["app/main.py"].replace(
         b"from .runtime_524 import RuntimeMixin", f"from .{runtime} import RuntimeMixin".encode()
     )
+    module = "plugins_" + version.replace(".", "_")
+    path = f"app/{module}.py"
+    pc[path] = pc["app/plugins_530.py"]
+    shared.add(path)
+    pc["app/main.py"] = pc["app/main.py"].replace(
+        b"from .plugins_530 import", f"from .{module} import".encode()
+    )
     android = {"fish-new/" + n: pc[n] for n in sorted(shared)}
     suffix = version.replace(".", "_")
     for platform, prefix, entries in (("windows", "", pc), ("android", "fish-new/", android)):

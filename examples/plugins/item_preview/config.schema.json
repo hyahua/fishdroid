@@ -1,0 +1,7 @@
+{
+  "skip25": {
+    "type": "boolean",
+    "label": "从普通计划中跳过 25（关闭时只记录）",
+    "default": false
+  }
+}
