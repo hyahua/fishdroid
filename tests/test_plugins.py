@@ -355,3 +355,48 @@ class PluginsTest(unittest.IsolatedAsyncioTestCase):
         await h.extras(dict(action="rollback",id="sample",confirm=sha))
         self.assertEqual(h.entries["sample"]["sha256"],sha)
         self.assertFalse(h.config["sample"]["enabled"])
+
+    def market_fixture(self, **changes):
+        raw = pack("pass")
+        item = dict(id="sample", name="sample", version="1.0.0", api_version=1,
+                    min_core_version="5.30.0", size=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
+                    url="https://raw.githubusercontent.com/hyahua/fishdroid-plugins/main/examples/plugins/sample.zip")
+        item.update(changes)
+        doc = json.dumps(dict(schema_version=1, plugins=[item])).encode()
+        self.host.market_read = AsyncMock(side_effect=lambda path, limit: doc if path=="catalog.json" else raw)
+        return item
+
+    async def test_market_dynamic_cache(self):
+        self.market_fixture()
+        for force in (False, False, True):
+            view = await self.host.extras(dict(action="catalog", refresh=force))
+            self.assertEqual(view["entries"], ["sample"])
+            self.assertTrue(view["plugins"][0]["compatible"])
+        self.assertEqual(self.host.market_read.await_count, 2)
+
+    async def test_market_invalid_source(self):
+        self.market_fixture(url="https://example.org/sample.zip")
+        with self.assertRaises(ValueError):
+            await self.host.catalog_package("sample")
+        self.assertEqual(self.host.market_read.await_count, 1)
+
+    async def test_market_min_version(self):
+        self.market_fixture(min_core_version="6.0.0")
+        with self.assertRaises(ValueError):
+            await self.host.catalog_package("sample")
+        self.assertEqual(self.host.market_read.await_count, 1)
+
+    async def test_market_hash_and_signature(self):
+        for changes in (dict(sha256="0"*64), {}):
+            self.market_fixture(**changes)
+            await self.host.market_index(True)
+            with self.assertRaises(ValueError):
+                await self.host.catalog_package("sample")
+            self.assertEqual(self.host.market_read.await_count, 2)
+
+    async def test_market_no_downgrade(self):
+        await self.install("pass", version="2.0.0")
+        self.market_fixture()
+        with self.assertRaises(ValueError):
+            await self.host.catalog_package("sample")
+        self.assertEqual(self.host.market_read.await_count, 1)

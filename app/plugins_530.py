@@ -101,7 +101,7 @@ V3_EVENTS = {"on_event","on_trigger","on_schedule","on_bus","on_receipt","on_ocr
              "on_state_change","before_bait_plan","on_reconnect"}
 V3_PERMS = {"read_segments","read_history","shared_ocr","bus","wait_receipt",
             "custom_page","widget","send_forward","control_bait","send_group"}
-CATALOG = ("hello_fish","income_sum","item_preview","daily_board")
+MARKET = "https://raw.githubusercontent.com/hyahua/fishdroid-plugins/main/"
 
 
 def check_v3(m, files):
@@ -142,6 +142,8 @@ def check_v3(m, files):
 
 class PluginAPI3:
     def init_v3(self):
+        self.market_lock = asyncio.Lock()
+        self.market_expiry = 0
         self.history={}
         self.waits={}
         self.scheduled={}
@@ -275,20 +277,63 @@ class PluginAPI3:
                 proc.kill()
             await proc.wait()
 
-    async def catalog_package(self,n):
+    async def market_read(self, path, limit):
         import aiohttp
-        require(n in CATALOG)
-        url="https://raw.githubusercontent.com/hyahua/fishdroid/main/examples/plugins/"+n+".zip"
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as client:
-            async with client.get(url,allow_redirects=False) as r:
-                require(r.status==200,"下载失败")
-                raw=bytearray()
-                async for chunk in r.content.iter_chunked(65536):
-                    raw.extend(chunk)
-                    require(len(raw)<=BUNDLE)
-        m=await asyncio.to_thread(self.inspect,bytes(raw))
-        require(m["signed"] and m["id"]==n,"插件签名或 ID 不匹配")
-        return bytes(raw),m
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as client:
+                async with client.get(MARKET + path, allow_redirects=False) as response:
+                    require(response.status == 200, "插件仓库暂不可用，请稍后刷新")
+                    raw = bytearray()
+                    async for chunk in response.content.iter_chunked(65536):
+                        require(len(raw) + len(chunk) <= limit, "插件仓库文件过大")
+                        raw.extend(chunk)
+                    return bytes(raw)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise ValueError("无法连接插件仓库，请检查网络或使用本地安装") from exc
+
+    async def market_index(self, refresh=False):
+        async with self.market_lock:
+            if not refresh and time.monotonic() < self.market_expiry:
+                return self.market_items
+            raw = await self.market_read("catalog.json", 512 * 1024)
+            items = {}
+            try:
+                doc = json.loads(raw)
+                require(doc["schema_version"] == 1 and isinstance(doc["plugins"], list)
+                        and len(doc["plugins"]) <= 500)
+                for entry in doc["plugins"]:
+                    n = entry["id"]
+                    require(ID.fullmatch(n) and n not in items)
+                    require(entry["url"] == MARKET + "examples/plugins/" + n + ".zip")
+                    require(type(entry["size"]) is int and 0 < entry["size"] <= BUNDLE)
+                    require(re.fullmatch("[0-9a-f]{64}", entry["sha256"]))
+                    require(isinstance(entry["name"], str) and 0 < len(entry["name"]) <= 80)
+                    require(type(entry["api_version"]) is int and entry["api_version"] > 0)
+                    version(entry["version"])
+                    minimum = version(entry["min_core_version"])
+                    items[n] = {key: entry[key] for key in
+                                ("id","name","version","min_core_version","api_version","size","sha256")}
+                    items[n]["compatible"] = minimum <= version(self.p.VERSION) and entry["api_version"] <= 3
+            except (KeyError, TypeError, ValueError, RecursionError) as exc:
+                raise ValueError("插件目录格式错误，请稍后刷新") from exc
+            self.market_items = items
+            self.market_expiry = time.monotonic() + 300
+            return items
+
+    async def catalog_package(self,n):
+        entry = (await self.market_index()).get(n)
+        require(entry and entry["compatible"], "插件不存在或需要升级主程序")
+        old = self.entries.get(n)
+        require(not old or version(old["version"]) <= version(entry["version"]), "本地插件版本更高")
+        raw = await self.market_read("examples/plugins/" + n + ".zip", entry["size"])
+        require(len(raw) == entry["size"] and digest(raw) == entry["sha256"],
+                "插件包与目录不一致，请刷新目录后重试")
+        m = await asyncio.to_thread(self.inspect, raw)
+        require(m["signed"] and all(m[k] == entry[k] for k in ("id","name","version","api_version"))
+                and m.get("min_core_version","5.30.0") == entry["min_core_version"],
+                "插件签名或版本信息与目录不匹配")
+        return raw, m
+
 
     async def extras(self,body):
         action=body["action"]
@@ -298,7 +343,8 @@ class PluginAPI3:
                     "widgets":[{"name":self.entries[n]["name"],"text":w} for n,w in self.widgets.items()
                                if w and self.live(n,self.generation)]}
         if action=="catalog":
-            return {"entries":list(CATALOG)}
+            items = await self.market_index(body.get("refresh") is True)
+            return {"entries":list(items), "plugins":list(items.values())}
         if action in ("download","rollback"):
             if action=="download":
                 raw,m=await self.catalog_package(n)

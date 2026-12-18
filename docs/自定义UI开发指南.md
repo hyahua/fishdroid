@@ -237,7 +237,7 @@ config 允许 enabled、mode、priority、accounts、settings、overrides。over
 | action | 参数与返回 |
 | --- | --- |
 | widgets | 返回 has_widgets 和 widgets。存在已启用挂件时每分钟刷新，页面隐藏时暂停 |
-| catalog | 返回 entries 列表 |
+| catalog | 保留 entries ID 列表。5.32.1 起另返回 plugins 数组，含 id、name、version、api_version、min_core_version、compatible、size、sha256。传 refresh=true 可跳过 5 分钟本机缓存。只在展开市场时请求，版本按三段数字比较 |
 | download、rollback | 传 id 获取 manifest，向用户展示权限和摘要，确认后再次提交 id 和 confirm，值为 manifest.sha256 |
 | page | 传 id 获取 html、panel 和 widget。参照默认 UI 的 CSP 和 sandbox，仅允许脚本，禁止同源权限。不要向页面传入控制台令牌 |
 | history | 传 id、uid，返回 events。仅授权期间本地缓存 |

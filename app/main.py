@@ -29,7 +29,7 @@ from .runtime_524 import RuntimeMixin
 
 from .plugins_530 import Plugins, PluginMixin
 
-VERSION = "5.32.0"
+VERSION = "5.32.1"
 
 
 def _connect_guard():

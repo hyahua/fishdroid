@@ -1123,15 +1123,36 @@ body.lake-ui{flex-direction:column}
       if(confirm(summary(m)+"\n"+(old?"本地版本 "+old.manifest.version+"。覆盖后需重新授权。":"安装后默认停用。")+"\nSHA-256 "+m.sha256+"\n继续？"))
         render(await api({id,action,confirm:m.sha256}));
     }
-    market.ontoggle=async()=>{
-      if(!market.open||versions.childElementCount)return;
-      const names={hello_fish:"问候指令",income_sum:"今日收益合计",item_preview:"道具计划预览",daily_board:"钓鱼简报"};
+    const controls=row(market);
+    market.insertBefore(controls,versions);
+    const refresh=button(controls,"刷新目录",()=>loadMarket(true));
+    const link=el(controls,"a","查看插件仓库");
+    link.href="https://github.com/hyahua/fishdroid-plugins";
+    link.target="_blank";link.rel="noopener noreferrer";
+    const ver=v=>v.split(".").reduce((a,b)=>a*10000+Number(b),0);
+    async function loadMarket(force){
+      refresh.disabled=true;
+      versions.textContent="正在读取插件目录…";
       try{
-        for(const id of (await api({action:"catalog"})).entries){
-          const line=row(versions);el(line,"b",names[id]||id);
-          button(line,data.plugins.some(x=>x.manifest.id===id)?"检查更新":"查看并安装",()=>retrieve(id,"download"));
+        const result=await api({action:"catalog",refresh:force});
+        versions.replaceChildren();
+        const items=result.plugins||result.entries.map(id=>({id,name:id}));
+        if(!items.length)el(versions,"p","暂无可用插件");
+        for(const m of items){
+          const old=data.plugins.find(x=>x.manifest.id===m.id)?.manifest;
+          const line=row(versions);
+          el(line,"b",m.name+(m.version?"  v"+m.version:""));
+          if(old)el(line,"small","本地 v"+old.version);
+          if(m.compatible===false)el(line,"small","请升级主程序，最低 v"+m.min_core_version);
+          else if(old&&m.sha256===old.sha256)el(line,"small","已是最新");
+          else if(old&&m.version&&ver(old.version)>ver(m.version))el(line,"small","本地版本更高");
+          else button(line,!old?"查看并安装":old.version===m.version?"查看同版本变更":"检查更新",()=>retrieve(m.id,"download"),!!old);
         }
-      }catch(e){el(versions,"p",e.message)}
+      }catch(e){versions.textContent=e.message}
+      finally{refresh.disabled=false}
+    }
+    market.ontoggle=()=>{
+      if(market.open&&!versions.textContent)loadMarket(false);
     };
     const list=data.plugins.sort((a,b)=>b.config.priority-a.config.priority||a.config.order-b.config.order);
     const ids=list.map(x=>x.manifest.id);
