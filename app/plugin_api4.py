@@ -263,15 +263,59 @@ class Extensions:
     def action_live(self,name,status):
         return (not status.get("stop") and self.live(name,status["gen"]))
 
-    async def run_actions(self,name,accounts,spec,status):
+    def query_ready(self,uid,group):
+        p=self.p
+        return (p._stats_ready(group) and not p._state.get("refresh_stage")
+                and not p._expect and uid not in p._receipts and uid not in p._reeling
+                and uid not in p._bite_sending and not p._pending_charm()
+                and not p._state.get("giant_wave_cleanse_inflight")
+                and time.time()-float(p._state.get("last_send_ts") or 0)>=p.min_interval)
+
+    def query_priority(self,name,uid):
+        # Keep the saved account order within each priority. Never switch identity across an await.
+        p=self.p
+        mark=p._UIN.set(uid)
         try:
-            for index,uid in enumerate(accounts):
-                if not self.action_live(name,status):
-                    break
+            hub=p.hubs.get(uid)
+            if (not hub or (hasattr(hub,"_connections") and uid not in hub._connections)
+                    or not p.enabled or p.dry_run or not self.active(name,uid)
+                    or not self.permitted(name,uid,p.group_a)):
+                return 1
+            if self.query_ready(uid,p.group_a):
+                return 0
+            return 2
+        finally:
+            p._UIN.reset(mark)
+
+    async def run_actions(self,name,accounts,spec,status):
+        pending=list(accounts)
+        try:
+            while pending and self.action_live(name,status):
+                uid=pending[0]
+                timed_out=False
+                if spec.get("query") and len(pending)>1:
+                    deadline=time.monotonic()+self.scan_idle
+                    while True:
+                        priority,_,uid=min((self.query_priority(name,u),i,u)
+                                           for i,u in enumerate(pending))
+                        if priority<2:
+                            break
+                        left=deadline-time.monotonic()
+                        if left<=0:
+                            timed_out=True
+                            break
+                        status.update(current="",stage="等待空闲账号")
+                        await asyncio.sleep(min(1,left))
+                        if not self.action_live(name,status):
+                            return
+                pending.remove(uid)
                 status.update(current=uid,stage="执行中")
                 mark=self.p._UIN.set(uid)
                 try:
-                    result=await self.run_action(name,uid,spec,status)
+                    if timed_out:
+                        result=dict(message="忙碌，已跳过")
+                    else:
+                        result=await self.run_action(name,uid,spec,status)
                 except Exception as exc:
                     result=dict(message="操作失败 "+type(exc).__name__)
                 finally:
@@ -279,7 +323,7 @@ class Extensions:
                     self.scan_window=None
                 status["rows"].append(dict(uid=uid,**result))
                 self.note(name,spec["label"]+" · 尾号 "+uid[-4:]+" · "+result["message"])
-                if spec.get("query") and index+1<len(accounts) and self.action_live(name,status):
+                if spec.get("query") and pending and self.action_live(name,status):
                     status.update(current="",stage="等待下一账号")
                     await asyncio.sleep(self.scan_gap)
         finally:
@@ -303,10 +347,7 @@ class Extensions:
             if not hub or (hasattr(hub,"_connections") and uid not in hub._connections):
                 return dict(message="账号离线")
             def ready():
-                return (valid() and p._stats_ready(group) and not p._state.get("refresh_stage")
-                        and not p._expect and uid not in p._receipts and uid not in p._reeling
-                        and not p._state.get("giant_wave_cleanse_inflight")
-                        and time.time()-float(p._state.get("last_send_ts") or 0)>=p.min_interval)
+                return valid() and self.query_ready(uid,group)
             status.update(stage="等待空闲")
             deadline=time.monotonic()+self.scan_idle
             while not ready():

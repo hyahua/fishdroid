@@ -582,6 +582,56 @@ class PluginsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.options("sample",B)["value"],"保留昵称")
         self.assertEqual(json.loads(h.index.read_bytes())["sample"]["overrides"][A]["value"],"测试角色")
 
+    async def test_query_idle_first_then_recheck(self):
+        args=await self.setup_action()
+        h=self.host
+        self.p._accounts[A]["phase"]="wait_bite"
+        order=[]
+        async def submit(*a,**kw):
+            order.append(kw["self_id"])
+            self.p._accounts[A]["phase"]="cooldown"
+            return True
+        self.hub.send_group_msg.side_effect=submit
+        h.action_request(args)
+        await h.scan_task
+        self.assertEqual(order,[B,A])
+        self.assertEqual([r["uid"] for r in h.action_status["rows"]],[B,A])
+        self.assertEqual(h.config["sample"]["accounts"],[A,B])
+
+    async def test_query_first_reel_wins(self):
+        args=await self.setup_action()
+        h=self.host
+        h.scan_idle=1.5
+        for uid in (A,B):
+            self.p._accounts[uid]["phase"]="wait_bite"
+        h.action_request(args)
+        for _ in range(100):
+            if h.action_status["stage"]=="等待空闲账号":
+                break
+            await asyncio.sleep(.01)
+        self.hub.send_group_msg.assert_not_awaited()
+        self.p._accounts[B]["phase"]="cooldown"
+        for _ in range(200):
+            if self.hub.send_group_msg.await_count:
+                break
+            await asyncio.sleep(.01)
+        h.action_request(dict(args,action="action_stop"))
+        await h.scan_task
+        self.hub.send_group_msg.assert_awaited_once()
+        self.assertEqual(self.hub.send_group_msg.await_args.kwargs["self_id"], B)
+        self.assertIsNone(h.scan_window)
+
+    async def test_query_waiting_receipt_last(self):
+        args=await self.setup_action()
+        self.p._receipts[A]=object()
+        try:
+            self.host.action_request(args)
+            await self.host.scan_task
+            self.hub.send_group_msg.assert_awaited_once()
+            self.assertEqual(self.hub.send_group_msg.await_args.kwargs["self_id"],B)
+        finally:
+            self.p._receipts.pop(A,None)
+
     async def test_match_busy_and_timeout(self):
         args=await self.setup_action()
         self.p._accounts[A]["phase"]="wait_bite"

@@ -199,7 +199,14 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
     )
     module = "plugins_" + version.replace(".", "_")
     path = f"app/{module}.py"
-    pc[path] = pc["app/plugins_530.py"]
+    # Older platform installers may restore the previous unversioned API module.
+    extension = "plugin_api4_" + version.replace(".", "_")
+    extension_path = f"app/{extension}.py"
+    pc[extension_path] = pc["app/plugin_api4.py"]
+    shared.add(extension_path)
+    pc[path] = pc["app/plugins_530.py"].replace(
+        b"from . import plugin_api4 as v4", f"from . import {extension} as v4".encode()
+    )
     shared.add(path)
     pc["app/main.py"] = pc["app/main.py"].replace(
         b"from .plugins_530 import", f"from .{module} import".encode()

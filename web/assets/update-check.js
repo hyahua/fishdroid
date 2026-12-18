@@ -1155,6 +1155,10 @@ body.lake-ui{flex-direction:column}
     "@media(max-width:520px){body.ui-12 .nav a{font-size:12px;gap:0}body.ui-12 .nav a svg{display:none}}",
     "#plug530{width:min(760px,96vw);max-height:90dvh;margin:auto;padding:0;border:1px solid var(--line);border-radius:18px;color:var(--ink);background:var(--mica);overflow:auto;overflow-wrap:anywhere;font-size:14px}",
     "#plug530::backdrop{background:#102b4177}#plug530 :is(section,details){margin:12px;padding:14px;border-radius:13px;background:var(--layer);border:1px solid var(--line)}",
+    "#plug530 .quick601:empty,#plug530 .quick601 p:empty{display:none}",
+    "#plug530 .quick601>div{margin:10px 12px;padding:12px 14px;border-radius:13px;background:var(--layer);border:1px solid var(--line)}",
+    "#plug530 .quick601 .pr{margin:8px 0 0}#plug530 .quick601 button{flex:1;min-height:44px;font-weight:650}#plug530 .quick601 .pr select{max-width:48%}",
+    "#plug530 .quick601 .results601{max-height:24vh;overflow:auto}#plug530 .quick601 .results601 p{margin:4px 0}",
     "#plug530 summary{font-weight:700;cursor:pointer}#plug530 p{color:var(--sub);margin:10px 0;line-height:1.6;white-space:pre-wrap}",
     "#plug530 .pr,#plug530 label{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:9px 0}",
     "#plug530 .pr b{margin-right:auto;font-size:16px}#plug530 .pt{position:sticky;top:0;background:var(--mica);padding:7px 14px;z-index:1;margin:0}",
@@ -1214,11 +1218,18 @@ body.lake-ui{flex-direction:column}
     input.oninput=()=>change(bool?input.checked:num?input.valueAsNumber:input.value);
     return input;
   }
+  const compact=window.matchMedia("(max-width:760px)");
+  const placeActions=[];
+  const reposition=()=>placeActions.forEach(place=>place());
+  if(compact.addEventListener)compact.addEventListener("change",reposition);
+  else compact.addListener(reposition);
   function render(data){
+    placeActions.length=0;
     dlg.replaceChildren();
     const top=row(dlg);top.classList.add("pt");
     el(top,"b","插件管理");button(top,"刷新",async()=>render(await api()));
     button(top,"关闭",()=>dlg.close());
+    const quick=el(dlg,"div",null,"quick601");
     const box=el(dlg,"section"), tools=row(box);
     button(tools,"＋ 安装 ZIP",()=>choose(".zip",install),true);
     button(tools,"全部停用",async()=>{if(confirm("停用全部插件并退出插件进程？"))render(await api({action:"disable_all"}))}).disabled=!data.plugins.length;
@@ -1466,8 +1477,15 @@ body.lake-ui{flex-direction:column}
       edit(config);
       if(m.api_version>=4 && Object.keys(m.actions||{}).length){
         const box=el(card,"div");
-        card.insertBefore(box,editor);
-        const controls=el(box,"div"), progress=el(box,"p"), details=el(box,"div");
+        const heading=el(box,"b",m.name);
+        const controls=el(box,"div"), progress=el(box,"p"), details=el(box,"div",null,"results601");
+        const place=()=>{
+          heading.hidden=!compact.matches;
+          if(compact.matches)quick.append(box);
+          else card.insertBefore(box,editor);
+        };
+        placeActions.push(place);
+        place();
         const available=active && config.accounts.length && config.mode!=="observe";
         let timer,dirty=false;
         editor.addEventListener("input",()=>dirty=true);
@@ -1480,7 +1498,7 @@ body.lake-ui{flex-direction:column}
             const accounts=choose?[choose.value]:config.accounts;
             const query={record:"钓鱼记录",bag:"背包"}[spec.query];
             const prompt=[spec.label+" · "+accounts.length+" 个账号",spec.hint,
-              query?"将依次在授权群 A 中 @ 游戏机器人发送「"+query+"」":"",
+              query?"优先查询未抛竿的空闲账号，依次在授权群 A 中 @ 游戏机器人发送「"+query+"」":"",
               spec.policy?"可修改本账号策略 "+spec.policy:"",
               spec.write?.length?"可修改本插件设置 "+spec.write.map(k=>m.schema[k].label||k).join("、"):"",
               "确认执行？"].filter(Boolean).join("\n");
@@ -1587,5 +1605,5 @@ body.lake-ui{flex-direction:column}
     dlg.addEventListener("close",update);
     document.addEventListener("visibilitychange",update);
   }
-  nav.onclick=async e=>{e.preventDefault();try{render(await api());dlg.showModal()}catch(err){alert(err.message)}};
+  nav.onclick=async e=>{e.preventDefault();try{render(await api());dlg.showModal();dlg.scrollTop=0}catch(err){alert(err.message)}};
 })();
