@@ -46,6 +46,38 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         p._ensure_loop = lambda: None
         p._state["items"] = [{"id": 104, "held": 2, "name": "罐装净潮"}]
 
+    async def test_self_profit_permissions_and_copies(self):
+        p = self.p
+        p.conf.update(admin_ids="", admin_qq="", custom_sentence_map="收益=/收益 @a\n查收入=/收益")
+        p.hubs[B] = self.hub
+        p._all_uins = lambda: [A, B]
+        p._send_profit_text = AsyncMock(return_value=True)
+        p._profit_text = lambda target, day: target
+
+        async def query(text, mid, sender=A, receiver=A):
+            await p.on_group_message(OneBotEvent(dict(
+                post_type="message_sent" if sender == receiver else "message",
+                message_type="group", time=int(time.time()), group_id="90000",
+                self_id=receiver, user_id=sender, message_id=mid,
+                message=[dict(type="text", data=dict(text=text))], raw_message=text)))
+
+        await query("/收益", 1, receiver=B)
+        await query("/收益", 2)
+        p._send_profit_text.assert_awaited_once_with("90000", A)
+        p._send_profit_text.reset_mock()
+        await query("/收益", 3, sender="99999")
+        await query("/收益 @a", 4)
+        await query("收益", 5)
+        await query("/收益 " + B, 6, receiver=B)
+        p._send_profit_text.assert_not_awaited()
+        await query("查收入", 7)
+        p._send_profit_text.assert_awaited_once_with("90000", A)
+        p._send_profit_text.reset_mock()
+        p.conf["admin_qq"] = A
+        await query("收益", 8)
+        await query("收益", 9, receiver=B)
+        p._send_profit_text.assert_awaited_once_with("90000", A + "\n\n" + B)
+
     async def test_policy_api(self):
         from aiohttp.test_utils import TestClient, TestServer
         from app.webui import build_app

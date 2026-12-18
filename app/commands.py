@@ -483,7 +483,12 @@ class CommandMixin:
                 legacy=bool(item.get("legacy")),
             )
 
-        # 其他指令按命令类型校验：/fish、/收益 管理员；/祭品 所有人可用
+        # 收益由目标账号校验并去重，避免非目标副本抢占本号指令。
+        if head == "收益" and not reply_override:
+            await self._queue_profit(group_id, str(event.get_sender_id() or ""), rest, mid)
+            return True
+
+        # 自定义回复仍要求管理员权限。
         if head not in ("祭品", "献祭", "offering", "offer"):
             if not self._allowed_as(event, current):
                 logger.debug("[command] 非管理员触发被忽略")

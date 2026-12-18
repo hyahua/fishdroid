@@ -159,7 +159,7 @@ class ProfitMixin:
     """Main 的 /收益 指令部分。"""
 
     def _profit_allowed(self, sender: str, target: str) -> bool:
-        """/收益 是管理员指令：发送者需在全局 admin_ids 或目标账号 admin_qq。"""
+        """允许账号自查，其他账号仍要求管理员权限。"""
         sender = str(sender or "").strip()
         target = str(target or "").strip()
         if not sender or not target:
@@ -167,6 +167,8 @@ class ProfitMixin:
         # 其他账号即使存在，也不由当前 bot 代答；未知 QQ 同样静默。
         if target != self._current_uin():
             return False
+        if sender == target:
+            return True
         if sender in self._global_admin_ids():
             return True
         return sender in self._admin_qq_for(target)
@@ -178,7 +180,7 @@ class ProfitMixin:
             return False
         if sender in self._global_admin_ids():
             return True
-        return all(sender in self._admin_qq_for(str(t)) for t in targets)
+        return all(sender == str(t) or sender in self._admin_qq_for(str(t)) for t in targets)
 
     def _profit_target_known(self, target: str) -> bool:
         target = str(target or "").strip()
@@ -211,7 +213,8 @@ class ProfitMixin:
         try:
             parsed = parse_profit_args(body, now)
             targets = expand_targets(
-                str(parsed.get("target_token") or parsed["qq"] or current),
+                str(parsed.get("target_token") or parsed["qq"] or
+                    (sender if self._profit_target_known(sender) else current)),
                 current, self._all_uins(),
             )
             if targets is None:

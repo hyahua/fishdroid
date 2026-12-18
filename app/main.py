@@ -27,7 +27,24 @@ from .rare_effects import RareEffectsMixin
 
 from .runtime_524 import RuntimeMixin
 
-VERSION = "5.29.0"
+VERSION = "5.29.1"
+
+
+def _connect_guard():
+    # Older installers copy the existing adapter back over unversioned files.
+    # Only signed cloud builds include these two platform modules.
+    from importlib import import_module
+    from importlib.util import find_spec
+    suffix = VERSION.replace(".", "_")
+    link_name = f"{__package__}.guard_link_{suffix}"
+    if find_spec(link_name) is None:
+        return None
+    link = import_module(link_name)
+    guard = import_module(f"{__package__}.process_guard_{suffix}")
+    return link.monitor if link.install(guard) else None
+
+
+_guard_monitor = _connect_guard()
 
 
 class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
@@ -101,6 +118,7 @@ class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, Config
             self.reset_starhole_state_on_startup()
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[fishing] 重置星孔启动状态失败: {type(e).__name__}: {e}")
+        self._guard_watch = asyncio.create_task(_guard_monitor()) if _guard_monitor else None
         self._ensure_loop()
 
         # 用历史献祭记录回填钓鱼群清单：升级后 /祭品 立即可在旧群使用
@@ -163,6 +181,10 @@ class Main(RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, Config
                 self._UIN.reset(token)
 
     async def on_unloaded(self) -> None:
+        watch = getattr(self, "_guard_watch", None)
+        if watch:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
         if self.cloud_updater:
             await self.cloud_updater.close()
         if self._task and not self._task.done():

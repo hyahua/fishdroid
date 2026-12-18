@@ -197,6 +197,15 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         b"from .runtime_524 import RuntimeMixin", f"from .{runtime} import RuntimeMixin".encode()
     )
     android = {"fish-new/" + n: pc[n] for n in sorted(shared)}
+    suffix = version.replace(".", "_")
+    for platform, prefix, entries in (("windows", "", pc), ("android", "fish-new/", android)):
+        for module, source in (
+            ("guard_link", ROOT / "platforms/guard_link.py"),
+            ("process_guard", ROOT / "platforms" / platform / "process_guard.py"),
+        ):
+            data = source.read_bytes()
+            compile(data, str(source), "exec")
+            entries[f"{prefix}app/{module}_{suffix}.py"] = data
     packages = {
         "pc": (f"fish-meow-core-{version}.zip", pc),
         "android": (f"fishnew-hotfix-{android_version}.zip",
