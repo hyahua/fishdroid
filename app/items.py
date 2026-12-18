@@ -504,6 +504,13 @@ class ItemsMixin:
             return False
 
         need = 2 if dual_ok else 1
+        host=getattr(self,"plugins",None)
+        if host and "before_bait_plan" in host.subs and not self.dry_run:
+            lookup={str(c["id"]):c for c in cands}
+            decision=await host.dispatch("before_bait_plan",self._current_uin(),{"items":list(lookup),"slots":need})
+            if "items" in decision:
+                cands=[lookup[x] for x in decision["items"]]
+                if not cands:return False
         chosen = cands[:need]
         ids = [str(item["id"]) for item in chosen]
         old_slots = self._state.get("bait_slots")

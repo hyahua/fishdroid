@@ -369,6 +369,25 @@ class RuntimeMixin:
             self._event("error", "发送队列超时", priority=priority, cycle=cycle)
         return ok
 
+    async def _plugin_send_group(self,uid,group,content,allowed):
+        async def submit():
+            if (not allowed() or not self.enabled or self.dry_run or not self._profit_ready(group)
+                    or uid in self._receipts or uid in self._bite_sending or uid in self._reeling
+                    or self._pending_charm()):
+                return False
+            hub=self.hubs.get(uid)
+            if not hub or (getattr(hub,"_connections",{}) and uid not in hub._connections):
+                return False
+            if content and content[0].get("type")=="node":
+                resp=await hub.send_action("send_group_forward_msg",{"group_id":int(group),"messages":content},self_id=uid,wait_ack=False)
+                ok=bool(resp and resp.get("status")=="ok")
+            else:
+                ok=await hub.send_group_msg(group,content,self_id=uid)
+            if ok:
+                self._state["last_send_ts"]=time.time()
+            return ok
+        return await self._lanes.setdefault(uid,Lane()).run(5,10,submit)
+
     async def _send_chain(self, group_id, chain, *args, **kwargs):
         ticket = TICKET.get()
         if not ticket and isinstance(chain, (list, tuple)) and any(type(c).__name__ == "Reply" for c in chain):
@@ -581,6 +600,12 @@ class RuntimeMixin:
     async def on_group_message(self, event):
         token = self._UIN.set(str(event.get_self_id() or ""))
         try:
+            plugins=getattr(self,"plugins",None)
+            if plugins and ("on_image" in plugins.subs or "on_ocr" in plugins.subs):
+                try:
+                    plugins.capture(event)
+                except Exception as exc:
+                    plugins.note("core","图片事件跳过 "+type(exc).__name__)
             if self._router.admit(event):
                 return await self._dispatch_received(event)
         finally:
@@ -597,7 +622,7 @@ class RuntimeMixin:
         # Release serial adapters while processing images or waiting for game receipts.
         uid = str(event.get_self_id() or "")
         plugins = getattr(self, "plugins", None)
-        if plugins and ("on_message" in plugins.subs or "on_catch" in plugins.subs):
+        if plugins and (getattr(plugins,"needs_messages",False) or plugins.subs.keys() & {"on_message","on_catch","on_event","on_trigger","on_receipt"}):
             self._plugin_message(uid, event)
         if uid in self._receipts:
             token = self._UIN.set(uid)

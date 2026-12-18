@@ -229,3 +229,18 @@ ZIP 根目录可带 `launcher.json`，用于控制启动器配色与圆角。可
 | disable_all | 停用全部插件 |
 
 config 允许 enabled、mode、priority、accounts、settings、overrides。overrides 按账号 ID 存储差异值，删除字段即恢复继承。global 不支持单号覆盖。导入配置先停用并核对当前账号。错误时显示返回的 error。请区分 enabled、active 和 pending，安装并不代表已经运行。更多说明见[插件开发指南](插件开发指南.md)。
+
+## 5.32.0 插件扩展
+
+沿用 POST /api/plugins。配置新增 groups，键为账号 ID，值为该账号允许的群 ID 字符串数组。省略账号时继承其群配置。编辑旧配置时保留未识别字段。插件条目新增 panel、widget、queued 和 previous。日志导出前提醒用户检查其中的账号和消息。
+
+| action | 参数与返回 |
+| --- | --- |
+| widgets | 返回 has_widgets 和 widgets。存在已启用挂件时每分钟刷新，页面隐藏时暂停 |
+| catalog | 返回 entries 列表 |
+| download、rollback | 传 id 获取 manifest，向用户展示权限和摘要，确认后再次提交 id 和 confirm，值为 manifest.sha256 |
+| page | 传 id 获取 html、panel 和 widget。参照默认 UI 的 CSP 和 sandbox，仅允许脚本，禁止同源权限。不要向页面传入控制台令牌 |
+| history | 传 id、uid，返回 events。仅授权期间本地缓存 |
+| replay | 传 id、uid、events，每项有 event 和 data，一次最多 20 条。只允许用户主动触发可信插件的回放 |
+
+[插件开发指南](插件开发指南.md)提供事件清单和调试示例。

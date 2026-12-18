@@ -134,3 +134,224 @@ class PluginsTest(unittest.IsolatedAsyncioTestCase):
         from app.casting import CastingMixin
         with patch.object(CastingMixin,"cmd_reel", AsyncMock(return_value=True)):
             self.assertTrue(await asyncio.wait_for(self.p.cmd_reel("auto.bite"), .1))
+
+    async def api2(self, code, task, events=None, perms=None, **kw):
+        name="background"
+        data=pack(code,name,"hybrid",api_version=kw.pop("api_version",2),events=events or ["on_panel"],
+                  permissions=perms or ["panel","background_task"],**kw)
+        buf=io.BytesIO(data)
+        with zipfile.ZipFile(buf,"a") as z:
+            z.writestr("task.py","def run(c):\n    "+task)
+            z.writestr("resources/payload.txt",b"x"*400000)
+        raw=buf.getvalue()
+        h=self.host
+        h.root.mkdir(exist_ok=True)
+        sha=hashlib.sha256(raw).hexdigest()
+        (h.root/"trusted.sha256").write_text(sha)
+        await h.change(dict(action="install",confirm=sha,zip=base64.b64encode(raw).decode()))
+        await h.change(dict(action="save",id=name,confirm=sha,config=dict(enabled=True,accounts=[A,B])))
+        return name
+
+    async def test_api2_worker(self):
+        n=await self.api2("return {'job':{}}","from pathlib import Path;return dict(panel=str((Path(c['resources'])/'payload.txt').stat().st_size))")
+        await self.host.dispatch("on_panel",A)
+        await self.host.runners[n]
+        self.assertEqual(self.host.cards[n],"400000")
+        self.hub.send_group_msg.assert_not_awaited()
+
+    async def test_api2_permissions(self):
+        for kw in [dict(events=["on_image"]),dict(permissions=["read_profile"]),dict(api_version=2,events=["on_image"])]:
+            with self.assertRaises(ValueError):
+                self.host.inspect(pack("pass",**kw))
+        raw=io.BytesIO(pack("pass",api_version=2))
+        with zipfile.ZipFile(raw,"a") as z:
+            z.writestr("resources/../escape","no")
+        with self.assertRaises(ValueError):
+            self.host.inspect(raw.getvalue())
+
+    async def test_api2_cancel(self):
+        n=await self.api2("return {'job':{}}","import time;time.sleep(20);return dict(panel='late')")
+        await self.host.dispatch("on_panel",A)
+        await asyncio.sleep(.2)
+        runner=self.host.runners[n]
+        await asyncio.wait_for(self.host.change(dict(action="disable_all")),3)
+        self.assertTrue(runner.done())
+        self.assertFalse(self.host.runners or self.host.pictures or self.host.cards)
+
+    async def test_api2_images(self):
+        n=await self.api2("return dict(job={})",
+            "return dict(panel=','.join(c['data']['targets']))",
+            events=["on_image"],perms=["read_images","background_task","panel"])
+        self.p._image_bytes=AsyncMock(return_value=b"fake")
+        def event(sender):
+            return t.OneBotEvent(dict(self_id=A,user_id=sender,group_id=t.G,message=[
+                dict(type="at",data=dict(qq=B)),dict(type="image",data=dict(file="a.png"))]))
+        self.host.capture(event(A))
+        self.assertFalse(self.host.pictures)
+        for _ in range(2):self.host.capture(event(t.BOT))
+        await asyncio.gather(*self.host.pictures)
+        await self.host.runners[n]
+        self.assertEqual(self.host.cards[n],B)
+        self.assertEqual(self.host.stats[n]["calls"],1)
+        self.p.conf.update(dry_run=True)
+        self.host.capture(event(t.BOT))
+        self.assertFalse(self.host.pictures)
+
+    async def test_api2_delivery(self):
+        n=await self.api2("return dict(job={})","return dict(deliver=[dict(to='reply',text='hello')])",
+                         events=["on_command"],commands=["/demo"],perms=["reply","background_task"])
+        self.p._profit_ready=lambda group: True
+        await self.host.dispatch("on_command",A,dict(command="/demo",group=t.G))
+        await self.host.runners[n]
+        await asyncio.gather(*self.host.outgoing)
+        self.hub.send_group_msg.assert_awaited_once_with(t.G,[dict(type="text",data=dict(text="hello"))],self_id=A)
+        self.p.conf.update(dry_run=True)
+        await self.host.dispatch("on_command",A,dict(command="/demo",group=t.G))
+        await self.host.runners[n]
+        await asyncio.gather(*self.host.outgoing)
+        self.assertEqual(self.hub.send_group_msg.await_count,1)
+
+    async def test_api2_admin(self):
+        n=await self.api2("return dict(job={})","return dict(deliver=[dict(to='admins',text='daily')])",
+                         events=["on_panel"],perms=["panel","send_private","background_task"])
+        await self.host.dispatch("on_panel",A)
+        await self.host.runners[n]
+        await asyncio.gather(*self.host.outgoing)
+        self.assertEqual({c.args[0] for c in self.hub.send_private_msg.await_args_list},{A,B})
+        self.assertEqual(self.hub.send_private_msg.await_count,2)
+
+    async def test_api2_error_callback(self):
+        n=await self.api2("return {'job':{}} if c['event']=='on_panel' else c['state'].update(c['data'])",
+            "raise RuntimeError('private')",events=["on_panel","on_task_error"])
+        await self.host.dispatch("on_panel",A)
+        await self.host.runners[n]
+        await asyncio.gather(*self.host.jobs)
+        self.assertEqual(self.host.state[n][A],dict(source="on_panel",error="RuntimeError"))
+
+    async def test_api2_delivery_callback(self):
+        n=await self.api2("return {'job':{}} if c['event']=='on_command' else c['state'].update(c['data'])",
+            "return dict(deliver=[dict(to='reply',text='done')])",
+            events=["on_command","on_delivery"],commands=["/demo"],perms=["reply","background_task"])
+        self.p._profit_ready=lambda group: True
+        await self.host.dispatch("on_command",A,dict(command="/demo",group=t.G))
+        await self.host.runners[n]
+        await asyncio.gather(*self.host.outgoing)
+        await asyncio.gather(*self.host.jobs)
+        self.assertEqual(self.host.state[n][A]["status"],"submitted")
+
+    async def test_v3_alias(self):
+        await self.install("return dict(action='HANDLED',reply=c['data']['args'])",api_version=3,
+            events=["on_command"],commands=["/test"],aliases={"测试回复":"/test"},permissions=["reply"])
+        self.p._send=AsyncMock(return_value=True)
+        await self.p.handle_text_command(t.event("测试回复 hello",bot=A),"测试回复 hello",True)
+        await asyncio.gather(*self.host.jobs)
+        self.p._send.assert_awaited_once()
+        self.assertEqual(self.p._send.await_args.args[1],"[插件] hello")
+        self.assertFalse(self.host.proc)
+
+    async def test_v3_isolation_and_replay(self):
+        for n in ("aa","bb"):
+            await self.install("c['state']['n']=1;return dict(widget='ready')",name=n,
+                api_version=3,events=["on_panel"],permissions=["panel","widget"])
+        h=self.host
+        self.assertNotEqual(h.independent["aa"].pid,h.independent["bb"].pid)
+        result=await h.replay("aa",A,[dict(event="on_panel")])
+        self.assertEqual(result["results"],[dict(widget="ready")])
+        self.assertFalse(h.state["aa"] or h.widgets)
+        await h.dispatch("on_panel",A)
+        self.assertEqual(len((await h.extras({"action":"widgets"}))["widgets"]),2)
+        await h.change(dict(action="disable_all"))
+        self.assertFalse(h.independent or h.proc)
+
+    async def test_v3_history_filter(self):
+        await self.install("c['state']['parts']=c['data']['segments']",api_version=3,events=["on_event"],
+            permissions=["read_segments","read_history"])
+        h=self.host
+        self.p._plugin_message(A,t.event("one"))
+        await asyncio.gather(*h.jobs)
+        self.assertEqual(h.state["sample"][A]["parts"][0]["type"],"at")
+        self.assertEqual(len((await h.extras(dict(action="history",id="sample",uid=A)))["events"]),1)
+        await h.change(dict(action="save",id="sample",confirm=h.entries["sample"]["sha256"],config=dict(groups={A:[]})))
+        self.p._plugin_message(A,t.event("two",mid=11))
+        await asyncio.gather(*h.jobs)
+        self.assertFalse(h.history)
+        self.assertEqual(h.stats["sample"]["calls"],1)
+
+    async def test_v3_trigger_receipt(self):
+        await self.install("return dict(wait={'contains':'ok','key':'test'}) if c['event']=='on_trigger' else c['state'].update(ok=c['data']['ok'])",
+            api_version=3,events=["on_trigger","on_receipt"],permissions=["read_messages","wait_receipt"],
+            triggers={"test":"re:^start$"})
+        h=self.host
+        self.p._plugin_message(A,t.event("start"))
+        await asyncio.gather(*h.jobs)
+        self.assertTrue(h.waits)
+        self.p._plugin_message(A,t.event("ok",mid=11))
+        await asyncio.gather(*h.jobs)
+        self.assertTrue(h.state["sample"][A]["ok"])
+        self.assertFalse(h.waits)
+
+    async def test_v3_schedule(self):
+        import time
+        clock=time.strftime("%H:%M",time.gmtime(time.time()+28800))
+        await self.install("c['state']['k']=c['data']['key']",api_version=3,
+            events=["on_schedule"],permissions=[],schedules={"daily":clock})
+        h=self.host
+        for _ in range(2):h.tick3(time.monotonic())
+        await asyncio.sleep(.2)
+        self.assertEqual(h.stats["sample"]["calls"],2)
+        self.assertEqual(h.state["sample"][A]["k"],"daily")
+
+    async def test_v3_bus(self):
+        await self.install("return dict(publish=dict(topic='done',value=42))",name="aa",
+            api_version=3,events=["on_panel"],permissions=["panel","bus"])
+        await self.install("c['state'].update(c['data'])",name="bb",api_version=3,
+            events=["on_bus"],permissions=["bus"],requires=["aa"],accounts=[B])
+        h=self.host
+        for uid in (A,B):
+            await h.dispatch("on_panel",uid)
+            await asyncio.gather(*h.jobs)
+        self.assertEqual(h.state["bb"][B]["value"],42)
+        self.assertNotIn(A,h.state["bb"])
+
+    async def test_v3_bait(self):
+        await self.install("return dict(action='MODIFY',items=['3'])",api_version=3,
+            events=["before_bait_plan"],permissions=["control_bait"],mode="enhance")
+        self.assertEqual((await self.host.dispatch("before_bait_plan",A,dict(items=["1","3"])))["items"],["3"])
+        self.assertFalse(await self.host.dispatch("before_bait_plan",A,dict(items=["2"])))
+
+    async def test_v3_ocr(self):
+        from unittest.mock import patch
+        await self.install("c['state']['text']=c['data']['text']",api_version=3,scope="hybrid",
+            events=["on_ocr"],permissions=["shared_ocr","read_images"])
+        self.p._image_bytes=AsyncMock(return_value=b"sample")
+        event=t.OneBotEvent(dict(self_id=A,user_id=t.BOT,group_id=t.G,
+            message=[dict(type="image",data=dict(file="duplicate.png"))]))
+        with patch.object(t.ocr,"recognize",AsyncMock(return_value=("found",[]))) as ocr:
+            for _ in range(2):self.host.capture(event)
+            await asyncio.gather(*self.host.pictures)
+            ocr.assert_awaited_once()
+        self.assertEqual(self.host.state["sample"][A]["text"],"found")
+
+    async def test_v3_limits(self):
+        for kwargs in [dict(limits={"seconds":0}),dict(schedules={"bad":"33:55"}),
+                       dict(triggers={"bad":"re:("}),dict(aliases={"bad":"/other"})]:
+            with self.assertRaises(Exception):self.host.inspect(pack("pass",api_version=3,**kwargs))
+        with self.assertRaises(ValueError):
+            await self.install("pass",api_version=3,modules=["module_not_installed_123456"])
+
+    async def test_v3_background(self):
+        n=await self.api2("return dict(job={})","return dict(panel='done')",api_version=3,limits={"seconds":5})
+        await self.host.dispatch("on_panel",A)
+        await self.host.runners[n]
+        self.assertEqual(self.host.cards[n],"done",list(self.host.logs))
+
+    async def test_v3_rollback(self):
+        await self.install("pass",api_version=3)
+        h=self.host
+        sha=h.entries["sample"]["sha256"]
+        await self.install("return {}",api_version=3)
+        old=await h.extras(dict(action="rollback",id="sample"))
+        self.assertEqual(old["manifest"]["sha256"],sha)
+        await h.extras(dict(action="rollback",id="sample",confirm=sha))
+        self.assertEqual(h.entries["sample"]["sha256"],sha)
+        self.assertFalse(h.config["sample"]["enabled"])

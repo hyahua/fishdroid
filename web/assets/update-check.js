@@ -1060,9 +1060,11 @@ body.lake-ui{flex-direction:column}
   };
   const scopes={global:"全局",account:"按账号",hybrid:"混合"};
   const modes={observe:"观察",enhance:"增强",takeover:"接管"};
-  const perms={read_bag:"背包",read_effects:"效果",read_stats:"收益",read_messages:"群消息",reply:"回复指令",use_item:"调整用道具",control_cast:"推迟抛竿",control_discard:"阻止丢弃",control_offering:"调整献祭词"};
+  const perms={read_segments:"结构化消息",read_history:"近期群消息",shared_ocr:"共享 OCR",bus:"插件通信",wait_receipt:"等待游戏回复",custom_page:"独立页面",widget:"总览卡片",send_forward:"合并转发",control_bait:"调整鱼饵",send_group:"授权群主动发送",read_images:"游戏机器人图片",read_profile:"授权账号资料",background_task:"后台任务与文件",panel:"插件面板",send_image:"发送图片",send_private:"私聊管理员",read_bag:"背包",read_effects:"效果",read_stats:"收益",read_messages:"群消息",reply:"回复指令",use_item:"调整用道具",control_cast:"推迟抛竿",control_discard:"阻止丢弃",control_offering:"调整献祭词"};
   const summary=m=>[m.name+"  v"+m.version+" · "+scopes[m.scope]+" · "+modes[m.mode],
     "权限  "+(m.permissions.map(k=>perms[k]).join("、")||"无额外权限"),
+    m.missing_modules?.length?"缺少模块 "+m.missing_modules.join("、"):"",
+    m.aliases?Object.keys(m.aliases).join(" · "):"",
     m.commands.length?"指令  "+m.commands.join(" "):"",
     m.requires.length?"需要  "+m.requires.join(" "):"",
     m.conflicts.length?"冲突  "+m.conflicts.join(" "):"",
@@ -1081,7 +1083,7 @@ body.lake-ui{flex-direction:column}
     input.click();
   };
   async function install(f){
-    if(f.size>393216)throw Error("插件包最大 384 KiB");
+    if(f.size>12582912)throw Error("插件包最大 12 MiB，API 1 最大 384 KiB");
     const bytes=new Uint8Array(await f.arrayBuffer());
     let binary="";
     for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
@@ -1112,6 +1114,25 @@ body.lake-ui{flex-direction:column}
     const doc=el(tools,"a","开发指南与示例");doc.href="https://github.com/hyahua/fishdroid/blob/main/docs/插件开发指南.md";doc.target="_blank";doc.rel="noopener";
     el(box,"p",data.plugins.length?"已启用 "+data.plugins.filter(x=>x.active).length+" / "+data.plugins.length+" · 工作进程"+(data.worker?"运行中":"未启动")+"。数字越大越先执行，同分按列表顺序。":"还没有安装插件。自动钓鱼照常运行，无需设置。");
     el(box,"small","插件能以主程序的系统权限运行 Python 代码。只安装来源可信的插件。");
+    const market=el(box,"details");el(market,"summary","插件市场 · 官方签名包");
+    const versions=el(market,"div");
+    async function retrieve(id,action){
+      const {manifest:m}=await api({id,action});
+      const old=data.plugins.find(x=>x.manifest.id===id);
+      if(old?.manifest.sha256===m.sha256){alert("已安装相同版本");return}
+      if(confirm(summary(m)+"\n"+(old?"本地版本 "+old.manifest.version+"。覆盖后需重新授权。":"安装后默认停用。")+"\nSHA-256 "+m.sha256+"\n继续？"))
+        render(await api({id,action,confirm:m.sha256}));
+    }
+    market.ontoggle=async()=>{
+      if(!market.open||versions.childElementCount)return;
+      const names={hello_fish:"问候指令",income_sum:"今日收益合计",item_preview:"道具计划预览",daily_board:"钓鱼简报"};
+      try{
+        for(const id of (await api({action:"catalog"})).entries){
+          const line=row(versions);el(line,"b",names[id]||id);
+          button(line,data.plugins.some(x=>x.manifest.id===id)?"检查更新":"查看并安装",()=>retrieve(id,"download"));
+        }
+      }catch(e){el(versions,"p",e.message)}
+    };
     const list=data.plugins.sort((a,b)=>b.config.priority-a.config.priority||a.config.order-b.config.order);
     const ids=list.map(x=>x.manifest.id);
     let drag=-1;
@@ -1121,20 +1142,86 @@ body.lake-ui{flex-direction:column}
       const next=ids.slice();next.splice(j,0,...next.splice(i,1));
       render(await api({action:"order",ids:next}));
     }
-    list.forEach(({manifest:m,config,stats,active,pending},i)=>{
+    list.forEach(({manifest:m,config,stats,active,pending,panel,queued,busy,previous},i)=>{
       const id=m.id, card=el(dlg,"details");
       const title=el(card,"summary",(active?"运行中":pending?"待重启":"已停用")+" · "+m.name+"  /  "+scopes[m.scope]+"  /  "+config.priority);
       title.draggable=true;title.ondragstart=()=>{drag=i};title.ondragover=e=>e.preventDefault();
       title.ondrop=e=>{e.preventDefault();move(drag,i).catch(e=>alert(e.message));drag=-1};
       el(card,"p",summary(m));
       el(card,"small",id+" · 调用 "+(stats.calls||0)+" 次 · 异常 "+(stats.errors||0)+" 次 · 上次 "+(stats.ms||0)+" ms");
+      if(previous)button(row(card),"查看并回滚上一版",()=>retrieve(id,"rollback"));
+      if(active && m.permissions.includes("custom_page")){
+        const frame=el(card,"div");
+        button(row(card),"打开插件页面",async()=>{
+          const content=await api({action:"page",id});
+          frame.replaceChildren();
+          const page=el(frame,"iframe");
+          page.title=m.name;page.sandbox="allow-scripts";
+          page.style.cssText="border:0;width:100%;height:350px;border-radius:12px;background:white";
+          const ctx=JSON.stringify({panel:content.panel,widget:content.widget}).replaceAll("<","\\u003c");
+          page.srcdoc='<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'"><script>window.pluginData='+ctx+';<\/script>'+content.html;
+        });
+      }
+      const debug=el(card,"details");el(debug,"summary","调试与日志");
+      const tools=row(debug),log=el(debug,"pre");
+      log.style.cssText="white-space:pre-wrap;max-height:260px;overflow:auto";
+      const lines=()=>data.logs.filter(x=>x[1]===id).map(x=>x.join("  ")).reverse().join("\n");
+      log.textContent=lines()||"尚无记录";
+      button(tools,"导出日志",()=>{
+        const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([lines()],{type:"text/plain"}));
+        a.download=id+".log";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1500);
+      });
+      if(active && config.accounts.length){
+        const uid=el(tools,"select");config.accounts.forEach(u=>el(uid,"option",u).value=u);
+        if(m.permissions.includes("read_history"))button(tools,"最近消息",async()=>{
+          log.textContent=JSON.stringify((await api({action:"history",id,uid:uid.value})).events,null,2)
+        });
+        const input=el(debug,"textarea");
+        input.style.cssText="width:100%;min-height:78px";input.setAttribute("aria-label","模拟事件 JSON");
+        input.value=JSON.stringify([{event:m.events[0],data:{}}],null,2);
+        el(debug,"p","独立进程回放，不执行核心发送或后台任务。仅限可信插件。");
+        button(row(debug),"回放事件",async()=>{
+          const events=JSON.parse(input.value);
+          log.textContent=JSON.stringify((await api({action:"replay",id,uid:uid.value,events})).results,null,2);
+        });
+      }
+      if(m.api_version>=2 && m.permissions.includes("panel")){
+        const view=el(card,"section");
+        el(view,"b","插件面板 · "+(busy?"处理中":"空闲")+" · 排队 "+(queued||0));
+        el(view,"p",panel||"暂无任务结果");
+        const actions=row(view), preview=el(view,"div");
+        if(active && m.events.includes("on_panel") && config.accounts.length){
+          const choose=el(actions,"select");
+          config.accounts.forEach(u=>{el(choose,"option",u).value=u});
+          button(actions,"执行查询",async()=>{
+            await api({action:"panel",id,uid:choose.value});
+            el(view,"p","已提交查询，处理后请刷新结果。");
+          },true);
+        }
+        button(actions,"刷新结果",async()=>{
+          const info=(await api()).plugins.find(x=>x.manifest.id===id);
+          preview.replaceChildren();
+          el(preview,"p",(info.busy?"正在处理 · ":"")+(info.panel||"暂无结果"));
+          for(const file of (await api({action:"files",id})).files){
+            button(row(preview),file,async()=>{
+              const token=new URLSearchParams(location.search).get("token")||localStorage.getItem("fishing.token")||"";
+              const r=await fetch("/api/plugins?"+new URLSearchParams({id,file}),{headers:{"X-Token":token},cache:"no-store"});
+              if(!r.ok)throw Error("读取图片失败");
+              const img=el(preview,"img");img.style.maxWidth="100%";img.alt=file;
+              const url=URL.createObjectURL(await r.blob());
+              img.onload=img.onerror=()=>URL.revokeObjectURL(url);
+              img.src=url;img.scrollIntoView({block:"nearest"});
+            });
+          }
+        });
+      }
       if(!m.signed)el(card,"p","设备核准文件 plugins/trusted.sha256，每行一个摘要。核准后重载。\n"+m.sha256);
       const editor=el(card,"div");
       let draft;
       function edit(src){
         editor.replaceChildren();
         const {enabled,accounts,settings,overrides,priority,mode}=src;
-        draft=JSON.parse(JSON.stringify({enabled,accounts,settings,overrides,priority,mode}));
+        draft=JSON.parse(JSON.stringify({enabled,accounts,settings,overrides,priority,mode,groups:src.groups||{}}));
         const opts=row(editor);
         field(opts,"启用",{type:"boolean"},enabled,v=>draft.enabled=v);
         field(opts,"优先级",{type:"integer",min:1,max:1000},priority,v=>draft.priority=v);
@@ -1148,8 +1235,24 @@ body.lake-ui{flex-direction:column}
           function toggle(on){
             draft.accounts=draft.accounts.filter(a=>a!==uid);
             sub.replaceChildren();
-            if(!on){delete draft.overrides[uid];return}
+            if(!on){delete draft.overrides[uid];delete draft.groups[uid];return}
             draft.accounts.push(uid);
+            if(m.api_version===3){
+              const allowed=data.groups[uid]||[];
+              const sel=el(sub,"details");el(sel,"summary","群授权 · "+uid);
+              const pick=el(sel,"div");
+              const draw=()=>{
+                pick.replaceChildren();
+                if(!draft.groups[uid])return;
+                draft.groups[uid]=draft.groups[uid].filter(g=>allowed.includes(g));
+                for(const gid of allowed)field(row(pick),gid,{type:"boolean"},draft.groups[uid].includes(gid),v=>{
+                  const ids=new Set(draft.groups[uid]);if(v)ids.add(gid);else ids.delete(gid);draft.groups[uid]=[...ids];
+                });
+              };
+              field(row(sel),"仅下列群（不勾选则继承账号群范围）",{type:"boolean"},!!draft.groups[uid],v=>{
+                if(v)draft.groups[uid]=allowed.slice();else delete draft.groups[uid];draw()
+              });draw();
+            }
             if(m.scope==="global")return;
             const specs=Object.entries(m.schema).filter(([,s])=>s.scope!=="global");
             if(!specs.length)return;
@@ -1170,6 +1273,7 @@ body.lake-ui{flex-direction:column}
         }
         for(const all of [true,false])button(batch,all?"全选":"清空",()=>selections.forEach(c=>{c.checked=all;c.oninput()}));
         draft.accounts=draft.accounts.filter(a=>data.accounts.includes(a));
+        for(const k in draft.groups)if(!draft.accounts.includes(k))delete draft.groups[k];
         for(const k in draft.overrides)if(!draft.accounts.includes(k))delete draft.overrides[k];
       }
       edit(config);
@@ -1196,6 +1300,27 @@ body.lake-ui{flex-direction:column}
     });
     const logs=el(dlg,"details");el(logs,"summary","最近日志 · "+data.logs.length);
     el(logs,"p",data.logs.slice().reverse().map(v=>v.join("  ")).join("\n")||"暂无记录");
+  }
+  const overview=document.querySelector('[data-view="overview"]');
+  if(overview){
+    const widgets=el(overview,"div");
+    let timer;
+    const update=async()=>{
+      clearTimeout(timer);
+      if(document.hidden)return;
+      try{
+        const data=await api({action:"widgets"});
+        widgets.replaceChildren();
+        for(const w of data.widgets){
+          const block=el(widgets,"section",null,"card");
+          el(block,"b",w.name);el(block,"p",w.text);
+        }
+        if(data.has_widgets || data.widgets.length)timer=setTimeout(update,60000);
+      }catch{}
+    };
+    update();
+    dlg.addEventListener("close",update);
+    document.addEventListener("visibilitychange",update);
   }
   nav.onclick=async e=>{e.preventDefault();try{render(await api());dlg.showModal()}catch(err){alert(err.message)}};
 })();

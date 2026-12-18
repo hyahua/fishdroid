@@ -1,0 +1,28 @@
+{
+  "api_version": 3,
+  "id": "daily_board",
+  "name": "钓鱼简报",
+  "version": "1.0.0",
+  "min_core_version": "5.32.0",
+  "scope": "hybrid",
+  "mode": "enhance",
+  "permissions": [
+    "panel",
+    "custom_page",
+    "widget",
+    "read_stats",
+    "reply"
+  ],
+  "events": [
+    "on_timer",
+    "on_command",
+    "on_panel"
+  ],
+  "commands": [
+    "/简报"
+  ],
+  "aliases": {
+    "钓鱼简报": "/简报"
+  },
+  "interval": 60
+}

@@ -92,16 +92,286 @@ def strings(values, allowed=None):
     return values
 
 
+V2_EVENTS = {"on_image","on_panel","on_task_done","on_task_error","on_delivery"}
+V2_PERMS = {"read_images","read_profile","background_task","panel","send_image","send_private"}
+BUNDLE = 12*1024*1024
+
+
+V3_EVENTS = {"on_event","on_trigger","on_schedule","on_bus","on_receipt","on_ocr",
+             "on_state_change","before_bait_plan","on_reconnect"}
+V3_PERMS = {"read_segments","read_history","shared_ocr","bus","wait_receipt",
+            "custom_page","widget","send_forward","control_bait","send_group"}
+CATALOG = ("hello_fish","income_sum","item_preview","daily_board")
+
+
+def check_v3(m, files):
+    perms=set(m["permissions"])
+    events=set(m["events"])
+    if m["api_version"]!=3:
+        m.pop("aliases",None)
+        return
+    for evt,perm in (("on_event","read_segments"),("on_trigger","read_messages"),
+                     ("on_receipt","wait_receipt"),("on_bus","bus"),("on_ocr","shared_ocr"),
+                     ("before_bait_plan","control_bait")):
+        require(evt not in events or perm in perms,evt+" 缺少 "+perm)
+    require("on_ocr" not in events or "read_images" in perms and m["scope"]=="hybrid")
+    require(("page.html" in files)==("custom_page" in perms))
+    if "page.html" in files:
+        require(len(files["page.html"])<=128*1024)
+        files["page.html"].decode("utf8")
+    for k in ("aliases","limits","schedules","triggers"):
+        require(isinstance(m.setdefault(k,{}),dict) and len(m[k])<=20)
+    for alias,target in m["aliases"].items():
+        require(re.fullmatch(r"[\w-]{2,30}",alias) and target in m["commands"]
+                and alias not in {"收益","祭品","献祭","切换","发送","切换模式"},"别名无效")
+    for key,rule in m["schedules"].items():
+        require(ID.fullmatch(key) and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d(?:@[1-7]+)?",rule),
+                "定时格式为 HH:MM 或 HH:MM@12345")
+    for k,v in m["triggers"].items():
+        require(ID.fullmatch(k) and isinstance(v,str) and 0<len(v)<=100)
+        if v.startswith("re:"):
+            re.compile(v[3:])
+    limits={"seconds":120,"queue":32,"disk_mb":512,"memory_mb":1024,"cpu_seconds":120}
+    for k,limit in limits.items():
+        require(type(m["limits"].setdefault(k,limit)) is int and 1<=m["limits"][k]<=limit)
+    modules=strings(m.setdefault("modules",[]))
+    require(all(re.fullmatch(r"[A-Za-z_]\w*",n) for n in modules))
+    import importlib.util
+    m["missing_modules"]=[n for n in modules if importlib.util.find_spec(n) is None]
+
+
+class PluginAPI3:
+    def init_v3(self):
+        self.history={}
+        self.waits={}
+        self.scheduled={}
+        self.widgets={}
+        self.phases={}
+        self.independent={}
+        self.bus_window={}
+        self.needs_messages=False
+
+    def permitted(self,n,uid,group):
+        if not group:
+            return True
+        allowed=self.config[n].get("groups",{}).get(uid)
+        return group in self.groups(uid) and (allowed is None or group in allowed)
+
+    def context_v3(self,name,ctx):
+        m=self.entries[name]
+        uid=ctx["uid"]
+        ctx["limits"]=m["limits"]
+        ctx["platform"]=self.platform
+        if "read_history" in m["permissions"] and uid:
+            ctx["history"]=[r for r in self.history.get((name,uid),()) if self.permitted(name,uid,r["group"])][-20:]
+        if ctx["event"]=="on_trigger":
+            ctx["patterns"]=m["triggers"]
+
+    def record(self,uid,event,group,sender,mid,text):
+        from .components import At,Reply,Image,Plain
+        parts=[]
+        for c in event.get_messages()[:40]:
+            if isinstance(c,At):
+                parts.append({"type":"at","qq":str(c.qq)})
+            elif isinstance(c,Reply):
+                parts.append({"type":"reply","id":str(c.id)})
+            elif isinstance(c,Image):
+                parts.append({"type":"image"})
+            elif isinstance(c,Plain):
+                parts.append({"type":"text","text":c.text[:500]})
+        stamp=int(self.p._rare_time(event) or time.time())
+        data=dict(group=group,sender=sender,message_id=mid,text=text,time=stamp)
+        for n,m in self.entries.items():
+            if m["api_version"]!=3 or not self.live(n,self.generation) or not self.active(n,uid) or not self.permitted(n,uid,group):
+                continue
+            if "read_history" in m["permissions"]:
+                self.history.setdefault((n,uid),deque(maxlen=50)).append(data)
+            if "on_event" in m["events"]:
+                self.emit("on_event",uid,n,segments=parts,**data)
+            if "on_trigger" in m["events"]:
+                self.emit("on_trigger",uid,n,**data)
+            key=(n,uid,group)
+            wait=self.waits.get(key)
+            if wait and sender==str(self.p._acc_get_for(uid,"game_bot_qq","")) and wait[0]>=time.monotonic() and wait[1] in text:
+                self.waits.pop(key,None)
+                self.emit("on_receipt",uid,n,ok=True,key=wait[2],**data)
+
+    def returned(self,name,uid,event,data,result):
+        m=self.entries[name]
+        perms=m["permissions"]
+        if "panel" in result and "panel" in perms:
+            self.cards[name]=str(result["panel"])[:1000]
+        if "widget" in result and "widget" in perms:
+            self.widgets[name]=str(result["widget"])[:160]
+        if "wait" in result:
+            spec=result["wait"]
+            group=data.get("group")
+            require(uid and group and "on_receipt" in m["events"] and event!="on_receipt")
+            require(isinstance(spec.get("contains"),str) and 1<=len(spec["contains"])<=80)
+            delay=spec.get("seconds",10)
+            require(type(delay) is int and 1<=delay<=300)
+            self.waits[name,uid,group]=(time.monotonic()+delay,spec["contains"],str(spec.get("key",""))[:40])
+        if "publish" in result:
+            require("bus" in perms and uid and event!="on_bus")
+            bus=result["publish"]
+            require(isinstance(bus,dict) and ID.fullmatch(bus["topic"]) and len(encode(bus))<=4096)
+            key=(name,uid)
+            if time.monotonic()-self.bus_window.get(key,-1e6)<.5:
+                return
+            self.bus_window[key]=time.monotonic()
+            for to in self.subs.get("on_bus",()):
+                if name in self.entries[to]["requires"] and self.active(to,uid) and self.permitted(to,uid,data.get("group")):
+                    self.emit("on_bus",uid,to,source=name,topic=bus["topic"],value=bus.get("value"))
+
+    def tick3(self,now):
+        for (n,uid,g),(end,_,key) in list(self.waits.items()):
+            if now>=end:
+                del self.waits[n,uid,g]
+                self.emit("on_receipt",uid,n,ok=False,key=key,group=g)
+        local=time.gmtime(time.time()+28800)
+        for n in self.subs.get("on_schedule",()):
+            for k,rule in self.entries[n]["schedules"].items():
+                clock,_,days=rule.partition("@")
+                if clock!=time.strftime("%H:%M",local) or days and str(local.tm_wday+1) not in days:
+                    continue
+                stamp=time.strftime("%Y%m%d%H%M",local)
+                if self.scheduled.get((n,k))!=stamp:
+                    self.scheduled[n,k]=stamp
+                    for uid in self.lifecycle("on_schedule",n):
+                        self.emit("on_schedule",uid,n,key=k,stamp=stamp)
+        if "on_state_change" in self.subs:
+            for uid in self.p._all_uins():
+                phase=self.p._accounts.get(uid,{}).get("phase")
+                if phase!=self.phases.get(uid):
+                    self.emit("on_state_change",uid,previous=self.phases.get(uid),phase=phase)
+                    self.phases[uid]=phase
+
+    async def replay(self,n,uid,events):
+        require(self.live(n,self.generation) and self.active(n,uid) and uid and isinstance(events,list) and 1<=len(events)<=20)
+        m=self.entries[n]
+        gen=self.generation
+        proc=await self.new_worker()
+        try:
+            state={}
+            shared={}
+            out=[]
+            for row in events:
+                require(self.live(n,gen) and row["event"] in m["events"] and isinstance(row.get("data",{}),dict)
+                        and len(encode(row))<8192)
+                ctx=dict(event=row["event"],uid=uid,data=row.get("data",{}),account={},settings=self.options(n,uid),
+                         time=time.time(),state=state,shared=shared,mode="observe",debug=True)
+                if "read_profile" in m["permissions"]:
+                    ctx["profiles"]=self.profiles(n)
+                if m["api_version"]==3:
+                    self.context_v3(n,ctx)
+                    ctx.pop("history",None)
+                msg=dict(instance=[n,uid],context=ctx,path=str(self.path(self.config[n])),sha256=m["sha256"])
+                reply=await asyncio.wait_for(self.exchange(proc,msg),1)
+                state,shared=reply.get("state",{}),reply.get("shared",{})
+                out.append(reply.get("result",{"error":reply.get("error")}))
+            return {"results":out}
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+
+    async def catalog_package(self,n):
+        import aiohttp
+        require(n in CATALOG)
+        url="https://raw.githubusercontent.com/hyahua/fishdroid/main/examples/plugins/"+n+".zip"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as client:
+            async with client.get(url,allow_redirects=False) as r:
+                require(r.status==200,"下载失败")
+                raw=bytearray()
+                async for chunk in r.content.iter_chunked(65536):
+                    raw.extend(chunk)
+                    require(len(raw)<=BUNDLE)
+        m=await asyncio.to_thread(self.inspect,bytes(raw))
+        require(m["signed"] and m["id"]==n,"插件签名或 ID 不匹配")
+        return bytes(raw),m
+
+    async def extras(self,body):
+        action=body["action"]
+        n=body.get("id","")
+        if action=="widgets":
+            return {"has_widgets":any("widget" in m["permissions"] and self.live(k,self.generation) for k,m in self.entries.items()),
+                    "widgets":[{"name":self.entries[n]["name"],"text":w} for n,w in self.widgets.items()
+                               if w and self.live(n,self.generation)]}
+        if action=="catalog":
+            return {"entries":list(CATALOG)}
+        if action in ("download","rollback"):
+            if action=="download":
+                raw,m=await self.catalog_package(n)
+            else:
+                require(n in self.entries)
+                raw=await asyncio.to_thread((self.root/(n+".previous")).read_bytes)
+                m=await asyncio.to_thread(self.inspect,raw)
+                require(m["id"]==n and m["trusted"])
+            if "confirm" not in body:
+                return {"manifest":m}
+            require(m["sha256"]==body["confirm"])
+            return await self.change(dict(action="install",confirm=m["sha256"],zip=base64.b64encode(raw).decode()))
+        require(n in self.entries)
+        if action=="replay":
+            return await self.replay(n,body["uid"],body["events"])
+        if action=="page":
+            m=self.entries[n]
+            require(self.live(n,self.generation) and "custom_page" in m["permissions"])
+            def page():
+                raw=self.path(self.config[n]).read_bytes()
+                require(digest(raw)==m["sha256"])
+                with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                    return z.read("page.html").decode("utf8")
+            return {"html":await asyncio.to_thread(page),"panel":self.cards.get(n,""),"widget":self.widgets.get(n,"")}
+        if action=="history":
+            uid=body["uid"]
+            require(self.live(n,self.generation) and self.active(n,uid) and "read_history" in self.entries[n]["permissions"])
+            return {"events":[r for r in self.history.get((n,uid),()) if self.permitted(n,uid,r["group"])]}
+        raise ValueError("未知操作")
+
+    async def new_worker(self):
+        return await asyncio.create_subprocess_exec(
+            sys.executable,"-I","-S","-B",str(Path(__file__).resolve()),
+            stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,cwd=self.root,
+            creationflags=getattr(__import__("subprocess"),"CREATE_NO_WINDOW",0))
+
+    async def exchange(self,proc,msg):
+        proc.stdin.write(encode(msg)+b"\n")
+        await proc.stdin.drain()
+        return json.loads(await proc.stdout.readline())
+
+    async def drop_worker(self,n):
+        proc=self.independent.pop(n,None)
+        if proc:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+
+
+
 def unpack(raw, root, engine, platform):
-    require(len(raw) <= MAX, "ZIP 超过 384 KiB")
+    require(len(raw) <= BUNDLE,"插件包超过 12 MiB")
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
-        names = z.namelist()
-        require(len(names) == len(set(names)) and {"manifest.json", "main.py"} <= set(names)
-                <= {"manifest.json", "main.py", "config.schema.json", "README.md", "icon.png", "manifest.sig"},
-                "ZIP 根目录需要 manifest.json 和 main.py，请检查多余文件或嵌套目录")
-        require(sum(i.file_size for i in z.infolist()) <= MAX and all(
-            not i.flag_bits & 1 and (i.external_attr >> 28) != 10 for i in z.infolist()))
-        files = {n: z.read(n) for n in names}
+        names=z.namelist()
+        require(len(names)<=1024 and len(set(n.casefold() for n in names))==len(names)
+                and {"manifest.json","main.py"}<=set(names))
+        require(z.getinfo("manifest.json").file_size<16384)
+        api=json.loads(z.read("manifest.json")).get("api_version")
+        v2=api in (2,3)
+        basic={"manifest.json","main.py","config.schema.json","README.md","icon.png","manifest.sig"}
+        if api==3:basic.add("page.html")
+        require(v2 or len(raw)<=MAX)
+        for n in names:
+            if n in basic:
+                continue
+            require(v2 and (n=="task.py" or (n.startswith("resources/") and len(n)<=190
+                    and all(re.fullmatch(r"[\w.-]+",part) and not part.endswith(".") and not Path(part).is_reserved()
+                            for part in n.split("/")))), "资源目录或文件名称无效")
+        require(sum(z.getinfo(n).file_size for n in names if n in basic)<=MAX)
+        require(sum(i.file_size for i in z.infolist()) <= (BUNDLE*2 if v2 else MAX)
+                and all(not i.flag_bits & 1 and (i.external_attr>>28)!=10 for i in z.infolist()))
+        files={n:z.read(n) for n in names}
     trusted = False
     if "manifest.sig" in files:
         from .cloud_update import verify_signature
@@ -112,7 +382,7 @@ def unpack(raw, root, engine, platform):
         trusted = allow.is_file() and digest(raw) in allow.read_text("ascii").split()
     require(len(files["manifest.json"]) < 16384 and len(files.get("config.schema.json", b"")) < 32768)
     m = json.loads(files["manifest.json"])
-    require(isinstance(m, dict) and ID.fullmatch(m["id"]) and m["api_version"] == 1, "插件 ID 或 API 版本无效")
+    require(isinstance(m, dict) and ID.fullmatch(m["id"]) and type(m["api_version"]) is int and m["api_version"] in (1,2,3), "插件 ID 或 API 版本无效")
     require(isinstance(m["name"], str) and 0 < len(m["name"]) <= 50)
     version(m["version"])
     require(version(m.get("min_core_version", "5.30.0")) <= version(engine), "请先升级核心")
@@ -120,8 +390,14 @@ def unpack(raw, root, engine, platform):
     require(m["scope"] in ("global", "account", "hybrid"))
     require(m.setdefault("mode", "observe") in ("observe", "enhance", "takeover"))
     require(type(m.setdefault("priority", 500)) is int and 1 <= m["priority"] <= 1000)
-    require(strings(m["events"], EVENTS), "未订阅事件")
-    strings(m.setdefault("permissions", []), PERMS)
+    require(strings(m["events"], EVENTS | V2_EVENTS | V3_EVENTS if api==3 else EVENTS | V2_EVENTS if v2 else EVENTS), "未订阅事件")
+    perms = strings(m.setdefault("permissions", []), PERMS | V2_PERMS | V3_PERMS if api==3 else PERMS | V2_PERMS if v2 else PERMS)
+    if v2:
+        require(version(engine)>=version("5.31.0"))
+        require(("task.py" in files)==("background_task" in perms))
+        require("on_image" not in m["events"] or {"read_images","background_task"}<=set(perms))
+        require("on_panel" not in m["events"] or "panel" in perms)
+        require("on_image" not in m["events"] or m["scope"]=="hybrid","图片事件需要混合范围")
     strings(m.setdefault("commands", []))
     require(all(re.fullmatch(r"/[\w-]{1,30}", c) and c.lower() not in
                 {"/收益", "/祭品", "/献祭", "/offer", "/offering", "/fish", "/切换", "/发送", "/切换模式"}
@@ -143,6 +419,8 @@ def unpack(raw, root, engine, platform):
         require(ID.fullmatch(k) and isinstance(spec, dict))
         field(spec, spec["default"])
         require(spec.get("scope", "account") in ("global", "account"))
+    if api==3:require(version(engine)>=version("5.32.0"))
+    check_v3(m,files)
     m["schema"] = schema
     m["trusted"] = trusted
     m["signed"] = "manifest.sig" in files
@@ -173,7 +451,14 @@ def worker():
                 ns = {"__name__": key[0]}
                 exec(compile(code, key[0]+"/main.py", "exec"), ns)
                 instances[key] = ns["handle"]
-            result = instances[key](ctx)
+            if ctx["event"]=="on_trigger":
+                text=ctx["data"]["text"]
+                hits=[k for k,v in ctx.pop("patterns").items() if
+                      (re.search(v[3:],text) if v.startswith("re:") else v in text)]
+                ctx["data"]["matches"]=hits
+                result=instances[key](ctx) if hits else None
+            else:
+                result = instances[key](ctx)
             reply = encode(dict(result={} if result is None else result, state=ctx["state"],
                                 shared=ctx.get("shared", {})))
             require(len(reply) < 48000)
@@ -182,13 +467,382 @@ def worker():
         out.write(reply+b"\n")
 
 
+# API 2. A short-lived child owns imports, decoding and disk-heavy operations.
+def background_main():
+    import runpy
+    msg = json.loads(sys.stdin.buffer.readline())
+    limits=msg.get("limits")
+    if limits and os.name=="nt":
+        # Windows Job Object limits apply to this task and children it creates.
+        import ctypes as ct
+        from ctypes import wintypes as wt
+        class Basic(ct.Structure):
+            _fields_=[("process_time",ct.c_longlong),("job_time",ct.c_longlong),
+                      ("flags",wt.DWORD),("minimum",ct.c_size_t),("maximum",ct.c_size_t),
+                      ("active",wt.DWORD),("affinity",ct.c_size_t),("priority",wt.DWORD),("schedule",wt.DWORD)]
+        class Extended(ct.Structure):
+            _fields_=[("basic",Basic),("io",ct.c_ulonglong*6),("process_memory",ct.c_size_t),
+                      ("job_memory",ct.c_size_t),("peak_process",ct.c_size_t),("peak_job",ct.c_size_t)]
+        kernel=ct.WinDLL("kernel32",use_last_error=True)
+        kernel.CreateJobObjectW.restype=wt.HANDLE
+        job=kernel.CreateJobObjectW(None,None)
+        info=Extended()
+        info.basic.flags=0x200|0x4
+        info.basic.job_time=limits["cpu_seconds"]*10000000
+        info.job_memory=limits["memory_mb"]*1024**2
+        if not job or not kernel.SetInformationJobObject(wt.HANDLE(job),9,ct.byref(info),ct.sizeof(info)) or not kernel.AssignProcessToJobObject(wt.HANDLE(job),wt.HANDLE(-1)):
+            raise ct.WinError(ct.get_last_error())
+    if limits and os.name=="posix":
+        import resource
+        cpu=limits["cpu_seconds"]
+        resource.setrlimit(resource.RLIMIT_CPU,(cpu,cpu))
+        mem=limits["memory_mb"]*1024**2
+        resource.setrlimit(resource.RLIMIT_AS,(mem,mem))
+    raw = Path(msg["path"]).read_bytes()
+    require(digest(raw) == msg["sha256"])
+    with tempfile.TemporaryDirectory(dir=msg["storage"]) as tmp:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            for f in archive.namelist():
+                if f.startswith("resources/") or f == "task.py":
+                    archive.extract(f, tmp)
+        resources = Path(tmp)/"resources"
+        sys.path.insert(0, str(resources))
+        for d in [Path(sys.executable).resolve().parents[1]/"site-packages", ROOT/"runtime"/"site-packages"]:
+            if d.is_dir():
+                sys.path.append(str(d))
+        msg["resources"] = str(resources)
+        original = sys.stdout
+        sys.stdout = sys.stderr
+        try:
+            result = runpy.run_path(str(Path(tmp)/"task.py"))["run"](msg)
+        except Exception as exc:
+            result = {"error": type(exc).__name__ + (" "+str(exc.name) if isinstance(exc, ImportError) else "")}
+        out = encode(result or {})
+        require(len(out) < 48000)
+        original.buffer.write(out)
+
+
+class PluginJobs:
+    def refresh_media(self):
+        selected={uid for n in self.image_subs() for uid in self.config[n]["accounts"]}
+        for uid in (selected | self.media_users) & set(getattr(self.p,"anchor_entries",{})):
+            try:
+                from . import anchor
+                get=lambda k:self.p._acc_get_for(uid,k,"")
+                if uid in selected:
+                    cfg=anchor.read_config(uid)
+                    if not cfg or str(get("group_b")) in (cfg.get("imageGroups") or []):
+                        continue
+                anchor.refresh_groups(uid,str(get("group_a")),str(get("group_b")),str(get("game_bot_qq")),
+                    bool(uid in selected or get("forward_rare_catch_images")),self.p._get("custom_sentence_map",""))
+            except Exception as exc:
+                self.note("core","刷新图片范围失败 "+type(exc).__name__)
+        self.media_users=selected
+
+    def init_jobs(self):
+        self.media_users=set()
+        self.next_media_check=0
+        self.inflight=set()
+        self.outgoing=set()
+        self.runners = {}
+        self.queues = {}
+        self.cards = {}
+        self.media_seen = {}
+        self.pictures = set()
+        self.media_slots = asyncio.Semaphore(2)
+        self.job_slots = asyncio.Semaphore(1)
+
+    def options(self, name, uid):
+        row = self.config[name]
+        values = {k: v["default"] for k,v in self.entries[name]["schema"].items()}
+        values.update(row["settings"])
+        values.update(row["overrides"].get(uid, {}))
+        return values
+
+    def profiles(self, name):
+        result = {}
+        for uid in self.config[name]["accounts"]:
+            if self.active(name, uid):
+                s = self.p._accounts.get(uid, {})
+                result[uid] = dict(nickname=str(s.get("nickname") or "")[:100],
+                    cards={g:str((s.get("group_cards") or {}).get(g,""))[:100] for g in self.groups(uid) if self.permitted(name,uid,g)},
+                    settings=self.options(name,uid))
+        return result
+
+    def groups(self, uid):
+        return {str(self.p._acc_get_for(uid,k,"") or "") for k in ("group_a","group_b")} - {""}
+
+    def live(self, name, generation):
+        return (generation == self.generation and self.started and name in self.entries
+                and self.config[name]["enabled"] and any(name in v for v in self.subs.values()))
+
+    def image_subs(self):
+        return set(self.subs.get("on_image",()))|set(self.subs.get("on_ocr",()))
+
+    def capture(self, event):
+        if not self.started or not self.p.enabled or self.p.dry_run or len(self.pictures) >= 32:
+            return
+        from .components import Image, At
+        uid, group, sender = map(str, (event.get_self_id(),event.get_group_id(),event.get_sender_id()))
+        if group not in self.groups(uid) or sender != str(self.p._acc_get_for(uid,"game_bot_qq","")):
+            return
+        parts = event.get_messages()
+        targets = {str(c.qq) for c in parts if isinstance(c, At)}
+        ts = self.p._rare_time(event) or time.time()
+        for part in [c for c in parts if isinstance(c,Image)][:8]:
+            for name in self.image_subs():
+                if not self.active(name,uid) or not self.permitted(name,uid,group):
+                    continue
+                candidates = [a for a in self.config[name]["accounts"] if self.active(name,a)
+                    and (not targets or a in targets) and self.permitted(name,a,group)
+                    and str(self.p._acc_get_for(a,"game_bot_qq","")) == sender]
+                if not candidates or len(self.pictures)>=32:
+                    continue
+                source=part.path or part.url or part.file or ""
+                ident=(name,group,source,tuple(sorted(candidates)))
+                if ident in self.inflight:
+                    continue
+                self.inflight.add(ident)
+                task = asyncio.create_task(self.fetch_image(name,self.generation,part,group,ts,candidates))
+                task.add_done_callback(lambda _,key=ident:self.inflight.discard(key))
+                self.pictures.add(task)
+                task.add_done_callback(self.pictures.discard)
+
+    async def fetch_image(self,name,generation,part,group,ts,candidates):
+        try:
+            async with self.media_slots:
+                for attempt in range(2):
+                    try:
+                        raw = await asyncio.wait_for(self.p._image_bytes(part),16)
+                        if raw:
+                            break
+                    except (OSError,asyncio.TimeoutError):
+                        raw = None
+                require(raw and len(raw)<=8*1024*1024)
+                sha = await asyncio.to_thread(digest, raw)
+            if not self.live(name,generation):
+                return
+            key = (name,group,sha,tuple(sorted(candidates)))
+            now = time.monotonic()
+            if now-self.media_seen.get(key,-1e9)<300:
+                return
+            if len(self.media_seen)>=512:
+                self.media_seen.pop(next(iter(self.media_seen)))
+            self.media_seen[key]=now
+            data = dict(group=group,sha256=sha,timestamp=ts,targets=candidates)
+            if name in self.subs.get("on_image",()):
+                await self.dispatch("on_image",candidates[0],data,only=name,media=raw)
+            if name in self.subs.get("on_ocr",()) and self.live(name,generation):
+                from . import ocr
+                with tempfile.TemporaryDirectory() as tmp:
+                    path=Path(tmp)/"source.png"
+                    await asyncio.to_thread(path.write_bytes,raw)
+                    text,boxes=await asyncio.wait_for(ocr.recognize(path),45)
+                    if self.live(name,generation):
+                        await self.dispatch("on_ocr",candidates[0],dict(data,text=text[:6000],boxes=boxes[:150]),only=name)
+        except Exception as exc:
+            self.note(name,"图片读取失败 "+type(exc).__name__)
+
+    async def stop_jobs(self):
+        tasks = list(self.runners.values()) + list(self.pictures) + list(self.outgoing)
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+        self.outgoing.clear()
+        self.runners.clear()
+        self.queues.clear()
+        self.media_seen.clear()
+        self.inflight.clear()
+
+    def enqueue(self,name,event,uid,payload,job,media):
+        m=self.entries[name]
+        require(m["api_version"]>=2 and "background_task" in m["permissions"])
+        require(isinstance(job,dict) and len(encode(job))<=4096)
+        queue=self.queues.setdefault(name,deque())
+        if len(queue)>=m.get("limits",{}).get("queue",32) or sum(len(x[-1] or b"") for x in queue)+len(media or b"")>24*1024*1024:
+            self.note(name,"后台队列已满，任务未接收")
+            return False
+        if event=="on_timer" and any(x[:2]==(event,uid) for x in queue):
+            return True
+        queue.append((event,uid,payload,job,media))
+        if name not in self.runners or self.runners[name].done():
+            self.runners[name]=asyncio.create_task(self.run_queue(name,self.generation))
+        return True
+
+    def job_error(self,name,uid,event,reason):
+        self.note(name,"后台任务失败 "+reason)
+        if "panel" in self.entries[name]["permissions"]:
+            self.cards[name]="任务失败 · "+reason
+        self.emit("on_task_error",uid,name,source=event,error=reason)
+
+    async def run_queue(self,name,generation):
+        queue=self.queues[name]
+        while queue and self.live(name,generation):
+            # Let images already downloading at query time enter this queue first.
+            if queue[0][0] in ("on_command","on_panel","on_timer") and self.pictures:
+                await asyncio.wait(list(self.pictures),timeout=8)
+                ready=[x for x in queue if x[0]=="on_image"]
+                rest=[x for x in queue if x[0]!="on_image"]
+                queue.clear()
+                queue.extend(ready+rest)
+            event,uid,data,job,media=queue.popleft()
+            try:
+                if not self.active(name,uid):
+                    continue
+                row=self.config[name]
+                perms=self.entries[name]["permissions"]
+                home=(self.data/name/"files").resolve()
+                msg=dict(path=str(self.path(row)),sha256=row["sha256"],storage=str(home),
+                    uid=uid,event=event,data=data,job=job,settings=self.options(name,uid),
+                    platform=self.platform,time=time.time())
+                if "read_profile" in perms:
+                    msg["profiles"]=self.profiles(name)
+                msg["limits"]=self.entries[name].get("limits",{})
+                async with self.job_slots:
+                    answer=await self.child(home,msg,media)
+                if not self.live(name,generation):
+                    return
+                if "error" in answer:
+                    self.job_error(name,uid,event,str(answer["error"])[:100])
+                    continue
+                if answer.get("log"):
+                    self.note(name,answer["log"])
+                if "panel" in perms and "panel" in answer:
+                    self.cards[name]=str(answer["panel"])[:1000]
+                deliveries=answer.get("deliver",[])
+                if deliveries:
+                    require(isinstance(deliveries,list) and len(deliveries)<=64 and len(self.outgoing)<16,
+                            "发送队列已满")
+                    t=asyncio.create_task(self.send_results(name,generation,msg,deliveries))
+                    self.outgoing.add(t)
+                    t.add_done_callback(self.outgoing.discard)
+                if name in self.subs.get("on_task_done",()):
+                    self.emit("on_task_done",uid,name,result=answer.get("result"),source=event)
+            except Exception as exc:
+                self.job_error(name,uid,event,type(exc).__name__)
+
+    async def child(self,home,msg,media):
+        home.mkdir(exist_ok=True,parents=True)
+        limits=msg.get("limits",{})
+        if limits:
+            size=await asyncio.to_thread(lambda:sum(p.stat().st_size for p in home.rglob("*") if p.is_file()))
+            require(size<limits["disk_mb"]*1024**2,"插件空间已满")
+        with tempfile.TemporaryDirectory(dir=home) as tmp:
+            if media:
+                image=Path(tmp)/"image.bin"
+                await asyncio.to_thread(image.write_bytes,media)
+                msg["image"]=str(image)
+            proc=await asyncio.create_subprocess_exec(sys.executable,"-I","-B",str(Path(__file__).resolve()),"--job",
+                cwd=tmp,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,
+                creationflags=getattr(__import__("subprocess"),"CREATE_NO_WINDOW",0))
+            try:
+                out,_=await asyncio.wait_for(proc.communicate(encode(msg)+b"\n"),limits.get("seconds",120))
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            require(proc.returncode==0 and len(out)<48000)
+            ans=json.loads(out)
+            require(isinstance(ans,dict))
+            return ans
+
+    def output_path(self,name,file):
+        require(isinstance(file,str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,100}\.png",file))
+        root=self.data/name/"files"/"reports"
+        path=root/file
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size<=8*1024*1024)
+        return path
+
+    async def send_results(self,name,generation,msg,deliveries):
+        for item in deliveries:
+            try:
+                await self.deliver(name,generation,msg,item)
+            except Exception as exc:
+                self.note(name,"发送结果被拒绝或失败 "+type(exc).__name__)
+
+    async def deliver(self,name,generation,msg,item):
+        p=self.p
+        uid=msg["uid"]
+        perms=self.entries[name]["permissions"]
+        if not self.live(name,generation) or self.config[name]["mode"]=="observe":
+            return
+        private=item.get("to")=="admins"
+        group=msg["data"].get("group","")
+        if private:
+            require("send_private" in perms and msg["event"] in ("on_timer","on_panel","on_command","on_schedule"))
+            uid=uid or str(item["uid"])
+        elif item.get("to")=="group":
+            require("send_group" in perms and msg["event"] in ("on_panel","on_timer","on_schedule","on_trigger","on_command"))
+            uid=uid or str(item["uid"])
+            group=str(item.get("group",group))
+            require(group and self.permitted(name,uid,group))
+        else:
+            require(item.get("to")=="reply" and msg["event"]=="on_command" and "reply" in perms
+                    and group in self.groups(uid))
+        require(self.active(name,uid) and uid)
+        if item.get("forward"):
+            require(not private and "send_forward" in perms)
+            lines=strings(item["forward"])
+            require(0<len(lines)<=10)
+            content=[dict(type="node",data=dict(name="插件",uin=uid,content=[dict(type="text",data=dict(text=x))])) for x in lines]
+        elif "image" in item:
+            require("send_image" in perms)
+            raw=await asyncio.to_thread(self.output_path(name,item["image"]).read_bytes)
+            require(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+            content=[{"type":"image","data":{"file":"base64://"+base64.b64encode(raw).decode()}}]
+        else:
+            text=item["text"]
+            require(isinstance(text,str) and 0<len(text.strip())<=500)
+            content=[{"type":"text","data":{"text":text}}]
+        if item.get("quote"):
+            require(not item.get("forward"))
+            require(not private and msg["event"]=="on_command" and group==msg["data"].get("group")
+                    and msg["data"].get("message_id"))
+            content.insert(0,dict(type="reply",data=dict(id=msg["data"]["message_id"])))
+        mark=p._UIN.set(uid)
+        try:
+            recipients=sorted(p._global_admin_ids() | p._admin_qq_for(uid)) if private else [group]
+            if not recipients:
+                self.note(name,"未配置管理员，跳过推送")
+            for dest in recipients:
+                for attempt in range(300):
+                    if not self.live(name,generation) or p.dry_run or not p.enabled or not self.active(name,uid):
+                        return
+                    if private and dest not in p._global_admin_ids() | p._admin_qq_for(uid):
+                        break
+                    if not private and dest not in self.groups(uid):
+                        break
+                    if uid not in p._receipts and not p._pending_charm() and (private or p._profit_ready(group)):
+                        hub=p.hubs.get(uid)
+                        if private:
+                            ok=hub and await hub.send_private_msg(dest,content,self_id=uid)
+                        else:
+                            ok=hub and await p._plugin_send_group(uid,dest,content,
+                                lambda:self.live(name,generation) and self.active(name,uid) and dest in self.groups(uid))
+                        self.note(name,"消息已提交" if ok else "消息发送失败")
+                        self.emit("on_delivery",uid,name,source=msg["event"],to=item["to"],
+                                  status="submitted" if ok else "failed")
+                        await asyncio.sleep(1)
+                        break
+                    await asyncio.sleep(1)
+                else:
+                    self.note(name,"等待发送超时")
+                    self.emit("on_delivery",uid,name,source=msg["event"],to=item["to"],status="timeout")
+        finally:
+            p._UIN.reset(mark)
+
+
+
+
 if __name__ == "__main__":
-    worker()
+    background_main() if "--job" in sys.argv else worker()
     sys.exit(0)
 
 
-class Plugins:
+class Plugins(PluginAPI3,PluginJobs):
     def __init__(self, owner, root=ROOT):
+        self.init_v3()
+        self.init_jobs()
         self.p = owner
         self.root = root / "plugins"
         self.data = root / "plugin-data"
@@ -263,7 +917,13 @@ class Plugins:
         require(all(a.isascii() and a.isdigit() for a in accounts))
         if editing:
             require(set(accounts) <= set(self.p._all_uins()), "请选择当前控制台账号")
+        groups=row.get("groups",{})
+        require(isinstance(groups,dict) and set(groups)<=set(accounts))
+        for a,vals in groups.items():
+            require(all(g.isdecimal() for g in strings(vals)))
+            if editing:require(set(vals)<=self.groups(a),"群不在账号当前范围内")
         if row["enabled"]:
+            require(not m.get("missing_modules"),"运行环境缺少依赖")
             require(m["trusted"], "未签名插件需要在设备上核准 SHA-256")
             require(accounts or m["scope"] == "global", "请先选择生效账号")
         require(isinstance(row["overrides"], dict) and set(row["overrides"]) <= set(accounts))
@@ -284,6 +944,7 @@ class Plugins:
                                for d,v in self.entries[k]["min_versions"].items())):
                     active.discard(k)
         self.subs = {}
+        self.needs_messages=any("read_history" in self.entries[k]["permissions"] for k in active)
         for k in sorted(active, key=lambda i: (-self.config[i]["priority"], self.config[i]["order"], i)):
             for evt in self.entries[k]["events"]:
                 self.subs.setdefault(evt, []).append(k)
@@ -299,6 +960,12 @@ class Plugins:
             await proc.wait()
 
     async def rpc(self, msg):
+        n=msg.get("instance",[""])[0]
+        if n and self.entries[n]["api_version"]==3:
+            proc=self.independent.get(n)
+            if proc is None or proc.returncode is not None:
+                proc=self.independent[n]=await self.new_worker()
+            return await self.exchange(proc,msg)
         if not self.proc or self.proc.returncode is not None:
             self.proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()),
@@ -314,7 +981,7 @@ class Plugins:
             return uid in self.config[name]["accounts"] and uid in self.p._all_uins()
         return self.entries[name]["scope"] != "account"
 
-    async def invoke(self, name, event, uid, payload, limit):
+    async def invoke(self, name, event, uid, payload, limit, media=None):
         row, m = self.config[name], self.entries[name]
         perms = m["permissions"]
         scope = m["scope"]
@@ -325,6 +992,11 @@ class Plugins:
         settings.update(row["overrides"].get(uid, {}))
         ctx = dict(event=event, uid=uid, settings=settings, state=state.get(key, {}),
                    data=payload, mode=row["mode"], time=time.time(), account={})
+        if m["api_version"]==3:self.context_v3(name,ctx)
+        if "read_profile" in perms:
+            ctx["profiles"]=self.profiles(name)
+        if event=="on_command" and m["api_version"]==1:
+            ctx["data"]={k:v for k,v in payload.items() if k not in ("group","message_id")}
         if not uid and event == "on_timer" and "read_stats" in perms:
             from .daily_stats import get_daily_stats
             stats_book = get_daily_stats()
@@ -355,8 +1027,8 @@ class Plugins:
             require(isinstance(result, dict))
             action = result.get("action", "PASS")
             require(action in ("PASS","MODIFY","HANDLED","BLOCK","DEFER"), "返回值无效")
-            if action == "MODIFY" or (action == "HANDLED" and event in ("before_item_plan","before_offering")):
-                if event == "before_item_plan":
+            if action == "MODIFY" or (action == "HANDLED" and event in ("before_item_plan","before_bait_plan","before_offering")):
+                if event in ("before_item_plan","before_bait_plan"):
                     strings(result["items"], set(payload["items"]))
                 elif event == "before_offering":
                     require(re.fullmatch(r"[\w ]{1,40}", result["answer"]) and result["answer"].strip())
@@ -364,6 +1036,7 @@ class Plugins:
                     raise ValueError("此事件不支持修改")
             if event == "before_cast" and action != "PASS":
                 require(type(result.get("seconds",5)) is int and 1 <= result.get("seconds",5) <= 300)
+            if m["api_version"]==3:self.returned(name,uid,event,payload,result)
             require(isinstance(answer["state"], dict) and isinstance(answer["shared"], dict))
             next_state = dict(state)
             next_state[key] = answer["state"]
@@ -374,15 +1047,24 @@ class Plugins:
                 if m["storage"] == "persistent":
                     await asyncio.to_thread(save, self.data/name/"state.json", encode(dict(scope=scope, data=next_state)))
                 self.state[name] = next_state
+            if m["api_version"]>=2 and "job" in result and event not in ("on_stop","on_task_done","on_task_error","on_delivery"):
+                require(event not in (DECISIONS|{"before_bait_plan"}) or (event=="on_command" and "reply" in perms and row["mode"]!="observe"))
+                if not self.enqueue(name,event,uid,payload,result["job"],media):
+                    return {}
             stats["streak"] = 0
             if result.get("log"):
                 self.note(name, result["log"])
             return result
         except asyncio.CancelledError:
-            await self.kill()
+            if m["api_version"]==3:
+                await self.drop_worker(name)
+            else:
+                await self.kill()
             raise
         except Exception as e:
-            if not isinstance(e, (ValueError, KeyError, TypeError)) or isinstance(e, json.JSONDecodeError):
+            if m["api_version"]==3:
+                await self.drop_worker(name)
+            elif not isinstance(e, (ValueError, KeyError, TypeError)) or isinstance(e, json.JSONDecodeError):
                 await self.kill()
                 if self.started and self.subs:
                     job = asyncio.create_task(self.prepare())
@@ -394,6 +1076,9 @@ class Plugins:
             if stats["streak"] >= 5:
                 row["enabled"] = False
                 self.reindex()
+                for stale in list(self.independent):
+                    if not self.live(stale,self.generation):await self.drop_worker(stale)
+                self.refresh_media()
                 self.note(name, "连续异常 5 次，已停用")
                 await asyncio.to_thread(save, self.index, encode(self.config))
                 if not self.subs:
@@ -406,10 +1091,10 @@ class Plugins:
             stats["ms"] = round(1000*(time.monotonic()-started), 1)
 
 
-    async def dispatch(self, event, uid, payload=None, only=None):
+    async def dispatch(self, event, uid, payload=None, only=None, media=None):
         if event not in self.subs:
             return {}
-        decision = event in DECISIONS
+        decision = event in DECISIONS or event=="before_bait_plan"
         end = time.monotonic() + (.2 if decision else 2)
         generation = self.generation
         data = dict(payload or {})
@@ -427,15 +1112,25 @@ class Plugins:
                 if only and name != only or not self.active(name, uid):
                     continue
                 m, row = self.entries[name], self.config[name]
+                if uid and data.get("group") and not self.permitted(name,uid,data["group"]):
+                    continue
+                if uid and event in DECISIONS and not data.get("group") and self.config[name].get("groups",{}).get(uid) is not None:
+                    target=str(self.p._acc_get_for(uid,"group_b" if event=="before_cast" else "group_a",""))
+                    if not target or not self.permitted(name,uid,target):
+                        continue
                 if event == "on_command" and data["command"] not in m["commands"]:
                     continue
                 left = end - time.monotonic()
                 if left < .01:
                     break
-                response = await self.invoke(name, event, uid, data, min(.2 if decision else .6, left))
+                if event=="on_command" and m["api_version"]>=2 and (row["mode"]=="observe" or "reply" not in m["permissions"]):
+                    continue
+                response = await self.invoke(name, event, uid, data, min(.2 if decision else .6, left),media)
+                if event=="on_command" and m["api_version"]>=2 and "job" in response and not response.get("reply"):
+                    return {"name":name,"queued":True}
                 if not decision or row["mode"] == "observe" or not row["enabled"]:
                     continue
-                permission = {"before_cast":"control_cast", "before_item_plan":"use_item",
+                permission = {"before_cast":"control_cast", "before_item_plan":"use_item","before_bait_plan":"control_bait",
                               "before_item_use":"use_item", "before_discard":"control_discard",
                               "before_offering":"control_offering", "on_command":"reply"}[event]
                 if permission not in m["permissions"]:
@@ -448,7 +1143,7 @@ class Plugins:
                     if action == "HANDLED" and isinstance(reply, str) and 0 < len(reply.strip()) <= 500:
                         return {"reply":reply, "name":name}
                     continue
-                if row["mode"] != "takeover" and not (action == "MODIFY" and event in ("before_item_plan","before_offering")):
+                if row["mode"] != "takeover" and not (action == "MODIFY" and event in ("before_item_plan","before_bait_plan","before_offering")):
                     continue
                 if event == "before_cast" and action in ("DEFER", "BLOCK", "HANDLED"):
                     sec = response.get("seconds", 5)
@@ -456,7 +1151,7 @@ class Plugins:
                     return {"delay":sec,"name":name}
                 if event in ("before_discard","before_item_use") and action in ("BLOCK","HANDLED"):
                     return {"block":True, "name":name}
-                if event == "before_item_plan":
+                if event in ("before_item_plan","before_bait_plan"):
                     if action == "BLOCK":
                         return {"items":[]}
                     if action in ("MODIFY","HANDLED"):
@@ -499,21 +1194,35 @@ class Plugins:
     async def periodic(self):
         while self.subs:
             now = time.monotonic()
+            self.tick3(now)
+            if ("on_image" in self.subs or "on_ocr" in self.subs) and now>=self.next_media_check:
+                self.next_media_check=now+30
+                self.refresh_media()
             for name in self.subs.get("on_timer", ()):
                 if now >= self.timers.get(name, 0):
                     self.timers[name] = now + self.entries[name]["interval"]
                     for uid in self.lifecycle("on_timer", name):
                         self.emit("on_timer", uid, name)
-            if "on_online" in self.subs or "on_offline" in self.subs:
+            if "on_online" in self.subs or "on_offline" in self.subs or "on_reconnect" in self.subs:
                 for uid, hub in list(self.p.hubs.items()):
                     online = uid in getattr(hub, "_connections", {})
                     if self.online.get(uid) != online:
+                        if online and self.online.get(uid) is False:
+                            self.emit("on_reconnect",uid)
                         self.online[uid] = online
                         self.emit("on_online" if online else "on_offline", uid)
             await asyncio.sleep(2)
 
     async def warm(self):
-        if self.subs and not self.proc:
+        for n in {n for v in self.subs.values() for n in v}:
+            if self.entries[n]["api_version"]==3 and n not in self.independent:
+                try:
+                    proc=self.independent[n]=await self.new_worker()
+                    await asyncio.wait_for(self.exchange(proc,{"evict":""}),5)
+                except Exception:
+                    await self.drop_worker(n)
+                    self.note(n,"独立工作进程预热失败")
+        if any(self.entries[n]["api_version"]<3 for v in self.subs.values() for n in v) and not self.proc:
             try:
                 await asyncio.wait_for(self.rpc({"evict":""}), 5)
             except Exception as e:
@@ -527,18 +1236,20 @@ class Plugins:
     def start(self):
         self.started = True
         if self.subs:
+            self.refresh_media()
             job = asyncio.create_task(self.prepare())
             self.jobs.add(job)
             job.add_done_callback(self.jobs.discard)
         for name in self.subs.get("on_start", ()):
             for uid in self.lifecycle("on_start", name):
                 self.emit("on_start", uid, name)
-        if any(k in self.subs for k in ("on_online","on_offline","on_timer")):
+        if any(k in self.subs for k in ("on_online","on_offline","on_timer","on_image","on_trigger","on_ocr","on_schedule","on_state_change","on_receipt","on_reconnect")):
             self.timer = asyncio.create_task(self.periodic())
 
     async def close(self):
         self.started = False
-        if not (self.subs or self.proc or self.jobs or self.timer):
+        await self.stop_jobs()
+        if not (self.subs or self.proc or self.jobs or self.timer or self.independent):
             return
         self.generation += 1
         if self.timer:
@@ -559,6 +1270,10 @@ class Plugins:
             pass
         async with self.lock:
             await self.kill()
+        for n in list(self.independent):
+            await self.drop_worker(n)
+        self.history.clear()
+        self.waits.clear()
         self.timers.clear()
         self.online.clear()
         self.deferred.clear()
@@ -566,10 +1281,12 @@ class Plugins:
     def view(self):
         active = {n for names in self.subs.values() for n in names}
         return dict(accounts=[u for u in self.p._all_uins() if u.isdigit()],
-                    plugins=[dict(manifest=m, config=self.config[k], stats=self.stats.get(k, {}),
+                    groups={u:sorted(self.groups(u)) for u in self.p._all_uins() if u.isdigit()},
+                    plugins=[dict(manifest=m,widget=self.widgets.get(k,"") if k in active else "",previous=(self.root/(k+".previous")).is_file(),panel=self.cards.get(k,""), queued=len(self.queues.get(k,())),
+                                  busy=bool(k in self.runners and not self.runners[k].done()), config=self.config[k], stats=self.stats.get(k, {}),
                                   active=k in active, pending=k in self.pending_restart)
                              for k,m in self.entries.items()],
-                    logs=list(self.logs), worker=bool(self.proc and self.proc.returncode is None))
+                    logs=list(self.logs), worker=bool(self.independent or self.proc and self.proc.returncode is None))
 
     async def change(self, body):
         async with self.changes:
@@ -602,6 +1319,10 @@ class Plugins:
                     self.validate(m, row, False)
                 except (KeyError, TypeError, ValueError):
                     row.update(settings={}, overrides={})
+            if prev:
+                row["groups"]={a:gs for a,gs in prev.get("groups",{}).items() if a in row["accounts"]}
+                if old!=self.path(row) and old.is_file():
+                    await asyncio.to_thread(save,self.root/(name+".previous"),old.read_bytes())
             entries[name], config[name] = m, row
             await asyncio.to_thread(save, self.path(row), raw)
             if not m["hot_reload"]:
@@ -632,7 +1353,7 @@ class Plugins:
                 entries[name] = fresh
             elif action == "save":
                 options = body["config"]
-                require(set(options) <= {"enabled","priority","accounts","settings","overrides","mode"})
+                require(set(options) <= {"enabled","priority","accounts","settings","overrides","mode","groups"})
                 row.update(options)
                 if row["enabled"]:
                     require(body.get("confirm") == row["sha256"], "请确认授权")
@@ -651,7 +1372,7 @@ class Plugins:
                 require(version(entries[dep]["version"]) >= version(v), "请先升级依赖 "+dep+" 至 "+v)
             for other in active - {k}:
                 if set(config[k]["accounts"]) & set(config[other]["accounts"]):
-                    require(not set(meta["commands"]) & set(entries[other]["commands"]), "指令冲突 "+other)
+                    require(not (set(meta["commands"])|set(meta.get("aliases",{}))) & (set(entries[other]["commands"])|set(entries[other].get("aliases",{}))), "指令冲突 "+other)
             conflicts = set(meta["conflicts"]) & active
             require(not conflicts, "与已启用插件冲突 "+",".join(sorted(conflicts)))
         checked = set()
@@ -669,8 +1390,19 @@ class Plugins:
                     await self.dispatch("on_stop", uid, only=n)
         async with self.lock:
             self.generation += 1
+            await self.stop_jobs()
+            self.cards.pop(name,None)
+            self.history.clear()
+            self.waits.clear()
+            for n in changed:
+                self.widgets.pop(n,None)
+                await self.drop_worker(n)
+            if action=="remove":
+                (self.root/(name+".previous")).unlink(missing_ok=True)
             if action != "order":
                 self.deferred.clear()
+            for n in set(self.independent)-active:
+                await self.drop_worker(n)
             if self.proc and changed:
                 if not active:
                     await self.kill()
@@ -690,7 +1422,9 @@ class Plugins:
                 self.stats.pop(name, None)
                 if body.get("purge") is True:
                     try:
-                        (self.data/name/"state.json").unlink(missing_ok=True)
+                        import shutil
+                        if (self.data/name).is_dir():
+                            await asyncio.to_thread(shutil.rmtree,self.data/name)
                     except OSError:
                         self.note(name, "数据清理失败")
             if old and (name not in config or self.path(config[name]) != old):
@@ -701,12 +1435,13 @@ class Plugins:
             self.note(name or "core", action)
             self.reindex()
             if running:
+                self.refresh_media()
                 await self.warm()
                 for n in self.subs.get("on_start", ()):
                     if n in changed or n not in was:
                         for uid in self.lifecycle("on_start", n):
                             self.emit("on_start", uid, n)
-                periodic = any(k in self.subs for k in ("on_online","on_offline","on_timer"))
+                periodic = any(k in self.subs for k in ("on_online","on_offline","on_timer","on_image","on_trigger","on_ocr","on_schedule","on_state_change","on_receipt","on_reconnect"))
                 if not periodic and self.timer:
                     self.timer.cancel()
                     self.timer = None
@@ -720,6 +1455,16 @@ class Plugins:
         if not _check_token(self.p, request):
             raise web.HTTPForbidden()
         if request.method == "GET":
+            if "file" in request.query:
+                n=request.query.get("id")
+                if n not in self.entries or "panel" not in self.entries[n]["permissions"]:
+                    raise web.HTTPForbidden()
+                try:
+                    path=self.output_path(n,request.query["file"])
+                    return web.Response(body=await asyncio.to_thread(path.read_bytes),content_type="image/png",
+                                        headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
+                except (OSError,ValueError):
+                    raise web.HTTPNotFound()
             return web.json_response(self.view(), headers={"Cache-Control":"no-store"})
         origin = request.headers.get("Origin")
         if origin and origin != f"{request.scheme}://{request.host}":
@@ -727,8 +1472,25 @@ class Plugins:
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType()
         try:
-            data = await request.json()
+            buf=bytearray()
+            async for chunk in request.content.iter_chunked(65536):
+                require(len(buf)+len(chunk)<=BUNDLE*4//3+4096)
+                buf.extend(chunk)
+            data=json.loads(buf)
             require(isinstance(data, dict))
+            if data.get("action") in ("catalog","download","rollback","page","history","replay","widgets"):
+                return web.json_response(await self.extras(data))
+            if data.get("action") in ("panel","files"):
+                n=data["id"]
+                require(n in self.entries and "panel" in self.entries[n]["permissions"])
+                if data["action"]=="files":
+                    folder=self.data/n/"files"/"reports"
+                    files=await asyncio.to_thread(lambda: sorted(folder.glob("*.png"),key=lambda p:p.stat().st_mtime, reverse=True))
+                    return web.json_response({"files":[p.name for p in files[:40]]})
+                uid=str(data.get("uid",""))
+                require(uid and n in self.subs.get("on_panel",()) and self.active(n,uid))
+                await self.dispatch("on_panel",uid,{},only=n)
+                return web.json_response(self.view())
             return web.json_response(await self.change(data))
         except Exception as exc:
             text = str(exc)[:160] if type(exc) is ValueError else "插件包或配置无效，请检查格式、签名和权限"
@@ -766,6 +1528,7 @@ class PluginMixin:
             if len(p.seen) >= 256:
                 p.seen.pop(next(iter(p.seen)))
             p.seen[key] = now
+            p.record(uid,event,group,sender,mid,text)
             p.emit("on_message", uid, text=text, group=group, sender=sender)
             if (sender == self.game_bot and group == self.group_b and "on_catch" in p.subs
                     and self._all_mentioned(event) == [uid] and re.search(r"成功钓到|钓到了|本次收获", text)):
@@ -778,7 +1541,11 @@ class PluginMixin:
     async def _plugin_command(self, uid, event, group, raw):
         p = self.plugins
         parts = raw.split(maxsplit=1)
-        if not any(parts[0] in p.entries[n]["commands"] and p.active(n, uid)
+        if not parts:return False
+        for n in p.subs.get("on_command",()):
+            if p.active(n,uid) and p.permitted(n,uid,str(group)):
+                parts[0]=p.entries[n].get("aliases",{}).get(parts[0],parts[0])
+        if not any(parts[0] in p.entries[n]["commands"] and p.active(n, uid) and p.permitted(n,uid,str(group))
                    for n in p.subs.get("on_command", ())):
             return False
         if not self.enabled or self.dry_run or not self._console_allowed(event):
@@ -796,7 +1563,7 @@ class PluginMixin:
         p = self.plugins
         if generation != p.generation:
             return
-        result = await p.dispatch("on_command", uid, {"command":parts[0], "args":parts[1][:300] if len(parts)>1 else ""})
+        result = await p.dispatch("on_command", uid, {"command":parts[0], "args":parts[1][:300] if len(parts)>1 else "", "group":str(group), "message_id":str(event.message_obj.message_id or "")})
         if result.get("reply") and self.enabled and not self.dry_run and self._console_allowed(event):
             reply = " ".join(result["reply"].split()).replace("[", "［")
             end = time.monotonic()+300
