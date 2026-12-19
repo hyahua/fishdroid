@@ -28,6 +28,7 @@ from .rare_effects import RareEffectsMixin
 from .runtime_524 import RuntimeMixin
 
 from .plugins_530 import Plugins, PluginMixin
+from .plugin_install import InstallHooks
 
 VERSION = "6.1.0"
 
@@ -49,6 +50,10 @@ def _connect_guard():
 
 
 _guard_monitor, _sync_aliases = _connect_guard() or (None, None)
+
+
+class ConsolePlugins(InstallHooks, Plugins):
+    """Add explicit installation tasks to the console plugin manager."""
 
 
 class Main(PluginMixin, RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
@@ -78,7 +83,7 @@ class Main(PluginMixin, RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, State
         self._bite_sending: set[str] = set()
         self._web_runner = None
         self.cloud_updater = None
-        self.plugins = Plugins(self)
+        self.plugins = ConsolePlugins(self)
 
     # -------------------------------------------------- 账号清单
 

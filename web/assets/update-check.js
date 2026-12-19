@@ -1201,14 +1201,43 @@ body.lake-ui{flex-direction:column}
     input.onchange=async()=>{try{const f=input.files[0];if(f)await fn(f)}catch(e){alert(e.message)}};
     input.click();
   };
+  const usesPatch=m=>m.signed&&m.api_version===4&&m.install_patch===true&&m.permissions.includes("background_task");
+  const patchNotice=m=>usesPatch(m)?"\n本次安装将运行签名补丁，修改主程序文件。若有改动，控制台将在收竿后自动重启。插件仍需单独授权启用。":"";
+  async function installed(data,m){
+    if(!usesPatch(m)||!data.console_start){render(data);return}
+    let result;
+    try{
+      result=await api({action:"install_patch",id:m.id,confirm:m.sha256});
+    }catch(e){render(data);throw e}
+    render(result);
+    if(!result.restart_pending)return;
+    const banner=document.createElement("div");
+    banner.setAttribute("role","status");
+    banner.style.cssText="position:fixed;inset:12px 12px auto;z-index:2147483647;background:#173c35;color:#fff;padding:14px;border-radius:10px;text-align:center";
+    banner.textContent="补丁已安装，等待收竿并重启控制台。重启完成后本页将自动刷新。";
+    (document.querySelector("dialog[open]")||document.body).append(banner);
+    const until=Date.now()+660000;
+    while(Date.now()<until){
+      await new Promise(resolve=>setTimeout(resolve,1500));
+      try{
+        const current=await api();
+        if(current.console_start&&current.console_start!==result.console_start){
+          location.reload();return
+        }
+        if(!current.restart_pending){banner.remove();render(current);return}
+      }catch{/* 服务切换时连接会暂时断开。 */}
+    }
+    banner.remove();
+    alert("未确认控制台重启，请检查服务状态和插件日志。");
+  }
   async function install(f){
     if(f.size>12582912)throw Error("插件包最大 12 MiB，API 1 最大 384 KiB");
     const bytes=new Uint8Array(await f.arrayBuffer());
     let binary="";
     for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
     const zip=btoa(binary), {manifest:m,exists}=await api({action:"inspect",zip});
-    if(confirm(summary(m)+"\nSHA-256\n"+m.sha256+"\n"+(exists?"覆盖并停用当前插件？":"安装后默认停用，继续吗？")))
-      render(await api({action:"install",zip,confirm:m.sha256}));
+    if(confirm(summary(m)+patchNotice(m)+"\nSHA-256\n"+m.sha256+"\n"+(exists?"覆盖并停用当前插件？":"安装后默认停用，继续吗？")))
+      await installed(await api({action:"install",zip,confirm:m.sha256}),m);
   }
   function field(parent,label,spec,v,change){
     const wrap=el(parent,"label",label);
@@ -1304,8 +1333,8 @@ body.lake-ui{flex-direction:column}
       const {manifest:m}=await marketRequest({id,action},name);
       const old=data.plugins.find(x=>x.manifest.id===id);
       if(old?.manifest.sha256===m.sha256){alert("已安装相同版本");return}
-      if(confirm(summary(m)+"\n"+(old?"本地版本 "+old.manifest.version+"。覆盖后需重新授权。":"安装后默认停用。")+"\nSHA-256 "+m.sha256+"\n继续？"))
-        render(await marketRequest({id,action,confirm:m.sha256},"安装 "+m.name));
+      if(confirm(summary(m)+patchNotice(m)+"\n"+(old?"本地版本 "+old.manifest.version+"。覆盖后需重新授权。":"安装后默认停用。")+"\nSHA-256 "+m.sha256+"\n继续？"))
+        await installed(await marketRequest({id,action,confirm:m.sha256},"安装 "+m.name),m);
     }
     const controls=row(market);
     market.insertBefore(controls,versions);

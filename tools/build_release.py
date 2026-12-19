@@ -161,6 +161,7 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         "app/runtime_524.py",
         "app/receiver_527.py",
         "app/plugin_api4.py",
+        "app/plugin_install.py",
         "app/reel_words.py",
         "app/send_text.py",
         "app/snapshots.py",
