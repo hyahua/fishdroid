@@ -30,7 +30,7 @@ from .runtime_524 import RuntimeMixin
 from .plugins_530 import Plugins, PluginMixin
 from .plugin_install import InstallHooks
 
-VERSION = "6.1.0"
+VERSION = "6.1.1"
 
 
 def _connect_guard():
