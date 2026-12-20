@@ -44,6 +44,7 @@ class ItemsMixin:
         return (
             item_catalog.is_bait(item.get("id"))
             and self._item_mode(item.get("id")) == "bait"
+            and (self._item_extension() is None or self._item_allowed(item.get("id")))
         )
 
     def _can_discard(self, item: dict) -> bool:
@@ -1178,7 +1179,11 @@ class ItemsMixin:
             over = total - stamina_max
             if overflow_best is None or over < overflow_best[2]:
                 overflow_best = (item, gain, over)
-            if allow_overflow and total <= stamina_max + max_overflow:
+            permission = self._extension_overflow(item["id"])
+            if permission is not None:
+                if permission and not self._state.get("stamina_overflow_used"):
+                    overflow.append((item, gain, over))
+            elif allow_overflow and total <= stamina_max + max_overflow:
                 overflow.append((item, gain, over))
 
         def quality_key(item: dict, gain: int) -> tuple[int, int, int]:
@@ -1207,7 +1212,9 @@ class ItemsMixin:
             # 可观测性：因溢出规则/锁定被跳过且无其他候选，10 分钟节流打一条
             if time.time() - float(self._state.get("overflow_skip_ts") or 0) > 600:
                 self._state["overflow_skip_ts"] = time.time()
-                if not self.stamina_overflow_enable:
+                if self._extension_overflow(overflow_best[0]["id"]) is not None:
+                    reason = "本轮已溢出" if self._state.get("stamina_overflow_used") else "该药品未允许溢出"
+                elif not self.stamina_overflow_enable:
                     reason = "未开启溢出，按不溢出规则跳过"
                 elif self.stamina_overflow_max <= 0:
                     reason = "最大溢出点数为 0，按不溢出规则跳过"
@@ -1315,7 +1322,7 @@ class ItemsMixin:
             new_stamina = int(stamina) + gain
             self._log_event(
                 f"[体力药] 溢出使用：{int(stamina)}/{stamina_max} +{gain}"
-                f" -> {new_stamina}（超出 {overflow}，上限 {self.stamina_overflow_max}），"
+                f" -> {new_stamina}（超出 {overflow}），"
                 "锁定到下次体力不足"
             )
         else:
@@ -1408,6 +1415,10 @@ class ItemsMixin:
             if item_catalog.is_cleanse_effect(effect):
                 continue
 
+            if str(iid) == "48" and self._item_hook("twin_on"):
+                if self._item_hook("guiyuan_needed"):
+                    return True
+                continue
             info = parser.parse_effect(effect)
             kind = info.get("kind")
             cat_action = str((item.get("catalog") or {}).get("action") or "")
@@ -1714,6 +1725,10 @@ class ItemsMixin:
                 self._log_event(f"[决策] {name} 是解除/净化类，不自动使用")
                 continue
 
+            if str(item_id) == "48" and self._item_hook("twin_on"):
+                if self._item_hook("guiyuan_needed"):
+                    plans.append((item_id, "归元，下一竿追加双生"))
+                continue
             info = parser.parse_effect(effect)
             kind = info["kind"]
             cat_action = str((item.get("catalog") or {}).get("action") or "")
@@ -1895,6 +1910,7 @@ class ItemsMixin:
             effect_text = str((items.get(item_id) or {}).get("effect") or "")
             if (
                 item_catalog.action(item_id) == "cooldown"
+                and not (str(item_id) == "48" and self._item_hook("twin_on"))
                 and "2 小时" in effect_text
                 and ("前进" in effect_text or "跳过" in effect_text)
             ):
@@ -1922,7 +1938,7 @@ class ItemsMixin:
                 new_stamina = int(stamina) + stamina_gain
                 self._log_event(
                     f"[道具] 体力 {stamina} +{stamina_gain} -> {new_stamina}，"
-                    f"溢出 {overflow}（上限 {self.stamina_overflow_max}），"
+                    f"溢出 {overflow}，"
                     "锁定到下次体力不足"
                 )
             else:

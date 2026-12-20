@@ -271,13 +271,21 @@ class ItemPolicyStore:
                 if target.pop(key, None) is not None:
                     changed.append(key)
                 continue
+            if "better" in change:
+                host = getattr(self.plugin, "plugins", None)
+                if host and host.legacy_active("*" if scope == "default" else str(uin)):
+                    host.legacy.validate_rows({key: change})
+                    current = target.setdefault(key, {})
+                    if current.get("better") != change["better"]:
+                        current["better"] = change["better"]
+                        changed.append(key)
             if mode not in MODES:
                 continue
             mode = _valid_mode(iid, mode)
             row = target.get(key)
             if not isinstance(row, dict):
                 row = {}
-            if row.get("mode") != mode:
+            if row.get("mode") != mode and key not in changed:
                 changed.append(key)
             row["mode"] = mode
             order = change.get("order")
@@ -354,7 +362,7 @@ class ItemPolicyStore:
                         "mode": mode,
                         "source": source,
                         "hard_locked": cat != "charm" and item_catalog.is_hard_locked(iid),
-                        "inherited_mode": self.mode("*", iid) if cat == "charm" else None,
+                        "inherited_mode": self.mode("*", iid),
                         "manual_only": item_catalog.is_manual_only(iid),
                         "order": order,
                         "held": held,

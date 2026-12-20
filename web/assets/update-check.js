@@ -423,6 +423,8 @@
       const res=await fetch("/api/automation?days="+period.value,{method:body?"POST":"GET",cache:"no-store",headers:{"X-Token":token,"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
       if(!res.ok)throw Error((await res.text()).slice(0,150));
       const result=await res.json();if(requestId!==sequence)return;data=result;
+      const managed=data.managed_items||[];
+      rows.closest("details").hidden=target==="*"?managed.length>0:managed.includes(target);
       for(const select of [scope,user]){
         const prev=select.value; select.replaceChildren(new Option(select===scope?"全局默认":"全部账号",select===scope?"*":""));
         for(const id of Object.keys(data.accounts))select.add(new Option(id,id));
@@ -568,13 +570,13 @@
   const scopeTitle=document.createElement("h2");
   scope.hidden=true;scope.before(scopeTitle);
   const modeButton=document.createElement("button");
-  modeButton.type="button";modeButton.className="btn";modeButton.textContent="设置道具模式";
+  modeButton.type="button";modeButton.className="btn";modeButton.textContent="道具管理";
   modeButton.onclick=()=>{
     const token=new URLSearchParams(location.search).get("token")||localStorage.getItem("fishing.token")||"";
     window.ItemListUI?.open({token,uin:scope.value==="*"?(window.FD?.S?.uin||Object.keys(data.accounts)[0]||""):scope.value,scope:scope.value==="*"?"default":"account",
       toast:msg=>note.textContent=msg,onSaved:()=>window.FD?.refreshStatus()});
   };
-  rows.before(modeButton);
+  rows.closest("details").before(modeButton);
   // Use the preview result for the confirmation, even on older platform shells.
   const danger=one('[data-act="qq_media_cleanup"]');
   if(danger){
@@ -1202,7 +1204,7 @@ body.lake-ui{flex-direction:column}
     input.click();
   };
   const usesPatch=m=>m.signed&&m.api_version===4&&m.install_patch===true&&m.permissions.includes("background_task");
-  const patchNotice=m=>usesPatch(m)?"\n本次安装将运行签名补丁，修改主程序文件。若有改动，控制台将在收竿后自动重启。插件仍需单独授权启用。":"";
+  const patchNotice=m=>m.memory_binding?"\n本体已支持此插件。授权启用后刷新页面即可，无需重启。":usesPatch(m)?"\n本次安装将运行签名补丁，修改主程序文件。若有改动，控制台将在收竿后自动重启。插件仍需单独授权启用。":"";
   async function installed(data,m){
     if(!usesPatch(m)||!data.console_start){render(data);return}
     let result;
@@ -1376,12 +1378,13 @@ body.lake-ui{flex-direction:column}
       const next=ids.slice();next.splice(j,0,...next.splice(i,1));
       render(await api({action:"order",ids:next}));
     }
-    list.forEach(({manifest:m,config,stats,active,pending,panel,queued,busy,previous},i)=>{
+    list.forEach(({manifest:m,config,stats,active,pending,panel,queued,busy,previous,item_status},i)=>{
       const id=m.id, card=el(dlg,"details");card.dataset.plugin=id;
       const title=el(card,"summary",(active?"运行中":pending?"待重启":"已停用")+" · "+m.name+"  /  "+scopes[m.scope]+"  /  "+config.priority);
       title.draggable=true;title.ondragstart=()=>{drag=i};title.ondragover=e=>e.preventDefault();
       title.ondrop=e=>{e.preventDefault();move(drag,i).catch(e=>alert(e.message));drag=-1};
       el(card,"p",summary(m));
+      if(item_status)el(card,"p",item_status+(active&&m.memory_binding?" · 启停后刷新页面，进入道具管理查看设置":""));
       el(card,"small",id+" · 调用 "+(stats.calls||0)+" 次 · 异常 "+(stats.errors||0)+" 次 · 上次 "+(stats.ms||0)+" ms");
       if(previous)button(row(card),"查看并回滚上一版",()=>retrieve(id,"rollback"));
       if(active && m.permissions.includes("custom_page")){

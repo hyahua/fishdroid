@@ -6,6 +6,9 @@ import os
 import contextvars
 from typing import Any
 
+from .item_extensions import ItemBindings, ItemExtensionMixin, isolate_retired_imports
+isolate_retired_imports()
+
 from .config import ConfigMixin, JsonConfig
 from .console import ConsoleMixin
 from .commands import CommandMixin
@@ -32,7 +35,7 @@ from .plugin_install import InstallHooks
 from .auto_shop import ShopMixin
 from .fast_events import Hubs
 
-VERSION = "6.1.2"
+VERSION = "6.2.0"
 
 
 def _connect_guard():
@@ -54,11 +57,11 @@ def _connect_guard():
 _guard_monitor, _sync_aliases = _connect_guard() or (None, None)
 
 
-class ConsolePlugins(InstallHooks, Plugins):
+class ConsolePlugins(ItemBindings, InstallHooks, Plugins):
     """Add explicit installation tasks to the console plugin manager."""
 
 
-class Main(ShopMixin, PluginMixin, RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
+class Main(ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
              CastingMixin, StaminaMixin, RecordsMixin, MessagesMixin, ProfitMixin,
              LoopMixin, OfferingMixin, ConsoleMixin, CommandMixin):
     VERSION = VERSION
@@ -94,6 +97,8 @@ class Main(ShopMixin, PluginMixin, RuntimeMixin, CharmDiscardMixin, RareEffectsM
         if _sync_aliases and "custom_sentence_map" in changed:
             _sync_aliases(self._get("custom_sentence_map", ""))
         if changed and getattr(self, "plugins", None):
+            if set(changed) & {"group_a", "group_b", "accounts_json"} and self.plugins.item_status:
+                self.plugins.reindex()
             for uid in self._all_uins() if "on_config" in self.plugins.subs else ():
                 self.plugins.emit("on_config", uid)
         return changed
@@ -257,6 +262,7 @@ class Main(ShopMixin, PluginMixin, RuntimeMixin, CharmDiscardMixin, RareEffectsM
         for attempt in range(20):
             app = webui.build_app(self)
             self._bind_runtime(app)
+            self.plugins.bind_items_ui(app)
             # 5.23.7 的安装器保留平台原有的 item-list.js。由签名包提供新资源。
             from pathlib import Path
             asset = Path(__file__).resolve().parents[1] / "web/assets/item-list-5238.js"

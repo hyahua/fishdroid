@@ -640,6 +640,8 @@ class LoopMixin:
         # 注意：拾光/免消耗药次数用完后，不在这里自动启用下一件。
         # 一次体力不足只处理一件道具；下一次游戏明确提示体力不足再继续。
 
+        if self._item_hook("twin_wait"):
+            return
         # 6) 周期检查道具：buff 到期、灵视/业力可恢复时自动补
         if await self._maybe_decide_items():
             return
@@ -927,6 +929,8 @@ class LoopMixin:
                 return
         self._state["last_cast_kind"] = action or mode
         cast_ok = await self.cmd_cast(reason="auto.cast", action=action)
+        if cast_ok and self._item_hook("twin_wait"):
+            return
         if not cast_ok and not self.dry_run:
             if self._rare_cleanse_blocks_cast() or self._current_uin() in self._using or self._pause_reason():
                 return
@@ -946,6 +950,7 @@ class LoopMixin:
         ) + 1
         self._state["cast_pending"] = False
         self._state["paused_logged"] = False
+        self._item_hook("twin_counted")
         if harvest:
             self._state["phase"] = PHASE_COOLDOWN
             if action == "weave":
@@ -966,6 +971,7 @@ class LoopMixin:
                 ready_at = time.time() + cd
                 self._state["harvest_ready_until"] = ready_at
                 self._state["next_cast_at"] = ready_at
+                self._item_hook("twin_counted")
                 self._save_state()
                 self._log_event(f"[轮转] 丰收已抛出，{int(cd // 60)} 分钟 CD 后再抛")
             else:

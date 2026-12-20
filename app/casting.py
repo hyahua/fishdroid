@@ -273,7 +273,14 @@ class CastingMixin:
             cmd = cmd.replace("渎神", "").strip()
             if not cmd:
                 return False
-        ok = await self._send(self.group_b, cmd, with_at=False, reason="cast." + reason)
+        cmd, followup = self._item_hook("twin_before", cmd, act, reason, default=(cmd, None))
+        if not cmd:
+            return False
+        try:
+            ok = await self._send(self.group_b, cmd, with_at=False, reason="cast." + reason)
+        except BaseException:
+            self._item_hook("twin_sent", followup, False)
+            raise
         if ok:
             # 记下这一竿发在哪个群/什么时间：献祭提示偶尔只 @ 占位号（@227），
             # 采集层要靠「刚在哪个群抛过竿」反推是哪个本地号。
@@ -319,6 +326,7 @@ class CastingMixin:
             self._state["harvest_bag_pending"] = True
             self._state["harvest_bag_ts"] = now
             self._save_state()
+        self._item_hook("twin_sent", followup, ok)
         return ok
 
 

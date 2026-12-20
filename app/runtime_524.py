@@ -284,6 +284,9 @@ class RuntimeMixin:
         now = time.time()
         if now < usage.get("blocked_until", 0):
             return False
+        decision = self._extension_allowed(iid, usage, now)
+        if decision is not None:
+            return decision
         if rule is None:
             return True
         if rule.get("wave") and (s.get("rare_effect_layers") or 0) < rule["wave"]:
@@ -433,6 +436,9 @@ class RuntimeMixin:
                     or not parser.item_held_count(self._state.get("items"), 104)
                     or not self._item_allowed("104")):
                 return False
+            if reason == "item.bait" and self._item_extension() is not None:
+                if any(not self._item_allowed(key) for key in text.split()[1:]):
+                    return False
             if reason == "item.use":
                 iid = text.split()[-1]
                 if self.group_a != group_id or not self._item_allowed(iid):
@@ -506,6 +512,8 @@ class RuntimeMixin:
                 ok = False
             self._last_use_failed = not ok
             self._mark_usage(item_id, ok)
+            if ok and str(item_id) == "48" and not self.dry_run:
+                self._item_hook("arm_twin")
             if not ok:
                 self._log_event(f"[道具] {item_id} 未确认成功，保留库存并暂停重试 120 秒")
             return ok
@@ -624,6 +632,16 @@ class RuntimeMixin:
         plugins = getattr(self, "plugins", None)
         if plugins and (getattr(plugins,"needs_messages",False) or plugins.subs.keys() & {"on_message","on_catch","on_event","on_trigger","on_receipt"}):
             self._plugin_message(uid, event)
+        if "双生" in (event.message_str or "") and getattr(plugins, "legacy", None):
+            targets = self._all_mentioned(event)
+            if len(targets) == 1 and targets[0] in self._all_uins():
+                token = self._UIN.set(targets[0])
+                try:
+                    if self._item_hook("twin_reply", event, str(event.get_group_id()),
+                                       str(event.get_sender_id()), self._message_full_text(event) or event.message_str):
+                        return
+                finally:
+                    self._UIN.reset(token)
         if uid in self._receipts:
             token = self._UIN.set(uid)
             try:
@@ -833,6 +851,7 @@ class RuntimeMixin:
                          image_bytes=sum(len(f) for batches in self._rare_cache.values()
                                          for b in batches for f in b["files"]))
         return web.json_response(dict(discard_batch_max=self._get("item_discard_batch_max",20), defaults=DEFAULTS, accounts=current, totals=totals, resources=resources, reports=reports,
+                                      managed_items=[u for u in accounts if self.plugins.legacy_active(u)],
                                       catalog={str(i): row[0] for i, row in item_catalog.CATALOG.items()},
                                       rules={k:v for k,v in rules.items() if k in accounts or k=="*"},
                                       events=sorted(self._events, key=lambda e: e["ts"])), headers={"Cache-Control":"no-store"})
