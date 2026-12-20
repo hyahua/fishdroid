@@ -227,6 +227,9 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         pc["app/main.py"] = pc["app/main.py"].replace(marker, f"from .{versioned} import".encode())
     android = {"fish-new/" + n: pc[n] for n in sorted(shared)}
     suffix = version.replace(".", "_")
+    qr = ROOT / "platforms/windows/qr_compat.py"
+    compile(qr.read_bytes(), str(qr), "exec")
+    pc[f"app/qr_compat_{suffix}.py"] = qr.read_bytes()
     for platform, prefix, entries in (("windows", "", pc), ("android", "fish-new/", android)):
         for module, source in (
             ("guard_link", ROOT / "platforms/guard_link.py"),

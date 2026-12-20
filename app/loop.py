@@ -687,67 +687,14 @@ class LoopMixin:
                     "[道具] 免消耗生效，跳过体力门槛排期，恢复抛竿"
                 )
 
-        # 8) 编织模式保留内部体力/rest 节奏；其他模式**不再用本地估算拦抛竿**。
-        # 抛竿有随机事件，不能假设“每抛一竿必扣一次体力”；一直抛到游戏明确回
-        # “体力不足”，由 _handle_shortage 查记录/背包/用道具，用完继续抛。
+        # 倒转只在新一轮起抛时检查体力。重启沿用已保存的连续状态，
+        # 不用“最近抛过竿”推断已经达标，也不因此清空现有排期。
         cost = self._cast_cost(action)
-
-        # 免消耗药生效时也算本轮连续抛竿：免费次数用完不要立刻被起抛门槛卡住。
-        if free and self.fishing_mode() == "invert" and not self._state.get("invert_burst"):
-            self._state["invert_burst"] = True
-            self._state["invert_burst_started_ts"] = time.time()
-            self._save_state()
-            self._log_event(
-                "[倒转] 免消耗药生效，进入连续抛竿",
-                evt="cast.burst_start",
-                uin=str(self._UIN.get() or "-"),
-                reason="free_cast",
-            )
-
-        # 8.1) 仅倒转模式：起抛体力门槛。拾光/免消耗生效时不设门槛，
-        # 否则免费次数会被卡在 90 体力上。
-        # 先看排期：门槛已经排到未来时，不要每 5 秒重复算/刷日志。
-        ignore_gate = self.invert_ignore_stamina_gate
-        last_shortage = float(self._state.get("last_shortage_ts") or 0)
-        last_cast = float(self._state.get("last_cast_ts") or 0)
-        if ignore_gate and last_shortage and last_shortage >= last_cast:
-            # “体力不足”是本轮终止符：本次不足之后先按本地体力等，
-            # 不能因为账号开了“完全交给游戏”就立刻重复抛竿。
-            ignore_gate = False
-        # 重启/升级后承接上一轮连续抛竿：上次抛竿很近、之后没有体力不足，
-        # 说明只是进程重启，不是新的一轮。此时体力低于起抛门槛也应继续，
-        # 否则会把“从 60 抛到 0”的账号误判成要重新等 60。
-        if (
-            self.fishing_mode() == "invert"
-            and not self._state.get("invert_burst")
-            and not ignore_gate
-            and stamina_now is not None
-            and last_cast
-            and time.time() - last_cast <= 1800
-            and (not last_shortage or last_shortage < last_cast)
-        ):
-            self._state["invert_burst"] = True
-            self._state["invert_burst_started_ts"] = last_cast
-            self._state["next_cast_at"] = 0
-            self._save_state()
-            self._log_event(
-                f"[倒转] 承接上一轮连续抛竿（上次抛竿 {int(time.time() - last_cast)}s 前，"
-                f"当前体力 {int(stamina_now)}），继续抛到体力耗尽",
-                evt="cast.burst_resume",
-                uin=str(self._UIN.get() or "-"),
-                stamina=int(stamina_now),
-                last_cast_ts=last_cast,
-            )
-        if (
-            self.fishing_mode() == "invert"
-            and time.time() < float(self._state.get("next_cast_at") or 0)
-        ):
+        invert = self.fishing_mode() == "invert"
+        if invert and time.time() < float(self._state.get("next_cast_at") or 0):
             return
-        if (
-            self.fishing_mode() == "invert"
-            and not ignore_gate
-            and not free
-        ):
+        start_burst = invert and not self._state.get("invert_burst")
+        if start_burst and not free:
             gate = self.invert_min_cast_stamina
             cap = self._effective_stamina_max()
             if cap and int(cap) < cost:
@@ -767,8 +714,11 @@ class LoopMixin:
                 gate = min(gate, int(cap))
             # 起抛门槛可以配置为 0，但物理下限永远是“够一次抛竿消耗”。
             required = max(cost, gate)
-            burst = bool(self._state.get("invert_burst"))
-            if not burst and stamina_now is not None and int(stamina_now) < required:
+            if stamina_now is None and gate > 0:
+                # 启动时已有记录查询及失败重试。没有基线时不能判定达标。
+                self._gate_log_once("invert_gate_unknown_ts", "[倒转] 等待体力记录，暂不起抛")
+                return
+            if stamina_now is not None and int(stamina_now) < required:
                 need = required - int(stamina_now)
                 eta = self._state.get("eta_seconds")
                 regen = max(1, self.stamina_regen)
@@ -795,21 +745,6 @@ class LoopMixin:
                     burst=0,
                 )
                 return
-            if not burst and stamina_now is not None:
-                # 本次达到起抛体力：进入连续抛竿，中途不再看门槛，
-                # 直到体力耗尽/游戏提示不足；体力药和免消耗药可续上。
-                self._state["invert_burst"] = True
-                self._state["invert_burst_started_ts"] = time.time()
-                self._save_state()
-                self._log_event(
-                    f"[倒转] 起抛体力 {gate} 已达标（当前 {int(stamina_now)}），"
-                    f"进入连续抛竿直到体力耗尽",
-                    evt="cast.burst_start",
-                    uin=str(self._UIN.get() or "-"),
-                    stamina=int(stamina_now),
-                    gate=gate,
-                    cost=cost,
-                )
 
         if self.fishing_mode() == "weave":
             gate_cost = self.weave_gate_cost() if action == "weave" else cost
@@ -844,7 +779,7 @@ class LoopMixin:
             )
             return
         if not pending and stamina_now is None and self.fishing_mode() == "weave":
-            # 编织需要真实体力决定 rest；其他模式没基线也直接抛，游戏会回当前体力
+            # 编织需要真实体力决定 rest。
             last_ask = float(self._state.get("record_ask_ts") or 0)
             if time.time() - last_ask > 60:
                 self._state["record_ask_ts"] = time.time()
@@ -928,7 +863,11 @@ class LoopMixin:
             if await self._plugin_delay(action or mode):
                 return
         self._state["last_cast_kind"] = action or mode
+        # 发送失败、插件延期或游戏在发送途中回报体力不足时，不得提前进入连续状态。
+        shortage_before = self._state.get("last_shortage_ts")
         cast_ok = await self.cmd_cast(reason="auto.cast", action=action)
+        if mode == "invert" and self._state.get("last_shortage_ts") != shortage_before:
+            return
         if cast_ok and self._item_hook("twin_wait"):
             return
         if not cast_ok and not self.dry_run:
@@ -942,6 +881,19 @@ class LoopMixin:
             self._save_state()
             self._log_event("[抛竿] 发送明确失败，60s 后重试")
             return
+        if cast_ok and not self.dry_run:
+            if start_burst and mode == "invert" and (free or stamina_now is not None):
+                self._state["invert_burst"] = True
+                self._state["invert_burst_started_ts"] = time.time()
+                self._log_event(
+                    "[倒转] 免消耗药生效，进入连续抛竿" if free else
+                    f"[倒转] 起抛体力 {gate} 已达标（当前 {int(stamina_now)}），进入连续抛竿直到体力耗尽",
+                    evt="cast.burst_start", uin=self._current_uin(),
+                    reason="free_cast" if free else "stamina", stamina=stamina_now,
+                    gate=self.invert_min_cast_stamina, cost=cost,
+                )
+            elif mode != "invert":
+                self._state["invert_burst"] = False
         # 不在这里按“每竿成本”扣体力：抛竿有随机事件，真实体力以游戏回执为准。
         # 一直抛到游戏回“体力不足”，再由 _handle_shortage 查记录/背包/用道具。
         self._state["casts"] = self._state.get("casts", 0) + 1

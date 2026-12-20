@@ -56,7 +56,7 @@ def schema_defaults(schema_path: str | Path) -> dict[str, Any]:
     return {
         key: False if key in CLEANUP_OPT_IN else meta.get("default")
         for key, meta in schema.items()
-        if isinstance(meta, dict)
+        if isinstance(meta, dict) and key != "invert_ignore_stamina_gate"
     }
 
 
@@ -367,13 +367,9 @@ class ConfigMixin:
         except (TypeError, ValueError):
             return 0
 
-    @property
-    def invert_ignore_stamina_gate(self) -> bool:
-        """倒转模式完全交给游戏：忽略所有本地体力门槛，直到游戏回体力不足。"""
-        return bool(self._acc_get(
-            "invert_ignore_stamina_gate",
-            self._get("invert_ignore_stamina_gate", False),
-        ))
+    # 旧安装包保留的 stamina.py 和 config_api.py 仍会读取这个属性。
+    # 固定关闭绕过路径，旧配置中的全局值和账号覆盖都不再生效。
+    invert_ignore_stamina_gate = False
 
     @property
     def refresh_every_casts(self) -> int:

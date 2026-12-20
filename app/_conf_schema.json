@@ -67,22 +67,10 @@
     "description": "倒转起抛体力（0=仅要求够一次抛竿消耗）",
     "type": "int",
     "default": 0,
-    "hint": "仅倒转模式：体力达到该值才抛竿；填 0 时仍要求至少够一次 stamina_cost 消耗。免消耗药生效时不看这个门槛。",
+    "hint": "仅在每轮开始时检查。0 表示够一竿即可。开始后连续抛到体力不足，免消耗生效时可直接起抛。",
     "account_label": "倒转起抛体力（0=仅要求够消耗）",
     "account_widget": "int",
     "account_order": 12,
-    "account_modes": [
-      "invert"
-    ]
-  },
-  "invert_ignore_stamina_gate": {
-    "description": "倒转完全交给游戏（忽略本地体力门槛）",
-    "type": "bool",
-    "default": false,
-    "hint": "开启后不再按本地估算拦抛竿，一直抛到游戏明确提示体力不足；适合已经确认游戏会自己兜底的号。",
-    "account_label": "倒转完全交给游戏（忽略本地体力门槛）",
-    "account_widget": "bool",
-    "account_order": 13,
     "account_modes": [
       "invert"
     ]

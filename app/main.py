@@ -35,10 +35,14 @@ from .plugin_install import InstallHooks
 from .auto_shop import ShopMixin
 from .fast_events import Hubs
 
-VERSION = "6.2.0"
+VERSION = "6.2.1"
+
+
+_qr_middleware = _qr_console = None
 
 
 def _connect_guard():
+    global _qr_middleware, _qr_console
     # Older installers copy the existing adapter back over unversioned files.
     # Only signed cloud builds include these platform modules.
     from importlib import import_module
@@ -51,6 +55,12 @@ def _connect_guard():
     guard = import_module(f"{__package__}.process_guard_{suffix}")
     compat = import_module(f"{__package__}.command_filter_{suffix}")
     monitor = link.install(guard, compat)
+    qr_name = f"{__package__}.qr_compat_{suffix}"
+    if find_spec(qr_name) and find_spec(f"{__package__}.anchor"):
+        flow = import_module(qr_name)
+        _qr_middleware = flow.bind(import_module(f"{__package__}.anchor"), compat)
+        if _qr_middleware:
+            _qr_console = flow.console
     return (link.monitor if monitor else None), getattr(link, "sync_aliases", None)
 
 
@@ -247,10 +257,22 @@ class Main(ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, CharmDiscar
 
         # Older installers preserve platform-specific schemas.
         from .webui import config_api
+        # 旧版热更新安装器保留原有 schema、配置页面和体力调度模块。
+        retired = "invert_ignore_stamina_gate"
+        config_api.ACCOUNT_FIELD_META = [
+            field for field in config_api.ACCOUNT_FIELD_META if field["key"] != retired
+        ]
+        config_api.ACCOUNT_KEYS = tuple(k for k in config_api.ACCOUNT_KEYS if k != retired)
+        config_api.ACCOUNT_TYPES.pop(retired, None)
         original_schema = config_api._schema
         if not getattr(original_schema, "_wave_labels", False):
             def wave_schema():
                 schema = original_schema()
+                schema.pop(retired, None)
+                if "invert_min_cast_stamina" in schema:
+                    schema["invert_min_cast_stamina"]["hint"] = (
+                        "仅在每轮开始时检查。0 表示够一竿即可。开始后连续抛到体力不足，免消耗生效时可直接起抛。"
+                    )
                 for key, labels in {'auto_cleanse_giant_wave': {'description': '巨浪超过3层时自动使用104', 'account_label': '巨浪≥4 层时使用 104', 'hint': '账号级开关。背包或抛竿提示确认巨浪超过3层时，确认上次背包快照仍有104后，在下一次抛竿前尝试使用一次。'}, 'forward_rare_catch_images': {'description': '将红色效果窗口截图私聊给管理员', 'account_label': '巨浪≥4 层时通知管理员并发图', 'hint': '账号级开关。巨浪超过3层时，背包或抛竿提示确认后，将上次收竿至确认之间游戏机器人的图片和“出红啦出红啦”私聊给账号与全局管理员。首次达标和层数增加时各通知一次，净化成功后清零。'}}.items():
                     if key in schema:
                         schema[key].update(labels)
@@ -261,8 +283,23 @@ class Main(ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, CharmDiscar
         last_exc: Exception | None = None
         for attempt in range(20):
             app = webui.build_app(self)
+            if _qr_middleware:
+                app.middlewares.append(_qr_middleware)
             self._bind_runtime(app)
             self.plugins.bind_items_ui(app)
+
+            @web.middleware
+            async def current_settings(request, handler):
+                response = await handler(request)
+                if request.path == "/api/config" and request.method == "GET" and response.status == 200:
+                    import json
+                    data = json.loads(response.body)
+                    for row in data.get("accounts", []):
+                        row.pop(retired, None)
+                        row.get("overrides", {}).pop(retired, None)
+                    response.text = json.dumps(data, ensure_ascii=False)
+                return response
+            app.middlewares.append(current_settings)
             # 5.23.7 的安装器保留平台原有的 item-list.js。由签名包提供新资源。
             from pathlib import Path
             asset = Path(__file__).resolve().parents[1] / "web/assets/item-list-5238.js"
@@ -279,6 +316,8 @@ class Main(ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, CharmDiscar
                     js = asset.with_name("console-pc.js")
                     if js.is_file():
                         text = js.read_text("utf-8-sig")
+                        if _qr_console:
+                            text = _qr_console(text)
                         text = text.replace('"offering", "overview", "settings"].indexOf(view)',
                                             '"offering", "overview", "settings", "automation"].indexOf(view)')
                         text = text.replace('switchSettingsTab("defaults");',

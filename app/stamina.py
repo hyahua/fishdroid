@@ -538,7 +538,6 @@ class StaminaMixin:
             self.fishing_mode() == "invert"
             and respect_stamina
             and not self._state.get("invert_burst")
-            and not self.invert_ignore_stamina_gate
         ):
             cost = max(cost, self.invert_min_cast_stamina)
         if self.fishing_mode() == "weave" and self.weave_phase() in ("weave", "rest"):

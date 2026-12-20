@@ -221,7 +221,7 @@
   const all=(s,node)=>Array.from(node.querySelectorAll(s));
   const accountGroups=[
     ["基础信息与管理员","display_name enabled dry_run group_a group_b game_bot_qq admin_qq"],
-    ["钓鱼模式与体力","fishing_mode stamina_cost stamina_regen_seconds stamina_max invert_ignore_stamina_gate invert_min_cast_stamina custom_cast_command custom_trigger_stamina custom_cast_cost custom_interval_seconds custom_wait_bite rotate_record_every rotate_harvest_cd_minutes weave_stamina_cost weave_harvest_cd_minutes starhole_charm_rotate starhole_charm_invert starhole_return_stamina"],
+    ["钓鱼模式与体力","fishing_mode stamina_cost stamina_regen_seconds stamina_max invert_min_cast_stamina custom_cast_command custom_trigger_stamina custom_cast_cost custom_interval_seconds custom_wait_bite rotate_record_every rotate_harvest_cd_minutes weave_stamina_cost weave_harvest_cd_minutes starhole_charm_rotate starhole_charm_invert starhole_return_stamina"],
     ["收竿方式","reel_use_library reel_use_random"],
     ["自动渎神","blasphemy_enable blasphemy_threshold blasphemy_discount karma_cap"],
     ["出红处理 · 巨浪 ≥ 4 层","auto_cleanse_giant_wave forward_rare_catch_images"],
@@ -267,7 +267,7 @@
       (a,b)=>Number(a.checked)+2*Number(b.checked),(a,b,n)=>{a.checked=!!(n&1);b.checked=!!(n&2);});
     bindPair("stamina_overflow_enable","stamina_overflow_max","体力药最大溢出点数（0 禁止）",null,
       (a,b)=>a.checked?b.value:0,(a,b,n)=>{a.checked=n>0;b.value=n;});
-    for(const [toggle,dependent] of [["invert_ignore_stamina_gate","invert_min_cast_stamina"],["qq_media_cleanup_delete_nt_data","qq_media_cleanup_keep_hours qq_media_cleanup_pic qq_media_cleanup_emoji qq_media_cleanup_video qq_media_cleanup_ptt qq_media_cleanup_log"]]){
+    for(const [toggle,dependent] of [["qq_media_cleanup_delete_nt_data","qq_media_cleanup_keep_hours qq_media_cleanup_pic qq_media_cleanup_emoji qq_media_cleanup_video qq_media_cleanup_ptt qq_media_cleanup_log"]]){
       const el=get(toggle);if(!el)continue;
       const apply=()=>dependent.split(" ").forEach(key=>{if(fields.has(key))fields.get(key).hidden=el.checked;});
       el.addEventListener("change",apply);apply();

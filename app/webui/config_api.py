@@ -144,7 +144,6 @@ async def handle_config(request: web.Request) -> web.Response:
                     "admin_qq": str(plugin._acc_get("admin_qq", "") or ""),
                     "stamina_cost": plugin.stamina_cost,
                     "invert_min_cast_stamina": plugin.invert_min_cast_stamina,
-                    "invert_ignore_stamina_gate": plugin.invert_ignore_stamina_gate,
                     "refresh_every_casts": plugin.refresh_every_casts,
                     "stamina_regen_seconds": plugin.stamina_regen,
                     "stamina_max": plugin.stamina_max_setting,
