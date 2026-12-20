@@ -279,3 +279,11 @@ GET /api/plugins 读取 features 功能名映射、providers 可选策略数组�
 ## 6.1.0 自定义条件与插件结果共享
 
 在安装确认和已安装插件详情中查看 manifest 的可选字段。image_filter 显示群角色和窗口，custom_api 显示条件名。api_exports 显示输出名、接收插件列表和有效秒数。api_imports 显示依赖插件及结果键。字段缺失时隐藏对应说明，渲染时使用纯文本。运行时结果仅通过授权事件交付，不在控制台公开共享值。可在现有插件日志筛选和导出中查看图片订阅未命中、候选数、重复图片、读取异常、排队与耗时等记录。新增图片统计按插件和阶段限频，不包含图片路径或账号标识，插件自身输出的其他日志仍需妥善保管。
+
+## 6.2.2 私有组件更新
+
+适用于带本地协议适配器的 PC 与安卓。接口沿用控制台身份校验，单独使用 /api/update/private，不替换 /api/update/cloud。返回 404 时隐藏该功能。GET 返回 secure、current、state、detail、target、progress、rollback 和 previous。secure 为 false 时禁止收集凭据，提示用户切换到可信本机地址。所有版本和错误文案使用纯文本显示。
+
+POST 使用同源 JSON。检测传 action=check 和 token。等待 GET 返回 available 后展示 target.tag、target.size，再由用户确认。安装传 action=install、confirmed=true、digest=target.sha256 和同一授权令牌。回退传 action=rollback、confirmed=true 和 current，回退不需要访问令牌。控制台令牌仍走 X-Token。切勿把 GitHub 凭据放入 URL、日志、表单自动保存或浏览器存储。关闭、取消或发送安装请求时清空输入。
+
+每 0.5 至 2 秒轮询 GET。checking、downloading、verifying、waiting、installing 期间禁用重复操作。下载进度使用 progress.received 和 progress.total。installed 表示模板已切换，现有实例下一次重启时加载。current 表示无需更新，failed 时展示 detail。409 表示有其他更新任务或确认已失效。

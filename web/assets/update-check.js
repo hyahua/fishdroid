@@ -1643,3 +1643,98 @@ body.lake-ui{flex-direction:column}
   }
   nav.onclick=async e=>{e.preventDefault();try{render(await api());dlg.showModal();dlg.scrollTop=0}catch(err){alert(err.message)}};
 })();
+
+/* Separate, opt-in component updates. Never store or echo GitHub credentials. */
+(() => {
+  const base=document.querySelector('[data-fish-update]');
+  if(!base||document.querySelector('[data-private-update]'))return;
+  const open=document.createElement("button");
+  open.type="button";open.className="btn";open.dataset.privateUpdate="";open.textContent="锚更新";
+  const card=base.closest('.card');
+  if(card){
+    const row=document.createElement('div'), label=document.createElement('span');
+    row.className='li';label.textContent='私有协议组件';row.append(label,open);card.append(row);
+  }else{base.after(open);open.style.margin="8px";}
+  const sleep=n=>new Promise(resolve=>setTimeout(resolve,n));
+  async function api(body){
+    const key=new URLSearchParams(location.search).get("token")||localStorage.getItem("fishing.token")||"";
+    const r=await fetch("/api/update/private",{method:body?"POST":"GET",redirect:"error",cache:"no-store",
+      headers:{"Content-Type":"application/json","X-Token":key},body:body?JSON.stringify(body):undefined});
+    const data=await r.json().catch(()=>({}));
+    if(!r.ok)throw Error(data.error||(r.status===403?"请使用本机控制台或 HTTPS，并检查控制台登录状态。":"当前程序未提供私仓更新，请先升级主程序。"));
+    return data;
+  }
+  open.addEventListener("click",async()=>{
+    if(open.disabled)return;
+    open.disabled=true;
+    const dlg=document.createElement("dialog");
+    dlg.style.cssText="border:0;border-radius:16px;padding:22px;box-sizing:border-box;width:min(92vw,420px);max-height:90dvh;overflow:auto;background:#fff;color:#19314d;font:15px/1.55 system-ui;box-shadow:0 14px 80px #12293e40";
+    dlg.innerHTML='<strong style="font-size:20px">锚云更新</strong><p data-current></p><div data-auth hidden><label>GitHub 访问令牌<input type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="仅本次使用" style="display:block;width:100%;box-sizing:border-box;padding:10px;border:1px solid #aac2d3;border-radius:8px;margin:6px 0;font-size:16px"></label><small>需要 fishdroid-anchor 私仓访问权。建议使用仅该仓库 Contents 只读的细粒度令牌。关闭弹窗后需重新输入。</small></div><p role="status" style="white-space:pre-line"></p><progress style="width:100%;accent-color:#1464cb" hidden></progress><div data-buttons style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end"><button type="button">关闭</button><button type="button" hidden>回退</button><button type="button" hidden>授权并检测</button></div>';
+    const q=s=>dlg.querySelector(s),input=q('input'),auth=q('[data-auth]'),msg=q('[role=status]'),bar=q('progress');
+    const [close,undo,submit]=dlg.querySelectorAll('button');
+    for(const button of [close,undo,submit])button.style.cssText='padding:10px 14px;border:0;border-radius:9px;background:#ecf2f9;color:#173b61;font:inherit;cursor:pointer';
+    submit.style.background='#1464cb';submit.style.color='white';
+    document.body.append(dlg);dlg.showModal();
+    let secret='',state,confirming=false;
+    const dispose=()=>{forget();dlg.remove();open.disabled=false;};
+    const forget=()=>{secret='';input.value='';};
+    close.onclick=()=>{dlg.close();dispose();};
+    dlg.addEventListener('close',dispose,{once:true});
+    const labels={checking:"正在核验私仓版本…",downloading:"下载中",verifying:"正在验签并检查文件…",waiting:"等待收竿和道具回执…",installing:"正在切换组件…"};
+    function show(s){
+      state=s;
+      q('[data-current]').textContent="当前组件 · "+(s.current||"内置版");
+      const local=['127.0.0.1','localhost','[::1]'].includes(location.hostname);
+      if(!s.secure||(!local&&location.protocol!=="https:")){
+        msg.textContent="为保护令牌，请在本机打开控制台。远程连接请使用安全隧道转到本机端口。";return;
+      }
+      if(labels[s.state]){
+        const p=s.progress||{};
+        bar.hidden=false;bar.removeAttribute('value');
+        msg.textContent=labels[s.state];
+        if(s.state==="downloading"&&p.total){bar.max=p.total;bar.value=p.received||0;msg.textContent+=" "+Math.floor(100*bar.value/p.total)+"%";}
+        return;
+      }
+      bar.hidden=true;
+      confirming=!!(s.state==="available"&&secret&&s.target);
+      auth.hidden=confirming;submit.hidden=false;undo.hidden=!s.rollback||confirming;
+      submit.textContent=confirming?"确认下载并安装":"授权并检测";
+      msg.textContent=confirming?"发现 "+s.target.tag+"（"+Math.ceil(s.target.size/1024)+" KB）。\n收竿后切换，在线账号下次重启实例生效。":s.detail||"";
+    }
+    async function sync(body){
+      submit.hidden=auth.hidden=undo.hidden=true;
+      msg.textContent="正在连接…";
+      try{
+        let s=await api(body);
+        const end=Date.now()+840000;
+        while(dlg.open&&labels[s.state]){
+          show({...s,secure:true});
+          await sleep(s.state==="waiting"?1500:500);
+          if(Date.now()>end)throw Error("等待超时，请重新打开查看状态。");
+          s=await api();
+        }
+        if(!dlg.open)return;
+        if(s.state!=="available")forget();
+        show(s);
+      }catch(e){
+        forget();confirming=false;bar.hidden=true;msg.textContent=e.message;
+        if(state?.secure){auth.hidden=false;submit.hidden=false;submit.textContent="重新检测";}
+      }
+    }
+    submit.onclick=()=>{
+      if(confirming){
+        const body={action:"install",confirmed:true,digest:state.target.sha256,token:secret};
+        forget();confirming=false;sync(body);body.token='';return;
+      }
+      secret=input.value.trim();input.value='';
+      if(!/^[a-zA-Z0-9_]{20,255}$/.test(secret)){forget();msg.textContent="请填写有效的 GitHub 令牌。";return;}
+      sync({action:"check",token:secret});
+    };
+    undo.onclick=()=>{
+      if(confirm("回退到"+(state.previous||"内置版")+"？在线账号下次重启实例生效。")){
+        forget();sync({action:"rollback",confirmed:true,current:state.current});
+      }
+    };
+    sync();
+  });
+})();

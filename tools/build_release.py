@@ -216,7 +216,7 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         b"from .plugins_530 import", f"from .{module} import".encode()
     )
     # Older installers retain unversioned platform files, including previous manual patches.
-    for basename in ("auto_shop", "fast_events", "item_extensions"):
+    for basename in ("auto_shop", "fast_events", "item_extensions", "private_update"):
         versioned = basename + "_" + version.replace(".", "_")
         filename = f"app/{versioned}.py"
         pc[filename] = pc[f"app/{basename}.py"]

@@ -35,14 +35,15 @@ from .plugin_install import InstallHooks
 from .auto_shop import ShopMixin
 from .fast_events import Hubs
 
-VERSION = "6.2.1"
+VERSION = "6.2.2"
 
 
 _qr_middleware = _qr_console = None
+_component_channel = None
 
 
 def _connect_guard():
-    global _qr_middleware, _qr_console
+    global _qr_middleware, _qr_console, _component_channel
     # Older installers copy the existing adapter back over unversioned files.
     # Only signed cloud builds include these platform modules.
     from importlib import import_module
@@ -55,6 +56,12 @@ def _connect_guard():
     guard = import_module(f"{__package__}.process_guard_{suffix}")
     compat = import_module(f"{__package__}.command_filter_{suffix}")
     monitor = link.install(guard, compat)
+    if find_spec(f"{__package__}.anchor"):
+        from .private_update import Channel
+        adapter = import_module(f"{__package__}.anchor")
+        if hasattr(adapter, "ANCHOR_SRC"):
+            _component_channel = Channel(adapter, VERSION, adapter.ROOT,
+                                         "android" if os.getenv("FISH_CLOUD_ANDROID") else "pc")
     qr_name = f"{__package__}.qr_compat_{suffix}"
     if find_spec(qr_name) and find_spec(f"{__package__}.anchor"):
         flow = import_module(qr_name)
@@ -283,6 +290,9 @@ class Main(ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, CharmDiscar
         last_exc: Exception | None = None
         for attempt in range(20):
             app = webui.build_app(self)
+            if _component_channel:
+                app.router.add_get("/api/update/private", _component_channel.handle)
+                app.router.add_post("/api/update/private", _component_channel.handle)
             if _qr_middleware:
                 app.middlewares.append(_qr_middleware)
             self._bind_runtime(app)
