@@ -36,6 +36,8 @@ class ItemsMixin:
         return self._item_policy.source(self._current_uin(), item_id)
 
     def _can_auto_use(self, item: dict) -> bool:
+        if str(item.get("id")) == "20" and self._item_hook("wangji_on"):
+            return False
         if not item_catalog.is_bait(item.get("id")):
             return self._item_mode(item.get("id")) == "use" and self._item_allowed(item.get("id"))
         return False
@@ -794,6 +796,7 @@ class ItemsMixin:
                 self._state[key] = new
                 changed.append(f"{key}-{int(old - new)}s")
 
+        self._item_hook("wangji_reschedule", delta)
         points = int(delta // max(1, int(self.stamina_regen)))
         stamina = self._estimated_stamina()
         cap = self._effective_stamina_max()

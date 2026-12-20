@@ -20,7 +20,8 @@ LEGACY = "better_items"
 # even a new signed release alone must never confer in-process execution.
 REVIEWED = "4aeebacff7e00bf5b58488411e705830e37b1cac499466ac3c48df18ed444899"
 BOUNDS = dict(reserve=99999, wave=20, energy=99999, daily=99999, cooldown=86400, age=1440)
-CAPABILITIES = {"item_rules": 1, "item_context": 1}
+from .plugin_api4 import CAPABILITIES
+REVIEWED_PACKAGES = {REVIEWED,"b21e03314bd1c3e0c5e2bb25e4259cb2fc82c10b96e7010f8125b1ff260d5b83","897e6be71d4dbb44cae8f40416293958acbd6002f071f44b68d12011184f7f6b"}
 _VALIDATOR = contextvars.ContextVar("item_validator", default=None)
 MODES = {"", "invert", "rotate", "weave", "starhole", "custom"}
 
@@ -28,6 +29,12 @@ MODES = {"", "invert", "rotate", "weave", "starhole", "custom"}
 def isolate_retired_imports():
     # Older platform overlays can retain imports in messages, records and WebUI.
     # Never import a leftover executable helper, even if the ZIP was removed.
+    # Retired file-based hooks can still be referenced by retained platform modules.
+    old = ModuleType(__package__ + ".better_wangji")
+    old.WJ_CD = "better_wangji_cd"
+    old.wangji_on = old.wangji_plan = lambda *args: False
+    sys.modules[old.__name__] = old
+    setattr(sys.modules[__package__], "better_wangji", old)
     stub = ModuleType(__package__ + "." + LEGACY)
     stub.twin_reply = stub.twin_bag = lambda *args, **kwargs: False
     def enabled(p, uid=None):
@@ -105,7 +112,7 @@ def legacy_ui(z):
 
 def bind_legacy(host, m):
     raw = host.path(host.config[LEGACY]).read_bytes()
-    if (hashlib.sha256(raw).hexdigest() != REVIEWED or m["sha256"] != REVIEWED
+    if (hashlib.sha256(raw).hexdigest() != m["sha256"] or m["sha256"] not in REVIEWED_PACKAGES
             or not m["signed"] or not m["trusted"]):
         raise ValueError("插件签名或摘要不匹配")
     # Locate capabilities on the running mixins, including versioned cloud imports.
@@ -132,20 +139,12 @@ class ItemBindings:
     def inspect(self, raw):
         m = super().inspect(raw)
         m.pop("memory_binding", None)
-        if m["id"] == LEGACY and m["sha256"] == REVIEWED and m["signed"]:
+        if m["id"] == LEGACY and m["sha256"] in REVIEWED_PACKAGES and m["signed"]:
             # These labels are presentation metadata. Do not edit the signed ZIP.
             m["memory_binding"] = True
             m["install_patch"] = False
             m["schema"]["install_patch"]["label"] = "自动接入道具规则（无需改写文件）"
             m["schema"]["restore_patch"]["label"] = "暂停接管并恢复内置策略"
-        if "requires_capabilities" in m:
-            requested = m["requires_capabilities"]
-            if (not isinstance(requested, dict) or m["api_version"] != 4 or
-                    tuple(map(int, m.get("min_core_version", "0").split("."))) < (6,2,0)
-                    or "read_bag" not in m["permissions"]
-                    or any(k not in CAPABILITIES or type(v) is not int or not 1 <= v <= CAPABILITIES[k]
-                           for k, v in requested.items())):
-                raise ValueError("主程序未提供插件所需接口，已保留内置策略")
         if "item_rules" in m:
             resolve_rules(m, {k:v["default"] for k,v in m["schema"].items()})
         return m
@@ -230,7 +229,7 @@ class ItemBindings:
         result["capabilities"] = dict(CAPABILITIES)
         return result
 
-    async def invoke(self, name, event, uid, payload, limit, media=None):
+    async def invoke(self, name, event, uid, payload, limit, media=None, **kwargs):
         manifest = self.entries[name]
         if manifest.get("memory_binding"):
             if event == "on_start" or not self.legacy_active(uid):
@@ -255,7 +254,7 @@ class ItemBindings:
                 payload = dict(payload, item_context=snapshot)
             finally:
                 self.p._UIN.reset(token)
-        return await super().invoke(name, event, uid, payload, limit, media)
+        return await super().invoke(name, event, uid, payload, limit, media, **kwargs)
 
     def fail_items(self, uid, exc):
         name, _ = self.item_sources.pop(uid, ("", None))
@@ -311,6 +310,22 @@ class ItemBindings:
 
 
 class ItemExtensionMixin:
+    async def _handle_shortage(self, info):
+        if self._item_hook("wangji_on"):
+            self._state["better_wangji_cd"] = 0
+        return await super()._handle_shortage(info)
+
+    def _has_usable_stamina_items(self):
+        return super()._has_usable_stamina_items() or bool(
+            self._item_hook("wangji_on") and self._item_hook("wangji_available")
+            and self._item_hook("karma_ready"))
+
+    def _schedule_next_cast(self, rec, cast_now=False, action=None, respect_stamina=False):
+        result = super()._schedule_next_cast(rec, cast_now, action, respect_stamina)
+        if respect_stamina and not cast_now and not self._state.get("refresh_stage"):
+            self._item_hook("wangji_plan")
+        return result
+
     def _item_extension(self):
         host = getattr(self, "plugins", None)
         return host.item_source(self._current_uin()) if getattr(host, "item_sources", None) else None
@@ -319,7 +334,10 @@ class ItemExtensionMixin:
         extension = self._item_extension()
         if isinstance(extension, ModuleType):
             try:
-                return getattr(extension, method)(self, *args)
+                handler = getattr(extension, method, None)
+                if handler is None and method.startswith("wangji_"):
+                    return default
+                return handler(self, *args)
             except Exception as exc:
                 self.plugins.fail_items(self._current_uin(), exc)
         return default

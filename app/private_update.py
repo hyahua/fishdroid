@@ -20,7 +20,7 @@ from aiohttp import web
 
 from .cloud_update import GitHubRelease, atomic_json, read_json, verify_signature, version_tuple
 
-REPO = "hyahua/fishdroid-anchor"
+REPO = "hyahua/fishauto-protocol"
 API = f"https://api.github.com/repos/{REPO}/releases"
 LIMIT = 8 * 1024 * 1024
 MANIFEST = "component.json"
@@ -44,7 +44,7 @@ def local_or_secure(request):
 
 def _http(status):
     if status in (401, 403, 404):
-        raise Notice("未获得私仓访问权限或请求受限，请检查账号授权、令牌有效期和 Contents 读取权限。")
+        raise Notice("GitHub 请求受限或附件不可用，请稍后重试。")
     if status != 200:
         raise Notice("GitHub 暂时无法提供更新，请稍后重试。")
 
@@ -62,17 +62,16 @@ async def _read(response, limit, progress=None):
 
 
 class Releases:
-    def __init__(self, session, token):
+    def __init__(self, session):
         self.session = session
-        self.token = token
         self.assets = {}
 
     async def latest(self):
-        headers = {"Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json"}
+        headers = {"Accept": "application/vnd.github+json"}
         async with self.session.get(API + "/latest", headers=headers, allow_redirects=False) as resp:
             data = json.loads(await _read(resp, 1024 * 1024))
         if data.get("draft") or data.get("prerelease"):
-            raise Notice("私仓暂无正式更新。")
+            raise Notice("协议仓库暂无正式更新。")
         for asset in data["assets"]:
             name = asset["name"]
             if name in self.assets or type(asset["id"]) is not int or asset["id"] <= 0:
@@ -82,8 +81,8 @@ class Releases:
 
     async def asset(self, name, limit, progress=None):
         if name not in self.assets:
-            raise Notice("私仓版本缺少所需附件，请稍后再试。")
-        headers = {"Authorization": "Bearer " + self.token, "Accept": "application/octet-stream"}
+            raise Notice("协议仓库版本缺少所需附件，请稍后再试。")
+        headers = {"Accept": "application/octet-stream"}
         url = API + "/assets/" + str(self.assets[name])
         async with self.session.get(url, headers=headers, allow_redirects=False) as resp:
             if resp.status != 302:
@@ -96,10 +95,10 @@ class Releases:
             return await _read(resp, limit, progress)
 
 
-def spec_for(raw, signature, tag, platform, current):
+def spec_for(raw, signature, tag, platform, current, *, cached=False):
     verify_signature(raw, signature, android=platform == "android")
     data = json.loads(raw)
-    if (data["schema"] != 1 or data["repository"] != REPO or data["kind"] != "protocol"
+    if (data["schema"] != 1 or (data["repository"] != REPO and not (cached and tag == "protocol-v1" and data["repository"] == "hyahua/fishdroid-anchor")) or data["kind"] != "protocol"
             or data["tag"] != tag or not re.fullmatch(r"protocol-v[1-9]\d{0,8}", tag)):
         raise Notice("签名清单与发布版本不对应。")
     if version_tuple(current) < version_tuple(data["min_core"]):
@@ -164,7 +163,7 @@ class Channel:
     def restore(self, record):
         raw = base64.b64decode(record["manifest"], validate=True)
         sig = record["sig"].encode("ascii")
-        spec = spec_for(raw, sig, record["tag"], self.platform, self.version)
+        spec = spec_for(raw, sig, record["tag"], self.platform, self.version, cached=True)
         parent = self.home / spec["sha256"]
         archive = parent / "package.zip"
         if parent.is_symlink() or archive.is_symlink() or archive.stat().st_size != spec["size"]:
@@ -219,14 +218,14 @@ class Channel:
         self.record, self.active, self.offer = index, spec, None
 
     def status(self):
-        return dict(state=self.state, current=(self.active or {}).get("tag", ""),
+        return dict(public=True, state=self.state, current=(self.active or {}).get("tag", ""),
                     detail=self.detail, target=self.offer, progress=self.progress,
                     rollback=bool(self.active), previous=(self.record.get("previous") or {}).get("tag",""))
 
-    async def run(self, updater, action, token):
+    async def run(self, updater, action):
         async with updater.install_lock:
             try:
-                await self._run(updater, action, token)
+                await self._run(updater, action)
             except Notice as exc:
                 self.state, self.detail = "failed", str(exc)
             except Exception:
@@ -237,14 +236,14 @@ class Channel:
                 if self.state != "available":
                     self.offer = None
 
-    async def _run(self, updater, action, token):
+    async def _run(self, updater, action):
         if action == "rollback":
             record = self.record.get("previous")
             prepared = await asyncio.to_thread(self.restore, record) if record else (None, self.native)
         else:
             timeout = aiohttp.ClientTimeout(total=90, connect=15, sock_read=25)
             async with aiohttp.ClientSession(timeout=timeout, cookie_jar=aiohttp.DummyCookieJar()) as session:
-                client = Releases(session, token)
+                client = Releases(session)
                 tag = await client.latest()
                 raw = await client.asset(MANIFEST, 32768)
                 sig = await client.asset("component.sig", 1024)
@@ -264,7 +263,6 @@ class Channel:
                 self.progress = dict(received=0, total=spec["size"], attempt=1)
                 self.state = "downloading"
                 data = await client.asset(spec["name"], spec["size"], self.progress)
-                client.token = ""
             self.state = "verifying"
             record, prepared = await asyncio.to_thread(self.save, spec, raw, sig, data)
         self.state = "waiting"
@@ -285,7 +283,7 @@ class Channel:
             return web.json_response(dict(**self.status(), secure=local_or_secure(request)),
                                      headers={"Cache-Control": "no-store"})
         if (request.method != "POST" or request.content_type != "application/json"
-                or not local_or_secure(request) or request.headers.get("Origin") not in
+                or request.headers.get("Origin") not in
                 (None, f"{request.scheme}://{request.host}")):
             raise web.HTTPForbidden()
         try:
@@ -293,8 +291,7 @@ class Channel:
             action = body["action"]
             if action not in ("check", "install", "rollback"):
                 raise ValueError
-            token = body.get("token", "")
-            if action != "rollback" and (not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_]{20,255}", token)):
+            if "token" in body:
                 raise ValueError
         except (ValueError, TypeError, KeyError):
             raise web.HTTPBadRequest()
@@ -307,5 +304,5 @@ class Channel:
                 (action == "rollback" and (not self.active or body.get("current") != self.active["tag"])))):
             return web.json_response({"error":"版本已变化，请重新核对。"}, status=409)
         self.progress, self.detail, self.state = {}, "", "checking"
-        updater.task = asyncio.create_task(self.run(updater, action, token))
+        updater.task = asyncio.create_task(self.run(updater, action))
         return web.json_response(self.status(), headers={"Cache-Control": "no-store"})

@@ -140,7 +140,7 @@ def write_zip(destination: Path, entries: dict[str, bytes]) -> None:
 def cloud_release(app: dict[str, bytes], version: str, args) -> None:
     key = signing_key(args.key_file)
     android_version = f"{version}-android-external.1"
-    android_args = SimpleNamespace(key_file=args.key_file, env_stamp="fishdroid-v38", min_app=39)
+    android_args = SimpleNamespace(key_file=args.key_file, env_stamp="fishdroid-v38", min_app=46)
     pc = windows_core(app)
     shared = {
         "app/casting.py",
@@ -220,6 +220,8 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         versioned = basename + "_" + version.replace(".", "_")
         filename = f"app/{versioned}.py"
         pc[filename] = pc[f"app/{basename}.py"]
+        if basename == "item_extensions":
+            pc[filename] = pc[filename].replace(b"from .plugin_api4 import",f"from .{extension} import".encode())
         shared.add(filename)
         marker = f"from .{basename} import".encode()
         if pc["app/main.py"].count(marker) != 1:
@@ -252,8 +254,8 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         write_zip(dest, contents)
         contents = dest.read_bytes()
         specs[platform] = {"name": name, "size": len(contents), "sha256": hashlib.sha256(contents).hexdigest()}
-    specs["android"].update(environment="fishdroid-v38", minAppVersionCode=39)
-    signed = json.dumps({"schema": 1, "version": version, "assets": specs}, indent=2).encode("utf-8")
+    specs["android"].update(environment="fishdroid-v38", minAppVersionCode=android_args.min_app)
+    signed = json.dumps({"schema": 1, "baseline": "6.3.0", "version": version, "assets": specs}, indent=2).encode("utf-8")
     (args.out / "update.json").write_bytes(signed)
     (args.out / "update.sig").write_bytes(signature(key, signed))
 

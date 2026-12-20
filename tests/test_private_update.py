@@ -62,17 +62,17 @@ class TestPrivateUpdate(unittest.IsolatedAsyncioTestCase):
             calls.append((url, kw))
             return replies.pop(0)
 
-        client = flow.Releases(SimpleNamespace(get=get), self.secret)
+        client = flow.Releases(SimpleNamespace(get=get))
         client.assets["file"] = 42
         self.assertEqual(await client.asset("file", 10), b"A")
         self.assertEqual(calls[0][0], flow.API + "/assets/42")
-        self.assertIn(self.secret, calls[0][1]["headers"]["Authorization"])
+        self.assertNotIn("Authorization", calls[0][1]["headers"])
         self.assertNotIn("headers", calls[1][1])
         self.assertTrue(all(not kw["allow_redirects"] for _, kw in calls))
 
     async def test_redirect_and_denial(self):
         for r in [Reply(302, location="https://example.com/"), Reply(401), Reply(403), Reply(404)]:
-            c = flow.Releases(SimpleNamespace(get=lambda *a,**kw:r), self.secret)
+            c = flow.Releases(SimpleNamespace(get=lambda *a,**kw:r))
             c.assets["x"] = 1
             with self.assertRaises(flow.Notice):
                 await c.asset("x", 11)
@@ -108,22 +108,22 @@ class TestPrivateUpdate(unittest.IsolatedAsyncioTestCase):
             return {flow.MANIFEST:raw, "component.sig":b"test", asset["name"]:data}[name]
         client = SimpleNamespace(latest=AsyncMock(return_value="protocol-v1"), asset=asset_get)
         with patch.object(flow, "Releases", return_value=client), patch.object(flow, "verify_signature"):
-            await self.c.run(self.u, "check", self.secret)
+            await self.c.run(self.u, "check")
             self.assertEqual(self.c.state, "available")
             self.u._drain.return_value = False
-            await self.c.run(self.u, "install", self.secret)
+            await self.c.run(self.u, "install")
             self.assertEqual(self.c.state, "failed")
             self.assertFalse(self.c.index.exists())
             self.u._drain.return_value = True
-            await self.c.run(self.u, "check", self.secret)
-            await self.c.run(self.u, "install", self.secret)
+            await self.c.run(self.u, "check")
+            await self.c.run(self.u, "install")
             self.assertEqual(self.c.state, "installed")
             self.assertTrue((self.adapter.ANCHOR_SRC / "lib.cjs").is_file())
             self.assertNotIn(self.secret, json.dumps(self.c.status()))
             for file in self.root.rglob("*"):
                 if file.is_file():
                     self.assertNotIn(self.secret.encode(), file.read_bytes())
-            await self.c.run(self.u, "rollback", "")
+            await self.c.run(self.u, "rollback")
             self.assertEqual(self.adapter.ANCHOR_SRC, self.root / "native")
             self.assertFalse(self.u.draining)
 
@@ -137,12 +137,13 @@ class TestPrivateUpdate(unittest.IsolatedAsyncioTestCase):
             headers = {"X-Token":"console"}
             status = await (await c.get(path, headers=headers)).json()
             self.assertTrue(status["secure"])
-            body = dict(action="install", token=self.secret)
+            body = dict(action="install")
+            self.assertEqual((await c.post(path,json=dict(body,token=self.secret),headers=headers)).status,400)
             self.assertEqual((await c.post(path, json=body, headers=headers)).status, 409)
             self.assertEqual((await c.post(path, json=body, headers={**headers,"Origin":"https://evil.example"})).status, 403)
 
     async def test_http_exceptions_do_not_disclose(self):
         with patch.object(flow, "Releases", side_effect=ValueError(self.secret)):
-            await self.c.run(self.u, "check", self.secret)
+            await self.c.run(self.u, "check")
         self.assertEqual(self.c.state, "failed")
         self.assertNotIn(self.secret, json.dumps(self.c.status()))

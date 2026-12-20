@@ -468,7 +468,7 @@ class CommandMixin:
         mapping = parse_sentence_map(self._get("custom_sentence_map", ""))
         item = mapping.get(raw)
         if not item:
-            if whitelisted and getattr(self, "plugins", None) and "on_command" in self.plugins.subs:
+            if group_id and getattr(self, "plugins", None) and "on_command" in self.plugins.subs:
                 return await self._plugin_command(current, event, group_id, raw)
             return False
         command = QQ_PLACEHOLDER.sub(current, item["command"])

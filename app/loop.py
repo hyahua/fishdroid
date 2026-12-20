@@ -560,6 +560,9 @@ class LoopMixin:
         updater = getattr(self, "cloud_updater", None)
         if updater and updater.draining:
             return
+        host = getattr(self,"plugins",None)
+        if host and hasattr(host,"hold_cast") and host.hold_cast(self._current_uin()):
+            return
         # 5) 抛竿：到点 + 体力够 才发
         if self._state.get("phase") not in (PHASE_IDLE, PHASE_COOLDOWN):
             return
@@ -671,6 +674,13 @@ class LoopMixin:
                 or self._state.get("free_cast_scope") == "both"
             )
         )
+        if self._state.get("better_wangji_pending"):
+            if self._item_hook("wangji_gate"):
+                return
+            if self._state.get("better_wangji_pending") and self._item_hook("wangji_on"):
+                free = True
+            else:
+                self._state.pop("better_wangji_pending", None)
         # 背包刚确认“生效中”的免消耗药时，之前可能已按体力门槛排到几小时后。
         # 免消耗不应被这个门槛拖住：在可抛状态把过远的排期拉回当前。
         if (
@@ -821,8 +831,10 @@ class LoopMixin:
 
         # 每天第一次抛竿前，先把「升级鱼塘 数值」发出去（默认关闭）
         # 发出后必须等游戏确认；本轮直接 return，不能接着抛竿。
+        if host and hasattr(host,"hold_cast") and host.hold_cast(self._current_uin()):
+            return
         if self._pond_upgrade_due():
-            if await self._maybe_upgrade_pond():
+            if await self._maybe_upgrade_pond() or self._state.get("pond_upgrade_group"):
                 return
         # 升塘确认等待中：继续等；超时后清 pending 并恢复抛竿
         if self._pond_pending_expired():
@@ -862,6 +874,8 @@ class LoopMixin:
         if plugins and "before_cast" in plugins.subs and not self.dry_run:
             if await self._plugin_delay(action or mode):
                 return
+        if host and hasattr(host,"hold_cast") and host.hold_cast(self._current_uin()):
+            return
         self._state["last_cast_kind"] = action or mode
         # 发送失败、插件延期或游戏在发送途中回报体力不足时，不得提前进入连续状态。
         shortage_before = self._state.get("last_shortage_ts")

@@ -280,10 +280,20 @@ GET /api/plugins 读取 features 功能名映射、providers 可选策略数组�
 
 在安装确认和已安装插件详情中查看 manifest 的可选字段。image_filter 显示群角色和窗口，custom_api 显示条件名。api_exports 显示输出名、接收插件列表和有效秒数。api_imports 显示依赖插件及结果键。字段缺失时隐藏对应说明，渲染时使用纯文本。运行时结果仅通过授权事件交付，不在控制台公开共享值。可在现有插件日志筛选和导出中查看图片订阅未命中、候选数、重复图片、读取异常、排队与耗时等记录。新增图片统计按插件和阶段限频，不包含图片路径或账号标识，插件自身输出的其他日志仍需妥善保管。
 
-## 6.2.2 私有组件更新
+## 6.3.0 fishauto协议端更新
 
-适用于带本地协议适配器的 PC 与安卓。接口沿用控制台身份校验，单独使用 /api/update/private，不替换 /api/update/cloud。返回 404 时隐藏该功能。GET 返回 secure、current、state、detail、target、progress、rollback 和 previous。secure 为 false 时禁止收集凭据，提示用户切换到可信本机地址。所有版本和错误文案使用纯文本显示。
+GET /api/update/private 继续使用已有路径。public 为 true 时显示公开更新入口，移除 GitHub 令牌表单。仍按控制台登录方式提供 X-Token。POST 仅发送同源 JSON，请勿携带 token。若连接旧版服务端，提示用户先安装新基线。
 
-POST 使用同源 JSON。检测传 action=check 和 token。等待 GET 返回 available 后展示 target.tag、target.size，再由用户确认。安装传 action=install、confirmed=true、digest=target.sha256 和同一授权令牌。回退传 action=rollback、confirmed=true 和 current，回退不需要访问令牌。控制台令牌仍走 X-Token。切勿把 GitHub 凭据放入 URL、日志、表单自动保存或浏览器存储。关闭、取消或发送安装请求时清空输入。
+检查传 action=check。available 时显示 target.tag 和 target.size，确认后传 action=install、confirmed=true、digest=target.sha256。回退传 action=rollback、confirmed=true 和 current。任务运行期间每 0.5 至 2 秒查询一次 GET。下载显示 progress.received / progress.total。waiting 等待收竿，installed 表示模板已切换，账号实例下次启动生效。409 时重新读取状态，不重复提交安装。
 
-每 0.5 至 2 秒轮询 GET。checking、downloading、verifying、waiting、installing 期间禁用重复操作。下载进度使用 progress.received 和 progress.total。installed 表示模板已切换，现有实例下一次重启时加载。current 表示无需更新，failed 时展示 detail。409 表示有其他更新任务或确认已失效。
+插件状态中的 capabilities 提供接口版本。插件自身计算的接口只在订阅事件上下文可见，授权和作用范围沿用该插件设置。
+
+## 6.4.0 插件中心
+
+沿用 GET /api/plugins。顶层 nicknames 将账号标识映射到备注或昵称，items 将道具编号映射到名称。两个字段仅供显示，未返回时回退到账号尾号和手填编号。授权、请求、存储仍用原始标识。config.groups 中缺少账号键代表继承，空数组表示不开放群。切换全选或取消选择时先保留草稿，仅在确认保存时清除未授权账号的覆盖。
+
+manifest.ui 为布局声明。plugins 数组每项的 ui 保存该插件最近一次通过校验的面板数据。支持 stats、chart、progress，具体结构见[插件开发指南](插件开发指南.md)。先检查 capabilities.plugin_ui，再显示增强组件。未声明布局时以 schema、actions、permissions 为准。manifest.integrated 为 true 时展示已集成提示，禁用旧补丁的启用和安装入口。market 的 catalog 结果同样提供 integrated。
+
+快捷操作仍走 action_start、action_status 和 action_stop。执行前列出授权目标、群消息与写入范围并确认。任务期间禁止保存冲突配置，完成后重新读取服务端配置和 overrides。panel 查询传已授权 uid。files 列表只用于请求同源受控图片，沿用管理鉴权。以纯文本显示所有来自插件的数据，自定义 HTML 使用受限 iframe 和原有内容安全策略。
+
+保存只传可写配置。确认启用或修改权限范围时展示当前包的权限、账号、群、模式和风险。即使常规保存不再弹窗，启用状态仍须附当前包的 SHA-256。功能接管须通过 provider 单独确认。开发者模式只控制调试控件可见性，不改变服务端核准流程。

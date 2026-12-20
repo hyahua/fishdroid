@@ -163,13 +163,471 @@ class PluginAPI3:
         allowed=self.config[n].get("groups",{}).get(uid)
         return group in self.groups(uid) and (allowed is None or group in allowed)
 
+    def refresh_commands(self):
+        """Publish only names of enabled, explicitly opted-in commands to each adapter."""
+        self.all_group_commands = {}
+        for name in self.subs.get("on_command", ()):
+            m = self.entries[name]
+            if (self.config[name]["mode"] == "observe" or "reply" not in m["permissions"]
+                    or not m.get("trusted")):
+                continue
+            if m.get("report_bridge") or m.get("group_reply_setting"):
+                self.all_group_commands[name] = m["commands"]
+        try:
+            from . import anchor
+            home_dir = anchor.home_dir
+        except (ImportError, AttributeError):
+            return
+        for uid in self.p._all_uins():
+            if not re.fullmatch("[0-9]+",uid):
+                continue
+            rules = {}
+            for name,commands in self.all_group_commands.items():
+                if self.active(name,uid) and self.cross_group(name,uid):
+                    rules[name] = list(commands) + list(self.entries[name].get("aliases",{}))
+            folder = home_dir(uid)
+            path = folder / "fishauto-commands.json"
+            if folder.is_symlink() or path.is_symlink() or not folder.is_dir():
+                continue
+            try:
+                if rules or path.exists():
+                    save(path,encode(rules))
+            except OSError:
+                self.note("system","协议指令表保存失败，请检查账号目录")
+
+    def cross_group(self,name,uid):
+        m = self.entries[name]
+        cfg = self.options(name,uid)
+        if m.get("report_bridge"):
+            return cfg.get("host_compat") == "安装并允许全群回复"
+        return (self.config[name].get("groups",{}).get(uid) is None
+                and cfg.get(m.get("group_reply_setting")) is True)
+
+    def pond_enabled(self):
+        name = "auto_pond"
+        return (self.started and name in self.subs.get("on_schedule", ())
+                and self.entries[name].get("pond_bridge")
+                and self.config[name]["enabled"]
+                and "pond_time" in self.config[name]["settings"])
+
+    def pond_time(self):
+        h, m = map(int, self.config["auto_pond"]["settings"]["pond_time"].split(":"))
+        return max(5, h * 3600 + m * 60)
+
+    def pond_online(self, uid):
+        p = self.p
+        hub = p.hubs.get(uid)
+        return (hub and uid in getattr(hub, "_connections", {})
+                and p._acc_get_for(uid, "enabled", True)
+                and not p._acc_get_for(uid, "dry_run", False))
+
+    def pond_sources(self):
+        row = self.config["auto_pond"]
+        sources = {}
+        for uid in row["accounts"]:
+            if self.active("auto_pond",uid) and self.pond_online(uid):
+                bot = str(self.p._acc_get_for(uid,"game_bot_qq","") or row["settings"].get("bot","")).strip()
+                if re.fullmatch(r"[1-9]\d{4,11}",bot):
+                    sources[uid] = bot
+        return sources
+
+    async def pond_collect(self, generation, msg):
+        """Two passes. A subprocess deadline applies to one batch, never to the union."""
+        name, job = "auto_pond", msg["job"]
+        sources = self.pond_sources()
+        home = (self.data/name/"files").resolve()
+        owners, scores, effects, failures, last = {}, {}, {}, {}, {}
+        missing, eligible, retried, images = set(sources), set(), set(), set()
+        extras = set(re.findall(r"(?<!\d)[1-9][0-9]{4,11}(?!\d)",msg["settings"]["extra_groups"]))
+        sent_at = 0
+
+        def check():
+            day, sec = v4.switch_clock()
+            if not self.live(name,generation) or day != job["day"] or sec >= 85500:
+                raise RuntimeError("查询已取消或已进入跨日收竿期")
+
+        async def batch(uid, kind, groups=()):
+            check()
+            async with self.job_slots:
+                check()
+                if self.pond_sources().get(uid) != sources[uid]:
+                    return {}
+                ctx = dict(msg,uid=uid,settings=dict(bot=sources[uid]),
+                           job=dict(job,kind=kind,groups=list(groups)))
+                try:
+                    answer = await self.child(home,ctx,None)
+                    if "error" in answer:
+                        self.note(name,kind+" 失败 "+str(answer["error"])[:80])
+                        return {}
+                    return answer
+                except Exception as exc:
+                    self.note(name,kind+" 失败 "+type(exc).__name__)
+                    return {}
+
+        for turn in (1,2):
+            label = "首查" if turn == 1 else "补查"
+            self.pond_status(f"{label} · 刷新 {len(sources)} 个账号的群列表")
+            for uid in sources:
+                answer = await batch(uid,"list")
+                if "groups" in answer:
+                    missing.discard(uid)
+                for group in set(answer.get("groups",())) | extras:
+                    owners.setdefault(group,set()).add(uid)
+            unresolved = set(owners) - scores.keys()
+            routes = {}
+            # Try a different member first on a retry. A failed membership check
+            # never authorizes a send and can fall through to another account.
+            for alternate in (True,False):
+                for uid in sources:
+                    candidates = sorted((g for g in unresolved if uid in owners[g]
+                                         and (last.get(g)!=uid)==alternate), key=int)
+                    for start in range(0,len(candidates),8):
+                        chunk = candidates[start:start+8]
+                        checked = await batch(uid,"members",chunk)
+                        for g in checked.get("verified",()):
+                            if g in chunk:
+                                routes.setdefault(uid,[]).append(g)
+                                unresolved.remove(g)
+                                eligible.add(g)
+            for g in unresolved & eligible:
+                failures.setdefault(g,"补查时无法核实成员")
+            total = sum(map(len,routes.values()))
+            done = 0
+            for uid, groups in routes.items():
+                for start in range(0,len(groups),6):
+                    chunk = groups[start:start+6]
+                    while not self.switch_idle(uid) and self.pond_online(uid):
+                        check()
+                        await asyncio.sleep(1)
+                    self.pond_status(f"{label} · {done}/{total} 群，已成功 {len(scores)} 群")
+                    if sent_at:
+                        await asyncio.sleep(max(0,sent_at+4-time.monotonic()))
+                    if not job["manual"] and not last:
+                        save(home.parent/"pond-sent.json",encode(job["day"]))
+                    if turn==2:
+                        retried.update(chunk)
+                    answer = await batch(uid,"query",chunk)
+                    sent_at = time.monotonic()
+                    images.update(answer.get("images",()))
+                    for g in chunk:
+                        last[g] = uid
+                        if g in answer.get("scores",{}):
+                            scores[g] = answer["scores"][g]
+                            effects[g] = answer["effects"][g]
+                            failures.pop(g,None)
+                        else:
+                            failures[g] = answer.get("failures",{}).get(g,"账号离线或批次失败")
+                    done += len(chunk)
+        check()
+        if not owners and missing:
+            return dict(retry=True,panel="未取得可用群列表")
+        stats = (f"查询账号 {len(sources)} 个，未取到群列表 {len(missing)} 个\n"
+                 f"去重群聊 {len(owners)} 个，含机器人 {len(eligible)} 个，未核实 {len(owners)-len(eligible)} 个\n"
+                 f"收到回图 {len(images)} 群，补查 {len(retried)} 群，成功 {len(scores)} 群，失败 {len(failures)} 群")
+        details = [f"失败群 {g}（{failures[g]}）" for g in sorted(failures,key=int)]
+        result = dict(day=job["day"],scores=scores,effects=effects,stats=stats,details=details)
+        return dict(panel="\n".join([stats,*details]),result=result)
+
+    def pond_status(self, text):
+        if self.cards.get("auto_pond") != text:
+            self.cards["auto_pond"] = text
+            self.note("auto_pond", text)
+            LOG.info("[自动查鱼塘] %s", text.splitlines()[0][:100])
+
+    def pond_sent(self):
+        try:
+            return json.loads((self.data/"auto_pond"/"pond-sent.json").read_bytes())
+        except (OSError,ValueError):
+            return ""
+
+    def pond_due(self, day, sec):
+        return self.pond_done != day and self.pond_time() <= sec < 85500
+
+    def pond_start(self, manual=False):
+        name = "auto_pond"
+        if not self.pond_enabled():
+            if manual:
+                raise ValueError("请先启用自动查鱼塘")
+            return
+        day, sec = v4.switch_clock()
+        task = self.runners.get(name)
+        if task and not task.done():
+            if manual:
+                raise ValueError("正在收竿或查询，请勿重复操作")
+            return
+        if manual:
+            require(sec < 85500, "已进入午夜收竿期，将按设定时间查询")
+            require(self.pond_sources(), "请检查在线账号、运行开关、干跑模式和钓鱼机器人 QQ")
+        elif not self.pond_due(day,sec) or time.monotonic() < self.pond_retry:
+            return
+        elif self.pond_sent() == day:
+            self.pond_done = day
+            self.pond_status("上次查询中断，保留原群，避免重复群发。可主动查鱼塘")
+            return
+        self.pond_running = True
+        self.pond_status("正在等待收竿" if manual else "定时查询到点，正在等待收竿")
+        self.runners[name] = asyncio.create_task(self.pond_run(self.generation,manual,day))
+
+    async def pond_run(self, generation, manual, planned):
+        name, p = "auto_pond", self.p
+        try:
+            while self.live(name,generation):
+                now_day, now_sec = v4.switch_clock()
+                if now_day != planned or now_sec >= 85500:
+                    self.pond_status("进入跨日收竿期，本次不再发送")
+                    return
+                source = self.pond_sources()
+                if not source:
+                    self.pond_status("等待查询账号上线，请检查启用状态、干跑和机器人 QQ")
+                elif self.switch_idle(""):
+                    break
+                await asyncio.sleep(1)
+            else:
+                return
+            day, sec = v4.switch_clock()
+            if day != planned or sec>=85500 or (not manual and not self.pond_due(day,sec)):
+                return
+            row = self.config[name]
+            job = dict(day=day,host_ready=True,previous=str(p._get("group_b","")),
+                       manual=manual,not_before=0 if manual else time.time()-sec+self.pond_time())
+            msg = dict(path=str(self.path(row)),sha256=row["sha256"],storage=str((self.data/name/"files").resolve()),
+                       uid=next(iter(source)),event="pond_query",job=job,data={},time=time.time(),
+                       settings=dict(extra_groups=row["settings"].get("extra_groups","")),
+                       platform=self.platform,limits=self.entries[name].get("limits",{}))
+            answer = await self.pond_collect(generation,msg)
+            if not self.live(name,generation):
+                return
+            if answer.get("retry"):
+                self.pond_retry = time.monotonic()+15
+                self.pond_status(answer["panel"] + ("，稍后自动重试" if not manual else "，未发查询"))
+                return
+            if "error" in answer:
+                raise RuntimeError(answer["error"])
+            result = answer["result"]
+            if not manual:
+                save(self.data/name/"pond-day.json", encode(day))
+                self.pond_done = day
+            msg["uid"] = next(iter(self.pond_sources()),msg["uid"])
+            note = self.commit_switch(name,msg,answer)
+            self.pond_running = False
+            self.pond_status(note + "\n" + answer["panel"])
+            sent = await self.pond_notify(result,note,generation)
+            self.pond_status(note + "\n" + answer["panel"] + "\n" + sent)
+        except Exception as exc:
+            if not manual and self.pond_sent() == planned:
+                self.pond_done = planned
+            LOG.exception("[自动查鱼塘] 执行失败")
+            self.pond_retry = time.monotonic()+60
+            self.pond_status("处理失败：" + type(exc).__name__ + "，请检查日志")
+        finally:
+            self.pond_running = False
+
+    async def pond_notify(self, result, note, generation):
+        p = self.p
+        users = self.config["auto_pond"]["accounts"]
+        admins = set(p._global_admin_ids())
+        for u in p._all_uins():
+            admins.update(p._admin_qq_for(u))
+        sender = next((u for u in users if u not in admins and self.pond_online(u)
+                       and self.active("auto_pond",u) and (p._global_admin_ids() or p._admin_qq_for(u))),None)
+        if not sender:
+            return "无可用的非管理员发信账号或未配置管理员，跳过私信"
+        scores = result["scores"]
+        lines = ["鱼塘金币排行 · " + result["day"], note, result["stats"], *result["details"]]
+        for i,g in enumerate(sorted(scores,key=lambda g:(-scores[g][1],int(g))),1):
+            lines.append(f"{i}. {scores[g][0]}  {result['effects'][g]}  QQ群 {g}")
+        if not scores:
+            lines.append("未识别到天气和效果")
+        pages = [""]
+        for line in lines:
+            if len(pages[-1]) + len(line) + 1 > 900:
+                pages.append("")
+            pages[-1] += line + "\n"
+        sent = 0
+        for dest in sorted(p._global_admin_ids() | p._admin_qq_for(sender)):
+            if not self.live("auto_pond",generation) or not self.pond_online(sender):
+                break
+            if not dest.isdigit() or dest == sender:
+                continue
+            try:
+                for page in pages:
+                    if not self.live("auto_pond",generation) or not self.pond_online(sender):
+                        break
+                    if dest not in p._global_admin_ids() | p._admin_qq_for(sender):
+                        break
+                    content = [dict(type="text",data=dict(text=page.rstrip()))]
+                    if not await asyncio.wait_for(p.hubs[sender].send_private_msg(dest,content,self_id=sender),10):
+                        break
+                else:
+                    sent += 1
+            except Exception:
+                LOG.warning("[自动查鱼塘] 排行私信发送失败")
+        return f"已向 {sent} 位管理员私信排行" if sent else "排行私信未送达"
+
+    def switch_owner(self):
+        if not self.started or not self.subs.get("on_schedule"):
+            return None
+        for n in self.subs.get("on_schedule",()):
+            row = self.config[n]
+            if not self.entries[n].get("pond_bridge") or row["mode"] != "enhance" or len(row["accounts"]) != 1:
+                continue
+            uid = row["accounts"][0]
+            opts = self.options(n,uid)
+            if (self.active(n,uid) and opts.get("auto_switch") and opts.get("enabled_all")
+                    and opts.get("install_patch") and not opts.get("restore_patch")
+                    and self.p._acc_get_for(uid,"enabled",True) and not self.p._acc_get_for(uid,"dry_run",False)):
+                return n,uid
+        return None
+
+    def inherited_b(self,uid):
+        return not str(self.p._account_override_for(uid).get("group_b") or "").strip()
+
+    def hold_cast(self,uid):
+        day, sec = v4.switch_clock()
+        if self.pond_enabled():
+            return self.inherited_b(uid) and (self.pond_running or sec >= 85500
+                    or (self.pond_done != day and (sec >= self.pond_time() or self.config["auto_pond"]["settings"].get("pond_from") != day)))
+        if 900 <= sec < 85500:
+            return False
+        source = self.switch_owner()
+        if not source or not self.inherited_b(uid):
+            return False
+        name, account = source
+        if sec >= 85500:
+            return True
+        state = self.state.get(name,{}).get(account,{})
+        if state.get("day") != day:
+            return sec < 60
+        return state.get("busy",0) > time.time() or self.switch_busy == source
+
+    def switch_idle(self,uid):
+        p = self.p
+        for a in p._all_uins():
+            if a != uid and not self.inherited_b(a):
+                continue
+            if ((p._accounts.get(a) or {}).get("phase") == "wait_bite" or a in p._reeling
+                    or a in p._bite_sending or a in p._receipts):
+                return False
+        return True
+
+    async def prepare_switch(self,name,msg,generation):
+        uid, job = msg["uid"],msg["job"]
+        while self.live(name,generation) and self.switch_owner() == (name,uid):
+            day, sec = v4.switch_clock()
+            if day != job.get("day") or sec >= 720:
+                break
+            if sec >= 5 and self.switch_idle(uid):
+                job.update(host_ready=True,previous=str(self.p._get("group_b","")))
+                return True
+            await asyncio.sleep(1)
+        return False
+
+    def commit_switch(self,name,msg,answer):
+        day, sec = v4.switch_clock()
+        uid,job = msg["uid"], msg["job"]
+        result = answer.get("result") or {}
+        p = self.p
+        previous = str(p._get("group_b",""))
+        native = msg.get("event") == "pond_query"
+        valid = (self.pond_enabled() and self.active(name,uid) and self.pond_online(uid)
+                 if native else self.switch_owner() == (name,uid) and sec < 900)
+        if (not valid or not job.get("host_ready")
+                or day != result.get("day") or day != job["day"] or previous != job["previous"]
+                or not self.switch_idle("" if native else uid) or p.conf is None):
+            return "切群窗口或配置变化，保留原群"
+        selected = v4.choose_group(result.get("scores",{}),previous)
+        if not selected or selected == previous:
+            return "保留原群"
+        accounts = [a for a in p._all_uins() if self.inherited_b(a)]
+        old = p.conf.get("group_b")
+        p.conf["group_b"] = selected
+        try:
+            p.conf.save_config()
+        except Exception:
+            p.conf["group_b"] = old
+            return "群 B 保存失败，保留原群"
+        for a in accounts:
+            if native and a in p._accounts:
+                state = p._accounts[a]
+                state.pop("pond_upgrade_date",None)
+                state.pop("pond_upgrade_pending",None)
+                if job["manual"] and p._acc_get_for(a,"enabled",True) and not p._acc_get_for(a,"dry_run",False):
+                    state["pond_upgrade_group"] = selected
+            p._rare_images.pop(a,None)
+            if "on_config" in self.subs:
+                self.emit("on_config",a)
+            if a in getattr(p,"anchor_entries",{}):
+                try:
+                    from . import anchor
+                    anchor.refresh_groups(a,str(p._acc_get_for(a,"group_a","")),selected,
+                        str(p._acc_get_for(a,"game_bot_qq","")),bool(a in self.media_users or
+                        p._acc_get_for(a,"forward_rare_catch_images",False)),p._get("custom_sentence_map",""))
+                except Exception:
+                    self.note(name,"部分账号需要刷新协议群配置")
+        if native:
+            p._save_state(force=True)
+        self.refresh_commands()
+        return f"群 B 已切换至 {selected}，继承账号 {len(accounts)} 个"
+
+
+    def command_permitted(self,name,uid,group,command,sender):
+        # Only user-initiated commands and their original-group replies can opt in.
+        if not group or not uid or command not in self.entries[name]["commands"]:
+            return False
+        if self.entries[name].get("report_bridge"):
+            settings = self.options(name,uid)
+            groups = re.split(r"[\s,，、;；]+", settings.get("blacklist_groups", "").strip())
+            if group in groups or any(g and not re.fullmatch(r"[1-9][0-9]*", g) for g in groups):
+                return False
+        if self.permitted(name,uid,group):
+            return True
+        if (not sender or not re.fullmatch(r"[1-9][0-9]*",group)
+                or command not in self.all_group_commands.get(name,())):
+            return False
+        if not self.cross_group(name,uid):
+            return False
+        return sender == uid or sender in self.p._global_admin_ids() or sender in self.p._admin_qq_for(uid)
+
+    def _report_account(self, name, target, sender, data):
+        p = self.p
+        return bool(sender and self.entries[name].get("report_api") and self.active(name, target)
+            and (target == sender or sender in p._global_admin_ids() or sender in p._admin_qq_for(target))
+            and p._acc_get_for(target, "enabled", True) and not p._acc_get_for(target, "dry_run", False)
+            and self.command_permitted(name, target, data.get("group"), data.get("command"), sender))
+
+    async def _report_encounters(self, profiles):
+        # Export only timestamps and variants for permitted account/group pairs.
+        get_book = getattr(self.p, "_offering_book", None)
+        if not get_book:
+            return {}
+        book = get_book()
+        if not book.enabled:
+            return {}
+        cutoff = time.time() - 8 * 86400
+        def collect():
+            out = {}
+            for record in book._read_records():
+                uid = str(record.get("uin", ""))
+                group = str(record.get("group", ""))
+                if uid not in profiles or group not in profiles[uid]["cards"] or record.get("manual"):
+                    continue
+                ts, variant = record.get("ts"), record.get("variant")
+                if (type(ts) in (int, float) and cutoff <= ts <= cutoff + 8 * 86400
+                        and variant in ("fire", "shade")):
+                    out.setdefault(uid, []).append([group, ts, variant])
+            return out
+        return await asyncio.to_thread(collect)
+
     def context_v3(self,name,ctx):
         m=self.entries[name]
         uid=ctx["uid"]
         ctx["limits"]=m["limits"]
         ctx["platform"]=self.platform
         if m["api_version"]==4:
-            ctx["capabilities"]=["custom_api","api_sharing","image_filter","threshold_fallback"]
+            ctx["api_versions"]=dict(v4.CAPABILITIES)
+            ctx["capabilities"]=list(ctx["api_versions"])
+            if "api_providers" in m:
+                ctx["provider_keys"]={k:s["version"] for k,s in m["api_providers"].items() if s["event"]==ctx["event"]}
         if "image_filter" in m:
             ctx["image_filter"]=m["image_filter"].get("window","always")
         if "read_history" in m["permissions"] and uid:
@@ -212,6 +670,8 @@ class PluginAPI3:
     def returned(self,name,uid,event,data,result):
         m=self.entries[name]
         perms=m["permissions"]
+        if "ui" in result and "panel" in perms and m.get("ui"):
+            self.panel_data[name] = v4.panel_ui(m, result["ui"])
         if "panel" in result and "panel" in perms:
             self.cards[name]=str(result["panel"])[:1000]
         if "notify" in result and "notify" in perms and m["api_version"]>=4:
@@ -244,7 +704,10 @@ class PluginAPI3:
                 del self.waits[n,uid,g]
                 self.emit("on_receipt",uid,n,ok=False,key=key,group=g)
         local=time.gmtime(time.time()+28800)
+        self.pond_start()
         for n in self.subs.get("on_schedule",()):
+            if n=="auto_pond" and self.pond_enabled():
+                continue
             for k,rule in self.entries[n]["schedules"].items():
                 clock,_,days=rule.partition("@")
                 if clock!=time.strftime("%H:%M",local) or days and str(local.tm_wday+1) not in days:
@@ -289,6 +752,7 @@ class PluginAPI3:
                     if ctx["api"] is None:
                         out.append({"filtered":True})
                         continue
+                v4.resolve_definitions(m,ctx)
                 msg=dict(instance=[n,uid],context=ctx,path=str(self.path(self.config[n])),sha256=m["sha256"])
                 reply=await asyncio.wait_for(self.exchange(proc,msg),1)
                 state,shared=reply.get("state",{}),reply.get("shared",{})
@@ -358,6 +822,7 @@ class PluginAPI3:
                     minimum = version(entry["min_core_version"])
                     items[n] = {key: entry[key] for key in
                                 ("id","name","version","min_core_version","api_version","size","sha256")}
+                    items[n]["integrated"] = entry["sha256"] == RETIRED_PATCH
                     items[n]["compatible"] = minimum <= version(self.p.VERSION) and entry["api_version"] <= 4
             except (KeyError, TypeError, ValueError, RecursionError) as exc:
                 raise ValueError("插件目录格式错误，请稍后刷新") from exc
@@ -533,7 +998,26 @@ def unpack(raw, root, engine, platform):
             key=rule["enabled_setting"]
             require(isinstance(key,str) and schema.get(key,{}).get("type")=="boolean")
     if api==4:require(version(engine)>=version("6.0.0"),"API 4 需要主程序 6.0.0")
+    if {"api_definitions","api_providers","group_reply_setting"}.intersection(m):
+        require(version(m.get("min_core_version","0.0.0"))>=version("6.3.0"),"请声明最低主程序版本 6.3.0")
     v4.validate_manifest(m)
+    v4.validate_ui(m)
+    if "api_providers" in m:
+        providers=m["api_providers"]
+        require(api==4 and isinstance(providers,dict) and 1<=len(providers)<=16)
+        for key,spec in providers.items():
+            require(v4.KEY.fullmatch(key) and key not in v4.CAPABILITIES and key not in m.get("custom_api",{})
+                    and key not in m.get("api_definitions",{}) and isinstance(spec,dict)
+                    and set(spec)=={"event","version"} and spec["event"] in m["events"]
+                    and type(spec["version"]) is int and 1<=spec["version"]<=99,"自定义提供器声明无效")
+    if "requires_capabilities" in m:
+        needs = m["requires_capabilities"]
+        require(api==4 and isinstance(needs,dict) and version(m.get("min_core_version","0.0.0"))>=version("6.2.0"))
+        for key,rev in needs.items():
+            available = v4.CAPABILITIES.get(key,m.get("api_definitions",{}).get(key,m.get("api_providers",{}).get(key,{})).get("version",0))
+            require(type(rev) is int and 1 <= rev <= available, "主程序或插件未提供所需接口")
+            if key in ("item_rules","item_context"):require("read_bag" in m["permissions"])
+            if key in ("report_targets_v3","encounters"):require({"read_profile","read_stats"}<=set(m["permissions"]))
     m["trusted"] = trusted
     m["signed"] = "manifest.sig" in files
     m["sha256"] = digest(raw)
@@ -562,15 +1046,22 @@ def worker():
                     code = z.read("main.py")
                 ns = {"__name__": key[0]}
                 exec(compile(code, key[0]+"/main.py", "exec"), ns)
-                instances[key] = ns["handle"]
+                instances[key] = ns["handle"], ns.get("provide_api")
+            handler, provide = instances[key]
+            for field,rev in ctx.pop("provider_keys",{}).items():
+                value = provide(field,deepcopy(ctx))
+                require(len(encode(value)) <= 4096,"自定义 API 结果过大")
+                ctx.setdefault("api",{})[field]=value
+                ctx["api_versions"][field]=rev
+                ctx["capabilities"].append(field)
             if ctx["event"]=="on_trigger":
                 text=ctx["data"]["text"]
                 hits=[k for k,v in ctx.pop("patterns").items() if
                       (re.search(v[3:],text) if v.startswith("re:") else v in text)]
                 ctx["data"]["matches"]=hits
-                result=instances[key](ctx) if hits else None
+                result=handler(ctx) if hits else None
             else:
-                result = instances[key](ctx)
+                result = handler(ctx)
             reply = encode(dict(result={} if result is None else result, state=ctx["state"],
                                 shared=ctx.get("shared", {})))
             require(len(reply) < 48000)
@@ -580,6 +1071,96 @@ def worker():
 
 
 # API 2. A short-lived child owns imports, decoding and disk-heavy operations.
+RETIRED_PATCH = "5d057c556e2e3c953520c62ec81532152ab4df5f248d5e51e37488cd6e8b9148"
+POND_SHA = "33e506b56180eef01da2488b5be2e283e489e85a4a78eda80c0eb7da4e13693b"
+
+
+def pond_query(task, msg):
+    """One bounded discovery, verification or OCR batch, using the signed plugin."""
+    uid, cfg, job = msg["uid"], msg["settings"], msg["job"]
+    day, bot = job["day"], cfg["bot"]
+    call = task["client"](task["account_port"](msg))
+    if str(call("get_login_info")["user_id"]) != uid:
+        return {}
+    if job["kind"] == "list":
+        try:
+            call("get_group_info",group_id=0,no_cache=False)
+        except (OSError,ValueError):
+            pass
+        rows = call("get_group_list",no_cache=True)
+        if not rows or str(call("get_login_info")["user_id"]) != uid:
+            return {}
+        return dict(groups=list(dict.fromkeys(str(r["group_id"]) for r in rows
+                    if re.fullmatch(r"[1-9]\d{4,11}",str(r.get("group_id",""))))))
+    if job["kind"] == "members":
+        verified = []
+        for g in job["groups"]:
+            try:
+                for who in (uid,bot):
+                    m = call("get_group_member_info", group_id=int(g),user_id=int(who),no_cache=True)
+                    if str(m.get("user_id")) != who or str(m.get("group_id")) != g:
+                        break
+                else:
+                    verified.append(g)
+            except Exception:
+                continue
+        return dict(verified=verified)
+    require(job["kind"]=="query" and len(job["groups"])<=6)
+    folder = Path(msg["storage"]) / "reports"
+    folder.mkdir(parents=True, exist_ok=True)
+    mobile = msg["platform"] == "android"
+    def guarded(action, **params):
+        if action == "send_group_msg":
+            now = time.time()
+            if (now < job["not_before"] or time.strftime("%Y%m%d",time.gmtime(now+28800)) != day
+                    or (now+28800)%86400 >= 85500):
+                raise ValueError("已离开查询窗口")
+        return call(action,**params)
+    rows = task["query"](guarded,uid,bot,list(job["groups"]),12,folder,day,time.monotonic()+78)
+    scores, effects = {}, {}
+    saved = [g for g,status in rows.items() if status.startswith("已保存")]
+    failures = {g:("识别异常" if g in saved else status) for g,status in rows.items()}
+    for key in ("OPENBLAS_NUM_THREADS","OMP_NUM_THREADS","MKL_NUM_THREADS","NUMEXPR_NUM_THREADS"):
+        os.environ[key] = "1"
+    if saved:
+        from PIL import Image
+        from rapidocr_onnxruntime import RapidOCR
+        import numpy as np
+        engine = RapidOCR(use_cls=False,intra_op_num_threads=1 if mobile else 2,
+                          inter_op_num_threads=1,rec_batch_num=1 if mobile else 4)
+        for group in saved:
+            try:
+                with Image.open(folder / f"pond_{day}_{group}.png") as im:
+                    im = im.convert("RGB").resize((1200, round(1200*im.height/im.width)))
+                    area = im.crop((38,310,410,im.height-130))
+                    lines = engine(np.array(area)[:,:,::-1].copy())[0] or []
+                text = "".join(x[1] for x in lines if x[2]>=.7)
+                text = re.sub(r"\s+","",text).replace("％","%").replace("＋","+").replace("−","-")
+                weather, gold = task["parse_effect"](text)
+                effect = text.partition("效果")[2].lstrip(":：")
+                effect = re.split(r"贡献|排名|鱼塘消耗",effect)[0][:70]
+                if weather=="未知" or not effect or not re.search(r"\d+%",effect):
+                    continue
+                coin = re.search(r"金币(提升|增加|加成|降低|减少|下降)?([+-]?)([1-9]\d?)%",effect)
+                if "金币" in effect:
+                    if not coin or not (coin[1] or coin[2]):
+                        continue
+                    negative = coin[1] in ("降低","减少","下降")
+                    if (negative and coin[2]=="+") or (coin[1] and not negative and coin[2]=="-"):
+                        continue
+                    gold = -int(coin[3]) if negative or coin[2]=="-" else int(coin[3])
+                else:
+                    gold = 0
+                if weather=="宝涡" and gold!=25:
+                    continue
+                scores[group] = [weather,gold]
+                effects[group] = effect
+                del failures[group]
+            except Exception:
+                continue
+    return dict(scores=scores,effects=effects,images=saved,failures=failures)
+
+
 def background_main():
     import runpy
     msg = json.loads(sys.stdin.buffer.readline())
@@ -626,7 +1207,11 @@ def background_main():
         original = sys.stdout
         sys.stdout = sys.stderr
         try:
-            result = runpy.run_path(str(Path(tmp)/"task.py"))["run"](msg)
+            task = runpy.run_path(str(Path(tmp)/"task.py"))
+            if msg["event"] == "pond_query" and msg["sha256"] == POND_SHA:
+                result = pond_query(task,msg)
+            else:
+                result = task["run"](msg)
         except Exception as exc:
             result = {"error": type(exc).__name__ + (" "+str(exc.name) if isinstance(exc, ImportError) else "")}
         out = encode(result or {})
@@ -660,6 +1245,7 @@ class PluginJobs:
         self.runners = {}
         self.queues = {}
         self.cards = {}
+        self.panel_data = {}
         self.media_seen = {}
         self.pictures = set()
         self.media_slots = asyncio.Semaphore(2)
@@ -836,13 +1422,14 @@ class PluginJobs:
         await asyncio.gather(*tasks,return_exceptions=True)
         self.outgoing.clear()
         self.runners.clear()
+        self.pond_running = False
         self.queues.clear()
         self.media_seen.clear()
         self.inflight.clear()
         self.image_notes.clear()
         self.api_values.clear()
 
-    def enqueue(self,name,event,uid,payload,job,media):
+    def enqueue(self,name,event,uid,payload,job,media,command_sender=None):
         m=self.entries[name]
         require(m["api_version"]>=2 and "background_task" in m["permissions"])
         require(isinstance(job,dict) and len(encode(job))<=4096)
@@ -850,9 +1437,18 @@ class PluginJobs:
         if len(queue)>=m.get("limits",{}).get("queue",32) or sum(len(x[-1] or b"") for x in queue)+len(media or b"")>24*1024*1024:
             self.note(name,"后台队列已满，任务未接收")
             return False
+        if m.get("pond_bridge") and self.pond_enabled():
+            return True
+        if event=="on_start" and m.get("pond_bridge"):
+            self.cards[name]="已接入安全切群接口，按授权及设置运行"
+            return True
+        if event=="on_start" and m.get("report_bridge"):
+            if not job.get("backfill"):
+                return True
+            job=dict(job,action="保持现状")
         if event=="on_timer" and any(x[:2]==(event,uid) for x in queue):
             return True
-        queue.append((event,uid,payload,job,time.monotonic(),media))
+        queue.append((event,uid,payload,job,time.monotonic(),command_sender,media))
         if name not in self.runners or self.runners[name].done():
             self.runners[name]=asyncio.create_task(self.run_queue(name,self.generation))
         return True
@@ -873,7 +1469,7 @@ class PluginJobs:
                 rest=[x for x in queue if x[0]!="on_image"]
                 queue.clear()
                 queue.extend(ready+rest)
-            event,uid,data,job,enqueued,media=queue.popleft()
+            event,uid,data,job,enqueued,command_sender,media=queue.popleft()
             try:
                 if not self.active(name,uid):
                     continue
@@ -885,25 +1481,73 @@ class PluginJobs:
                     platform=self.platform,time=time.time())
                 if "read_profile" in perms:
                     msg["profiles"]=self.profiles(name)
+                if self.entries[name].get("report_api") and "profiles" in msg and (event == "on_command" or job.get("kind") in ("today","yesterday","week","daily") or job.get("encounters") is True):
+                    if event == "on_command":
+                        # One worker per target, one queue slot per query. Keep the original reply route.
+                        msg["time"] = job.get("query_time", msg["time"])
+                        targets = job.get("report_targets")
+                        if targets is not None:
+                            require(isinstance(targets,list) and 0 < len(targets) <= len(row["accounts"]) and all(isinstance(a,str) and a in row["accounts"] for a in targets) and len(set(targets))==len(targets))
+                            target = targets[0]
+                            if len(targets) > 1:
+                                rest = dict(job, report_targets=targets[1:])
+                                queue.appendleft((event,uid,data,rest,enqueued,command_sender,media))
+                            if not self._report_account(name,target,command_sender,data):
+                                continue
+                            msg["report_target"] = target
+                        else:
+                            target = uid
+                        msg["profiles"] = {target:msg["profiles"][target]}
+                    elif event == "on_panel":
+                        msg["profiles"] = {uid:msg["profiles"][uid]}
+                    try:
+                        msg["report_encounters"] = await self._report_encounters(msg["profiles"])
+                    except Exception:
+                        self.note(name, "献祭记录暂不可读，使用已收集的遭遇")
                 msg["limits"]=self.entries[name].get("limits",{})
-                async with self.job_slots:
-                    started=time.monotonic()
-                    answer=await self.child(home,msg,media)
-                    if event in v4.IMAGE_EVENTS:
-                        self.image_note(name,"后台任务",f"排队 {int((started-enqueued)*1000)} ms · 耗时 {int((time.monotonic()-started)*1000)} ms")
+                switch = event=="on_schedule" and self.switch_owner()==(name,uid)
+                if switch:
+                    self.switch_busy=(name,uid)
+                try:
+                    if switch and not await self.prepare_switch(name,msg,generation):
+                        self.job_error(name,uid,event,"切群窗口已过")
+                        continue
+                    async with self.job_slots:
+                        if not self.live(name,generation) or (switch and (self.switch_owner()!=(name,uid)
+                                or not self.switch_idle(uid) or v4.switch_clock()[1]>=720)):
+                            self.job_error(name,uid,event,"任务授权或切群窗口已变化")
+                            continue
+                        started=time.monotonic()
+                        answer=await self.child(home,msg,media)
+                        if switch and self.live(name,generation) and "error" not in answer:
+                            note=self.commit_switch(name,msg,answer)
+                            answer["panel"]=note+"\n"+str(answer.get("panel",""))
+                            self.note(name,note)
+                finally:
+                    if switch:
+                        self.switch_busy=None
+                if event in v4.IMAGE_EVENTS:
+                    self.image_note(name,"后台任务",f"排队 {int((started-enqueued)*1000)} ms · 耗时 {int((time.monotonic()-started)*1000)} ms")
                 if not self.live(name,generation):
                     return
                 if "error" in answer:
                     self.job_error(name,uid,event,str(answer["error"])[:100])
                     continue
+                if self.entries[name].get("report_bridge") and event=="on_panel":
+                    answer["panel"]="已接入原群回复与多账号查询接口\n"+str(answer.get("panel","")).partition("\n")[2]
+                    answer.pop("log",None)
                 if answer.get("log"):
                     self.note(name,answer["log"])
+                if "ui" in answer and "panel" in perms and self.entries[name].get("ui"):
+                    self.panel_data[name] = v4.panel_ui(self.entries[name], answer["ui"])
                 if "panel" in perms and "panel" in answer:
                     self.cards[name]=str(answer["panel"])[:1000]
                 deliveries=answer.get("deliver",[])
                 if deliveries:
                     require(isinstance(deliveries,list) and len(deliveries)<=64 and len(self.outgoing)<16,
                             "发送队列已满")
+                    # Host-only identity, never supplied by or exposed to the worker.
+                    msg["command_sender"]=command_sender
                     t=asyncio.create_task(self.send_results(name,generation,msg,deliveries))
                     self.outgoing.add(t)
                     t.add_done_callback(self.outgoing.discard)
@@ -959,6 +1603,16 @@ class PluginJobs:
             return
         private=item.get("to")=="admins"
         group=msg["data"].get("group","")
+        def allowed_group(dest):
+            if "report_target" in msg and not self._report_account(
+                    name,msg["report_target"],msg.get("command_sender"),msg["data"]):
+                return False
+            if item.get("to")=="reply":
+                return (dest==msg["data"].get("group") and msg["event"]=="on_command"
+                        and "reply" in perms and self.command_permitted(
+                            name,uid,dest,msg["data"].get("command"),msg.get("command_sender")))
+            return self.permitted(name,uid,dest)
+
         if private:
             require("send_private" in perms and msg["event"] in ("on_timer","on_panel","on_command","on_schedule"))
             uid=uid or str(item["uid"])
@@ -968,8 +1622,7 @@ class PluginJobs:
             group=str(item.get("group",group))
             require(group and self.permitted(name,uid,group))
         else:
-            require(item.get("to")=="reply" and msg["event"]=="on_command" and "reply" in perms
-                    and group in self.groups(uid))
+            require(item.get("to")=="reply" and allowed_group(group))
         require(self.active(name,uid) and uid)
         if item.get("forward"):
             require(not private and "send_forward" in perms)
@@ -1001,7 +1654,7 @@ class PluginJobs:
                         return
                     if private and dest not in p._global_admin_ids() | p._admin_qq_for(uid):
                         break
-                    if not private and dest not in self.groups(uid):
+                    if not private and not allowed_group(dest):
                         break
                     if uid not in p._receipts and not p._pending_charm() and (private or p._profit_ready(group)):
                         hub=p.hubs.get(uid)
@@ -1009,7 +1662,7 @@ class PluginJobs:
                             ok=hub and await hub.send_private_msg(dest,content,self_id=uid)
                         else:
                             ok=hub and await p._plugin_send_group(uid,dest,content,
-                                lambda:self.live(name,generation) and self.active(name,uid) and dest in self.groups(uid))
+                                lambda:self.live(name,generation) and self.active(name,uid) and allowed_group(dest))
                         self.note(name,"消息已提交" if ok else "消息发送失败")
                         self.emit("on_delivery",uid,name,source=msg["event"],to=item["to"],
                                   status="submitted" if ok else "failed")
@@ -1044,6 +1697,14 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         self.config = {}
         self.stats = {}
         self.logs = deque(maxlen=200)
+        self.all_group_commands = {}
+        self.switch_busy = None
+        self.pond_running = False
+        self.pond_retry = 0
+        try:
+            self.pond_done = json.loads((self.data/"auto_pond"/"pond-day.json").read_bytes())
+        except (ValueError,OSError):
+            self.pond_done = ""
         self.state = {}
         self.lock = asyncio.Lock()
         self.changes = asyncio.Lock()
@@ -1067,7 +1728,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                         require(ID.fullmatch(name) and re.fullmatch("[0-9a-f]{64}", row["sha256"]))
                         m = self.inspect(self.path(row).read_bytes())
                         require(m["id"] == name and m["sha256"] == row["sha256"])
-                        if not m["trusted"]:
+                        if not m["trusted"] or m.get("integrated"):
                             row["enabled"] = False
                         self.validate(m, row, False)
                         self.entries[name] = m
@@ -1084,7 +1745,23 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         await asyncio.to_thread(save,self.index,encode(updated))
 
     def inspect(self, raw):
-        return unpack(raw, self.root, self.p.VERSION, self.platform)
+        m = unpack(raw, self.root, self.p.VERSION, self.platform)
+        # Reviewed legacy task formats. Do not run their on-disk installers.
+        m["integrated"] = m["signed"] and m["sha256"] == RETIRED_PATCH
+        if m["integrated"]:
+            m["install_patch"] = False
+        m["pond_bridge"] = m["signed"] and m["sha256"]==POND_SHA
+        m["report_bridge"] = m["signed"] and m["sha256"]=="d872bc8f0dd0b3f7bc428bbe49e5972e2a9c09d6669bb18371cadba2a24a262a"
+        m["report_api"] = m["report_bridge"] or bool({"report_targets_v3","encounters"}.intersection(m.get("requires_capabilities",{})))
+        if m["report_bridge"]:
+            m["install_patch"]=False
+            m["schema"]["host_compat"]["label"]="原群回复范围（6.3 起由本体接管，无需写入补丁）"
+        if m["pond_bridge"]:
+            m["schema"]["pond_from"]=dict(type="string",scope="global",default="")
+            m["schema"]["pond_time"]=dict(type="string",scope="global",default="00:00",label="查鱼塘时间")
+            m["schema"]["install_patch"]["label"]="允许本体协调午夜切群"
+            m["schema"]["restore_patch"]["label"]="停用切群接管"
+        return m
 
     def path(self, row):
         return (self.root / (row["sha256"] + ".zip")).resolve()
@@ -1119,6 +1796,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             require(all(g.isdecimal() for g in strings(vals)))
             if editing:require(set(vals)<=self.groups(a),"群不在账号当前范围内")
         if row["enabled"]:
+            require(not m.get("integrated"),"该补丁已集成，无需启用")
             require(not m.get("missing_modules"),"运行环境缺少依赖")
             require(m["trusted"], "未签名插件需要在设备上核准 SHA-256")
             require(accounts or m["scope"] == "global", "请先选择生效账号")
@@ -1130,6 +1808,9 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 spec = m["schema"][k]
                 require(not uid or spec.get("scope") != "global")
                 field(spec, v)
+                if m.get("pond_bridge") and k=="pond_time":
+                    require(re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v),"请输入北京时间 HH:MM")
+                    require(v < "23:45","23:45 起等待次日刷新，请选择 00:00 至 23:44")
 
     def reindex(self):
         self.api_values.clear()
@@ -1148,6 +1829,9 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             for hook,feature in v4.HOOKS.items():
                 if any(x["feature"]==feature for x in self.entries[k].get("providers",{}).values()):
                     self.subs.setdefault(hook,[])
+
+        if self.started:
+            self.refresh_commands()
 
     async def kill(self):
         proc, self.proc = self.proc, None
@@ -1181,7 +1865,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             return uid in self.config[name]["accounts"] and uid in self.p._all_uins()
         return self.entries[name]["scope"] != "account"
 
-    async def invoke(self, name, event, uid, payload, limit, media=None):
+    async def invoke(self, name, event, uid, payload, limit, media=None, *, command_sender=None):
         row, m = self.config[name], self.entries[name]
         perms = m["permissions"]
         scope = m["scope"]
@@ -1194,7 +1878,12 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                    data=payload, mode=row["mode"], time=time.time(), account={})
         if m["api_version"]>=3:self.context_v3(name,ctx)
         if "read_profile" in perms:
+            if m.get("report_api") and event == "on_command" and command_sender:
+                allowed = [u for u in row["accounts"] if self._report_account(name,u,command_sender,payload)]
+                ctx["data"] = dict(payload, report_accounts=allowed)
             ctx["profiles"]=self.profiles(name)
+            if event=="on_command" and m.get("report_api"):
+                ctx["profiles"]={a:v for a,v in ctx["profiles"].items() if a in ctx["data"].get("report_accounts", [uid])}
         if event=="on_command" and m["api_version"]==1:
             ctx["data"]={k:v for k,v in payload.items() if k not in ("group","message_id")}
         if not uid and event == "on_timer" and "read_stats" in perms:
@@ -1223,6 +1912,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             ctx["api"]=v4.custom_results(self,name,event,uid,ctx["data"],settings,ctx.get("imports",{}))
             if ctx["api"] is None:
                 return {}
+        v4.resolve_definitions(m,ctx)
         started = time.monotonic()
         stats = self.stats.setdefault(name, dict(calls=0, errors=0, streak=0, ms=0))
         stats["calls"] += 1
@@ -1267,7 +1957,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 self.state[name] = next_state
             if m["api_version"]>=2 and "job" in result and event not in ("on_stop","on_task_done","on_task_error","on_delivery"):
                 require(event not in (DECISIONS|{"before_bait_plan"}) or (event=="on_command" and "reply" in perms and row["mode"]!="observe"))
-                if not self.enqueue(name,event,uid,payload,result["job"],media):
+                if not self.enqueue(name,event,uid,payload,result["job"],media,command_sender):
                     return {}
             if exports:
                 self.publish_values(name,uid,payload,exports)
@@ -1312,7 +2002,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             stats["ms"] = round(1000*(time.monotonic()-started), 1)
 
 
-    async def dispatch(self, event, uid, payload=None, only=None, media=None):
+    async def dispatch(self, event, uid, payload=None, only=None, media=None, *, command_sender=None):
         if event in v4.HOOKS and self.routes:
             choice=await self.hook(event,uid,payload or {})
             if choice is not None:
@@ -1337,7 +2027,10 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 if only and name != only or not self.active(name, uid):
                     continue
                 m, row = self.entries[name], self.config[name]
-                if uid and data.get("group") and not self.permitted(name,uid,data["group"]):
+                if event=="on_command" and data.get("group"):
+                    if not self.command_permitted(name,uid,data["group"],data["command"],command_sender):
+                        continue
+                elif uid and data.get("group") and not self.permitted(name,uid,data["group"]):
                     continue
                 if uid and event in DECISIONS and not data.get("group") and self.config[name].get("groups",{}).get(uid) is not None:
                     target=str(self.p._acc_get_for(uid,"group_b" if event=="before_cast" else "group_a",""))
@@ -1350,7 +2043,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     break
                 if event=="on_command" and m["api_version"]>=2 and (row["mode"]=="observe" or "reply" not in m["permissions"]):
                     continue
-                response = await self.invoke(name, event, uid, data, min(.2 if decision else .6, left),media)
+                response = await self.invoke(name, event, uid, data, min(.2 if decision else .6, left),media,
+                                             **({"command_sender":command_sender} if command_sender else {}))
                 if event in v4.EVENTS and only:
                     return response
                 if event=="on_command" and m["api_version"]>=2 and "job" in response and not response.get("reply"):
@@ -1462,6 +2156,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
 
     def start(self):
         self.started = True
+        self.refresh_commands()
         if self.subs:
             self.refresh_media()
             job = asyncio.create_task(self.prepare())
@@ -1510,9 +2205,17 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
 
     def view(self):
         active = {n for names in self.subs.values() for n in names}
-        return dict(features=v4.FEATURES,providers=self.choices(),routes=self.routes,accounts=[u for u in self.p._all_uins() if u.isdigit()],
+        from .item_catalog import CATALOG
+        accounts = [u for u in self.p._all_uins() if u.isdigit()]
+        states = getattr(self.p, "_accounts", {})
+        nicknames = {}
+        for uid in accounts:
+            alias = getattr(self.p, "_acc_get_for", lambda *args: "")(uid,"display_name","")
+            nicknames[uid] = str(alias or states.get(uid,{}).get("nickname") or "").strip()[:48]
+        return dict(features=v4.FEATURES,providers=self.choices(),routes=self.routes,accounts=accounts,
+                    nicknames=nicknames,items={str(k):v[0] for k,v in CATALOG.items()},
                     groups={u:sorted(self.groups(u)) for u in self.p._all_uins() if u.isdigit()},
-                    plugins=[dict(manifest=m,widget=self.widgets.get(k,"") if k in active else "",previous=(self.root/(k+".previous")).is_file(),panel=self.cards.get(k,""), queued=len(self.queues.get(k,())),
+                    plugins=[dict(manifest=m,ui=self.panel_data.get(k,{}) if k in active else {},widget=self.widgets.get(k,"") if k in active else "",previous=(self.root/(k+".previous")).is_file(),panel=self.cards.get(k,""), queued=len(self.queues.get(k,())),
                                   busy=bool(k in self.runners and not self.runners[k].done()), config=self.config[k], stats=self.stats.get(k, {}),
                                   active=k in active, pending=k in self.pending_restart)
                              for k,m in self.entries.items()],
@@ -1525,6 +2228,26 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
     async def _change(self, body):
         action = body["action"]
         name = body.get("id")
+        if action in ("pond_save","pond_manual"):
+            require(name=="auto_pond" and self.entries.get(name,{}).get("pond_bridge"), "需要原始签名版自动查鱼塘")
+            row = self.config[name]
+            require(body.get("confirm")==row["sha256"], "请重新确认插件")
+            if action=="pond_manual":
+                self.pond_start(manual=True)
+                return self.view()
+            enabled = body["enabled"]
+            require(type(enabled) is bool)
+            accounts = list(dict.fromkeys(u for u in row["accounts"]+list(self.p._all_uins()) if u in self.p._all_uins()))
+            settings = dict(pond_time=body["time"],enabled_all=enabled,auto_switch=enabled,
+                            pond_from=row["settings"].get("pond_from","") if row["enabled"] else v4.switch_clock()[0],
+                            extra_groups=row["settings"].get("extra_groups",""),bot=row["settings"].get("bot",""))
+            if enabled:
+                require(any(re.fullmatch(r"[1-9]\d{4,11}",str(self.p._acc_get_for(u,"game_bot_qq","") or settings["bot"]).strip())
+                            for u in accounts),"请先在主程序配置钓鱼机器人 QQ")
+                require(not self.pond_running,"查询中，请完成后再调整时间")
+            body = dict(body,config=dict(enabled=enabled,mode="enhance",accounts=accounts,settings=settings,overrides={},groups={}))
+            action = "save"
+            self.pond_retry = 0
         config = deepcopy(self.config)
         entries = self.entries.copy()
         pending = self.pending_restart.copy()
@@ -1622,6 +2345,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             self.generation += 1
             await self.stop_jobs()
             self.cards.pop(name,None)
+            for key in changed:
+                self.panel_data.pop(key,None)
             self.history.clear()
             self.waits.clear()
             for n in changed:
@@ -1727,6 +2452,9 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     folder=self.data/n/"files"/"reports"
                     files=await asyncio.to_thread(lambda: sorted(folder.glob("*.png"),key=lambda p:p.stat().st_mtime, reverse=True))
                     return web.json_response({"files":[p.name for p in files[:40]]})
+                if self.entries[n].get("pond_bridge") and self.pond_enabled():
+                    self.pond_start(manual=True)
+                    return web.json_response(self.view())
                 uid=str(data.get("uid",""))
                 require(uid and n in self.subs.get("on_panel",()) and self.active(n,uid))
                 await self.dispatch("on_panel",uid,{},only=n)
@@ -1782,11 +2510,17 @@ class PluginMixin(v4.StrategyMixin):
         p = self.plugins
         parts = raw.split(maxsplit=1)
         if not parts:return False
+        sender = str(event.get_sender_id() or "")
+        parts[0] = parts[0].replace("\u200b","").lstrip("\ufeff")
+        if parts[0].startswith("／"):
+            parts[0] = "/" + parts[0][1:]
         for n in p.subs.get("on_command",()):
-            if p.active(n,uid) and p.permitted(n,uid,str(group)):
-                parts[0]=p.entries[n].get("aliases",{}).get(parts[0],parts[0])
-        if not any(parts[0] in p.entries[n]["commands"] and p.active(n, uid) and p.permitted(n,uid,str(group))
-                   for n in p.subs.get("on_command", ())):
+            command = p.entries[n].get("aliases",{}).get(parts[0],parts[0])
+            if (command in p.entries[n]["commands"] and p.active(n,uid)
+                    and p.command_permitted(n,uid,str(group),command,sender)):
+                parts[0] = command
+                break
+        else:
             return False
         if not self.enabled or self.dry_run or not self._console_allowed(event):
             return False
@@ -1803,14 +2537,16 @@ class PluginMixin(v4.StrategyMixin):
         p = self.plugins
         if generation != p.generation:
             return
-        result = await p.dispatch("on_command", uid, {"command":parts[0], "args":parts[1][:300] if len(parts)>1 else "", "group":str(group), "message_id":str(event.message_obj.message_id or "")})
+        sender = str(event.get_sender_id() or "")
+        result = await p.dispatch("on_command", uid, {"command":parts[0], "args":parts[1][:300] if len(parts)>1 else "", "group":str(group), "message_id":str(event.message_obj.message_id or "")},
+                                  command_sender=sender)
         if result.get("reply") and self.enabled and not self.dry_run and self._console_allowed(event):
             reply = " ".join(result["reply"].split()).replace("[", "［")
             end = time.monotonic()+300
             name = result["name"]
             while generation == p.generation and name in p.subs.get("on_command", ()):
                 if (not self.enabled or self.dry_run or not self._console_allowed(event)
-                        or not p.active(name, uid) or group not in (self.group_a, self.group_b)):
+                        or not p.active(name, uid) or not p.command_permitted(name,uid,str(group),parts[0],sender)):
                     return False
                 if self._profit_ready(group) and not self._pending_charm() and uid not in self._receipts:
                     ok = await self._send(group, "[插件] "+reply, with_at=False, reason="plugin.reply")

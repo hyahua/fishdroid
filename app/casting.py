@@ -273,6 +273,10 @@ class CastingMixin:
             cmd = cmd.replace("渎神", "").strip()
             if not cmd:
                 return False
+        if self._state.get("better_wangji_pending"):
+            use = getattr(self._item_extension(), "wangji_use", None)
+            if not use or not await use(self, cmd, reason):
+                return False
         cmd, followup = self._item_hook("twin_before", cmd, act, reason, default=(cmd, None))
         if not cmd:
             return False
@@ -399,6 +403,13 @@ class CastingMixin:
 
     def _pond_upgrade_due(self, today: str | None = None) -> bool:
         """今天还没发过「升级鱼塘」就返回 True。"""
+        target = self._state.get("pond_upgrade_group")
+        if target:
+            host = getattr(self,"plugins",None)
+            if (target == self.group_b and host and getattr(host,"pond_enabled",lambda:False)()
+                    and host.inherited_b(self._current_uin())):
+                return True
+            self._state.pop("pond_upgrade_group",None)
         if not self.pond_upgrade_enabled():
             return False
         today = today or datetime.now().strftime("%Y-%m-%d")
@@ -429,6 +440,7 @@ class CastingMixin:
             return False
         ok = await self.cmd_pond_upgrade()
         if ok:
+            self._state.pop("pond_upgrade_group",None)
             self._state["pond_upgrade_date"] = today
             self._state["pond_upgrade_pending"] = True
             self._state["pond_upgrade_sent_ts"] = time.time()

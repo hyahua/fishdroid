@@ -403,6 +403,10 @@ class RuntimeMixin:
         if ticket:
             uid, priority, expiry, reason, text = ticket
             self._local_block.set(True)
+            host = getattr(self,"plugins",None)
+            if (reason in ("cast.auto.cast","pond") and host and hasattr(host,"hold_cast")
+                    and (str(group_id) != str(self.group_b) or host.hold_cast(uid))):
+                return False
             if (uid != self._current_uin() or time.monotonic() > expiry or not self.enabled
                     or self.dry_run or (priority >= 2 and uid in self._receipts and reason != "item.retry25")
                     or (reason == "plugin.reply" and not self._profit_ready(group_id))

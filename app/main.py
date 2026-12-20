@@ -35,7 +35,7 @@ from .plugin_install import InstallHooks
 from .auto_shop import ShopMixin
 from .fast_events import Hubs
 
-VERSION = "6.2.2"
+VERSION = "6.4.0"
 
 
 _qr_middleware = _qr_console = None
@@ -61,7 +61,7 @@ def _connect_guard():
         adapter = import_module(f"{__package__}.anchor")
         if hasattr(adapter, "ANCHOR_SRC"):
             _component_channel = Channel(adapter, VERSION, adapter.ROOT,
-                                         "android" if os.getenv("FISH_CLOUD_ANDROID") else "pc")
+                                         "android" if os.getenv("FISH_CLOUD_ANDROID") or os.getenv("FISH_ANDROID_APP_CODE") else "pc")
     qr_name = f"{__package__}.qr_compat_{suffix}"
     if find_spec(qr_name) and find_spec(f"{__package__}.anchor"):
         flow = import_module(qr_name)

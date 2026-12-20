@@ -161,7 +161,194 @@ def custom_results(host, name, event, uid, data, settings, imports=None):
 
 
 
+# Scalar definitions operate only on already-authorized event snapshots.
+CAPABILITIES = {"item_rules":1, "item_context":1, "custom_api":1, "api_sharing":1,
+                "image_filter":1, "threshold_fallback":1, "group_reply_v2":2,
+                "report_targets_v3":3, "encounters":1, "group_switch":1, "shop_plan":1,
+                "api_definitions":1, "api_providers":1, "plugin_ui":1}
+_ARITY = {"coalesce":(1,8), "sum":(1,8), "min":(1,8), "max":(1,8),
+          "sub":(2,2), "mul":(2,2), "div":(2,2), "count":(1,1), "choose":(3,3),
+          "eq":(2,2), "gt":(2,2), "ge":(2,2), "contains":(2,2)}
+
+def validate_definitions(m):
+    defs = m.get("api_definitions", {})
+    if "api_definitions" not in m:
+        return
+    check(m["api_version"] == 4 and isinstance(defs, dict) and 1 <= len(defs) <= 24)
+    prior = set(m.get("custom_api", {}))
+    for key, spec in defs.items():
+        check(KEY.fullmatch(key) and key not in prior and key not in CAPABILITIES
+              and isinstance(spec, dict) and set(spec) == {"event","op","args","version"})
+        check(spec["event"] in m["events"] and type(spec["version"]) is int and 1 <= spec["version"] <= 99)
+        check(isinstance(spec["op"],str) and spec["op"] in _ARITY)
+        lo, hi = _ARITY[spec["op"]]
+        check(isinstance(spec["args"],list) and lo <= len(spec["args"]) <= hi)
+        for val in spec["args"]:
+            if not isinstance(val, dict):
+                check(type(val) in (bool,int,float,str) and len(str(val)) <= 160
+                      and (not isinstance(val,float) or math.isfinite(val)))
+                continue
+            check(set(val)=={"ref"} and isinstance(val["ref"],str))
+            path = val["ref"].split(".")
+            check(2 <= len(path) <= 6 and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_]{0,63}",p) for p in path))
+            scope, field = path[:2]
+            check(scope in ("data","settings","account","imports","api"))
+            if scope == "settings":
+                check(field in m["schema"])
+            if scope == "imports":
+                check(field in m.get("api_imports",{}))
+            if scope == "api":
+                check(field in prior and defs.get(field,m.get("custom_api",{}).get(field))["event"] == spec["event"])
+            if scope == "account" and field not in ACCOUNT_FIELDS:
+                need = {"items":"read_bag","wave":"read_effects","today":"read_stats","policy":"read_policy"}.get(field)
+                check(need and need in m["permissions"])
+        prior.add(key)
+
+def _scalar(value):
+    if isinstance(value,str) and len(value) <= 1024 or type(value) is bool:
+        return value
+    if type(value) in (float,int) and abs(value) <= 1e15:
+        return value
+    return None
+
+def _compute(op, args):
+    if op == "count":
+        return len(args[0]) if isinstance(args[0], (str,list,dict)) else None
+    a = [_scalar(v) for v in args]
+    if op == "coalesce":
+        return next((v for v in a if v is not None), None)
+    if op == "choose":
+        return (a[1] if a[0] else a[2]) if type(a[0]) is bool else None
+    if op in ("eq","ge","gt","contains"):
+        return matches(a[0],op,a[1])
+    if not all(type(v) in (int,float) for v in a):
+        return None
+    if op in ("min","max","sum"):
+        return _scalar({"min":min,"max":max,"sum":sum}[op](a))
+    if op == "div":
+        return _scalar(a[0]/a[1]) if a[1] else None
+    return _scalar(a[0]-a[1] if op=="sub" else a[0]*a[1])
+
+def resolve_definitions(m, ctx):
+    if not m.get("api_definitions"):
+        return
+    def resolve(arg):
+        if not isinstance(arg,dict):
+            return arg
+        value = ctx
+        for field in arg["ref"].split("."):
+            if isinstance(value,dict):
+                value = value.get(field)
+            elif isinstance(value,list) and field.isdigit() and int(field)<len(value):
+                value = value[int(field)]
+            else:
+                return None
+        return value
+    versions = ctx.setdefault("api_versions",{})
+    values = ctx.setdefault("api",{})
+    for key,spec in m["api_definitions"].items():
+        if spec["event"] == ctx["event"]:
+            values[key] = _compute(spec["op"], [resolve(arg) for arg in spec["args"]])
+            versions[key] = spec["version"]
+            if key not in ctx["capabilities"]:
+                ctx["capabilities"].append(key)
+
+
+
+def switch_clock():
+    now = time.time()+28800
+    return time.strftime("%Y%m%d",time.gmtime(now)), now % 86400
+
+def choose_group(scores, previous):
+    if not isinstance(scores,dict):
+        return None
+    valid = {g:v for g,v in scores.items() if isinstance(g,str) and re.fullmatch(r"[1-9][0-9]{4,11}",g)
+             and isinstance(v,list) and len(v)==2 and isinstance(v[0],str) and type(v[1]) is int and 0<v[1]<=99}
+    return max(valid, default=None, key=lambda g:(valid[g][0]=="宝涡",valid[g][1],g==previous,-int(g)))
+
+def validate_ui(m):
+    """Declarative presentation only. Actions still use the normal host checks."""
+    if "ui" not in m:
+        return
+    ui = m["ui"]
+    check(m["api_version"] == 4 and isinstance(ui, dict) and type(ui.get("version")) is int
+          and ui["version"] == 1 and set(ui) <= {"version","description","fields","groups","quick"})
+    schema = m["schema"]
+    def text(v, limit=48):
+        check(isinstance(v,str) and 0 < len(v.strip()) <= limit)
+    if "description" in ui:
+        text(ui["description"],160)
+    fields = ui.get("fields",{})
+    check(isinstance(fields,dict))
+    kinds = {"time":"string","hour":"integer","account":"string","items":"string","style":"select"}
+    for key, layout in fields.items():
+        check(key in schema and isinstance(layout,dict)
+              and set(layout) <= {"label","hint","control","when"})
+        if "label" in layout:
+            text(layout["label"])
+        if "hint" in layout:
+            text(layout["hint"],160)
+        if "control" in layout:
+            kind = layout["control"]
+            check(isinstance(kind,str) and kinds.get(kind)==schema[key]["type"])
+            if kind=="hour":
+                check(schema[key].get("min")==0 and schema[key].get("max")==23)
+        if "when" in layout:
+            cond = layout["when"]
+            check(isinstance(cond,dict) and set(cond)=={"key","equals"} and
+                  isinstance(cond["key"],str) and cond["key"] in schema and cond["key"]!=key)
+            other = schema[cond["key"]]
+            value = cond["equals"]
+            check(type(value) is type(other["default"]) and
+                  (other["type"]!="select" or value in other["options"]))
+    groups = ui.get("groups",[])
+    check(isinstance(groups,list) and len(groups)<=12)
+    seen = set()
+    for g in groups:
+        check(isinstance(g,dict) and set(g)<={"title","fields","advanced"}
+              and type(g.get("advanced",False)) is bool)
+        text(g.get("title"))
+        check(isinstance(g.get("fields"),list) and g["fields"])
+        for k in g["fields"]:
+            check(isinstance(k,str) and k in schema and k not in seen)
+            seen.add(k)
+    quick = ui.get("quick",[])
+    check(isinstance(quick,list) and len(quick)<=6)
+    seen.clear()
+    for k in quick:
+        check(isinstance(k,str) and k not in seen and (k in m.get("actions",{}) or
+              (k=="$panel" and "panel" in m["permissions"]) or
+              (k=="$page" and "custom_page" in m["permissions"])))
+        seen.add(k)
+
+
+def panel_ui(m, payload):
+    check(m["api_version"]==4 and "panel" in m["permissions"] and isinstance(payload,dict)
+          and set(payload)<={"stats","chart","progress"}, "插件面板格式或权限无效")
+    for key, limit in (("stats",6),("chart",16)):
+        rows=payload.get(key,[])
+        check(isinstance(rows,list) and len(rows)<=limit)
+        for r in rows:
+            check(isinstance(r,dict) and set(r)=={"label","value"} and isinstance(r["label"],str)
+                  and 0<len(r["label"])<=40)
+            val=r["value"]
+            check((type(val) in (int,float) and abs(val)<=1e12) or
+                  (key=="stats" and isinstance(val,str) and len(val)<=48))
+    if "progress" in payload:
+        n=payload["progress"]
+        check(type(n) in (int,float) and 0<=n<=100)
+    return deepcopy(payload)
+
+
+
 def validate_manifest(m):
+    validate_definitions(m)
+    if "group_reply_setting" in m:
+        key = m["group_reply_setting"]
+        check(m["api_version"]==4 and "reply" in m["permissions"] and "on_command" in m["events"]
+              and isinstance(key,str) and m["schema"].get(key,{}).get("type")=="boolean"
+              and m["schema"][key]["default"] is False)
+
     validate_sharing(m)
     if "custom_api" in m:
         validate_custom_api(m)
