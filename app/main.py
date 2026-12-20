@@ -29,8 +29,10 @@ from .runtime_524 import RuntimeMixin
 
 from .plugins_530 import Plugins, PluginMixin
 from .plugin_install import InstallHooks
+from .auto_shop import ShopMixin
+from .fast_events import Hubs
 
-VERSION = "6.1.1"
+VERSION = "6.1.2"
 
 
 def _connect_guard():
@@ -56,7 +58,7 @@ class ConsolePlugins(InstallHooks, Plugins):
     """Add explicit installation tasks to the console plugin manager."""
 
 
-class Main(PluginMixin, RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
+class Main(ShopMixin, PluginMixin, RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
              CastingMixin, StaminaMixin, RecordsMixin, MessagesMixin, ProfitMixin,
              LoopMixin, OfferingMixin, ConsoleMixin, CommandMixin):
     VERSION = VERSION
@@ -72,7 +74,7 @@ class Main(PluginMixin, RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, State
         self._discard_busy = set()
         self._rare_images = {}
         self._rare_tasks = set()
-        self.hubs = hubs
+        self.hubs = Hubs(self, hubs)
         self._init_config(conf)
         if _sync_aliases:
             _sync_aliases(self._get("custom_sentence_map", ""))

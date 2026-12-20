@@ -162,6 +162,8 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         "app/receiver_527.py",
         "app/plugin_api4.py",
         "app/plugin_install.py",
+        "app/auto_shop.py",
+        "app/fast_events.py",
         "app/reel_words.py",
         "app/send_text.py",
         "app/snapshots.py",
@@ -212,6 +214,16 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
     pc["app/main.py"] = pc["app/main.py"].replace(
         b"from .plugins_530 import", f"from .{module} import".encode()
     )
+    # Older installers retain unversioned platform files, including previous manual patches.
+    for basename in ("auto_shop", "fast_events"):
+        versioned = basename + "_" + version.replace(".", "_")
+        filename = f"app/{versioned}.py"
+        pc[filename] = pc[f"app/{basename}.py"]
+        shared.add(filename)
+        marker = f"from .{basename} import".encode()
+        if pc["app/main.py"].count(marker) != 1:
+            raise ValueError(f"Unexpected import for {basename}")
+        pc["app/main.py"] = pc["app/main.py"].replace(marker, f"from .{versioned} import".encode())
     android = {"fish-new/" + n: pc[n] for n in sorted(shared)}
     suffix = version.replace(".", "_")
     for platform, prefix, entries in (("windows", "", pc), ("android", "fish-new/", android)):
