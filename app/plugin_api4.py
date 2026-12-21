@@ -162,7 +162,7 @@ def custom_results(host, name, event, uid, data, settings, imports=None):
 
 
 # Scalar definitions operate only on already-authorized event snapshots.
-CAPABILITIES = {"query_identity":1,"item_rules":1, "item_context":1, "custom_api":1, "api_sharing":1,
+CAPABILITIES = {"host_bindings":1, "query_identity":1,"item_rules":1, "item_context":1, "custom_api":1, "api_sharing":1,
                 "image_filter":1, "threshold_fallback":1, "group_reply_v2":2,
                 "report_targets_v3":3, "encounters":1, "group_switch":1, "shop_plan":1,
                 "api_definitions":1, "api_providers":1, "plugin_ui":1}
@@ -339,6 +339,32 @@ def panel_ui(m, payload):
         check(type(n) in (int,float) and 0<=n<=100)
     return deepcopy(payload)
 
+
+
+def register_bindings(m):
+    """Capabilities express requirements. Bindings describe executable, validated hooks."""
+    for k in ("memory_binding","integrated","compat_error","report_bridge","pond_bridge","pond_ui"):
+        m.pop(k, None)
+    native = {}
+    if m.get("api_version") == 4:
+        if "item_rules" in m:
+            native["item_rules"] = 1
+        for spec in m.get("providers", {}).values():
+            native["provider." + spec["feature"]] = 1
+        for event in m["events"]:
+            native["event." + event] = 1
+        for key, spec in m.get("api_providers", {}).items():
+            native["api." + key] = spec["version"]
+    if "host_bindings" in m:
+        required = m["host_bindings"]
+        check(m.get("api_version")==4 and isinstance(required,dict) and 0<len(required)<=64,
+              "host_bindings 需要 API 4 和非空接口版本表")
+        check(m.get("requires_capabilities",{}).get("host_bindings")==1,
+              "请声明 requires_capabilities.host_bindings 为 1")
+        for key, rev in required.items():
+            check(type(rev) is int and 1<=rev<=native.get(key,0),
+                  "缺少对应声明或功能版本不兼容 · "+key[:60])
+    m["bindings"] = native
 
 
 def validate_manifest(m):

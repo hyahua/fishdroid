@@ -216,7 +216,7 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         b"from .plugins_530 import", f"from .{module} import".encode()
     )
     # Older installers retain unversioned platform files, including previous manual patches.
-    for basename in ("auto_shop", "fast_events", "item_extensions", "private_update"):
+    for basename in ("auto_shop", "fast_events", "item_extensions", "private_update", "plugin_install"):
         versioned = basename + "_" + version.replace(".", "_")
         filename = f"app/{versioned}.py"
         pc[filename] = pc[f"app/{basename}.py"]
@@ -287,6 +287,10 @@ def main() -> None:
         files = android_files(app, args.local_overlay)
         write_zip(args.out / f"fishnew-hotfix-{release}.zip", sign_hotfix(files, release, args))
     else:
+        import subprocess
+        import sys
+        subprocess.run([sys.executable, "-B", "-X", "utf8", str(ROOT/"tools/market_check.py")],
+                       cwd=ROOT, check=True)
         cloud_release(app, version, args)
 
 

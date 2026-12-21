@@ -833,7 +833,7 @@ class PluginAPI3:
                     minimum = version(entry["min_core_version"])
                     items[n] = {key: entry[key] for key in
                                 ("id","name","version","min_core_version","api_version","size","sha256")}
-                    items[n]["integrated"] = entry["sha256"] == RETIRED_PATCH
+                    items[n]["integrated"] = entry["sha256"] in RETIRED_PATCHES
                     items[n]["compatible"] = minimum <= version(self.p.VERSION) and entry["api_version"] <= 4
             except (KeyError, TypeError, ValueError, RecursionError) as exc:
                 raise ValueError("插件目录格式错误，请稍后刷新") from exc
@@ -1026,9 +1026,10 @@ def unpack(raw, root, engine, platform):
         require(api==4 and isinstance(needs,dict) and version(m.get("min_core_version","0.0.0"))>=version("6.2.0"))
         for key,rev in needs.items():
             available = v4.CAPABILITIES.get(key,m.get("api_definitions",{}).get(key,m.get("api_providers",{}).get(key,{})).get("version",0))
-            require(type(rev) is int and 1 <= rev <= available, "主程序或插件未提供所需接口")
+            require(type(rev) is int and 1 <= rev <= available, "主程序或插件未提供所需接口 "+key[:60])
             if key in ("item_rules","item_context"):require("read_bag" in m["permissions"])
             if key in ("report_targets_v3","encounters"):require({"read_profile","read_stats"}<=set(m["permissions"]))
+    v4.register_bindings(m)
     m["trusted"] = trusted
     m["signed"] = "manifest.sig" in files
     m["sha256"] = digest(raw)
@@ -1083,6 +1084,7 @@ def worker():
 
 # API 2. A short-lived child owns imports, decoding and disk-heavy operations.
 RETIRED_PATCH = "5d057c556e2e3c953520c62ec81532152ab4df5f248d5e51e37488cd6e8b9148"
+RETIRED_PATCHES = {RETIRED_PATCH, "7a2238d313c1d660406f477aada68cb997f339512c941238315ebf59b407e8bd"}
 POND_UI_SHA = "72589cf169d34ca5e4069d3dcc46029eb30eae4b639eb2787c703a3155a51cd2"
 POND_SHA = "33e506b56180eef01da2488b5be2e283e489e85a4a78eda80c0eb7da4e13693b"
 
@@ -1722,6 +1724,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         self.root = root / "plugins"
         self.data = root / "plugin-data"
         self.index = self.root / "installed.json"
+        self.unloaded = {}
+        self.load_errors = {}
         self.platform = "android" if os.environ.get("FISH_ANDROID_APP_CODE") or sys.platform.startswith("linux") else "windows"
         self.entries = {}
         self.config = {}
@@ -1758,13 +1762,18 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                         require(ID.fullmatch(name) and re.fullmatch("[0-9a-f]{64}", row["sha256"]))
                         m = self.inspect(self.path(row).read_bytes())
                         require(m["id"] == name and m["sha256"] == row["sha256"])
-                        if not m["trusted"] or m.get("integrated"):
+                        if not m["trusted"] or m.get("integrated") or m.get("compat_error"):
                             row["enabled"] = False
                         self.validate(m, row, False)
                         self.entries[name] = m
                         self.load_state(name)
                     except Exception as e:
-                        self.note(name, "加载失败 "+type(e).__name__)
+                        # Retain unparsed settings when a different plugin is saved.
+                        # Never add a failed entry to live subscriptions or publish its contents.
+                        if ID.fullmatch(name):
+                            self.unloaded[name] = row
+                            self.load_errors[name] = str(e)[:100] if type(e) is ValueError else type(e).__name__
+                            self.note(name, "加载失败 "+self.load_errors[name])
                 self.config = {k:self.config[k] for k in self.entries}
                 self.reindex()
             except Exception:
@@ -1772,7 +1781,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 self.config, self.entries, self.subs = {}, {}, {}
 
     async def store_config(self,updated):
-        await asyncio.to_thread(save,self.index,encode(updated))
+        await asyncio.to_thread(save,self.index,encode({**self.unloaded, **updated}))
 
     def action_request(self, body):
         name = body.get("id")
@@ -1813,7 +1822,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
     def inspect(self, raw):
         m = unpack(raw, self.root, self.p.VERSION, self.platform)
         # Reviewed legacy task formats. Do not run their on-disk installers.
-        m["integrated"] = m["signed"] and m["sha256"] == RETIRED_PATCH
+        m["integrated"] = m["signed"] and m["sha256"] in RETIRED_PATCHES
         if m["integrated"]:
             m["install_patch"] = False
         m["pond_ui"] = m["signed"] and m["id"]=="auto_pond" and m["sha256"]==POND_UI_SHA
@@ -1831,6 +1840,12 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             m["schema"]["pond_time"]=dict(type="string",scope="global",default="00:00",label="查鱼塘时间")
             m["schema"]["install_patch"]["label"]="允许本体协调午夜切群"
             m["schema"]["restore_patch"]["label"]="停用切群接管"
+        if m["pond_bridge"]:
+            m["bindings"]["group_switch"] = 1
+            m["install_patch"] = False
+        if m.get("install_patch"):
+            m["compat_error"] = "插件依赖已停用的源码补丁，请迁移到功能注册接口"
+            m["install_patch"] = False
         return m
 
     def path(self, row):
@@ -1867,6 +1882,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             if editing:require(set(vals)<=self.groups(a),"群不在账号当前范围内")
         if row["enabled"]:
             require(not m.get("integrated"),"该补丁已集成，无需启用")
+            require(not m.get("compat_error"),m.get("compat_error", ""))
             require(not m.get("missing_modules"),"运行环境缺少依赖")
             require(m["trusted"], "未签名插件需要在设备上核准 SHA-256")
             require(accounts or m["scope"] == "global", "请先选择生效账号")
@@ -2061,7 +2077,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     if not self.live(stale,self.generation):await self.drop_worker(stale)
                 self.refresh_media()
                 self.note(name, "连续异常 5 次，已停用")
-                await asyncio.to_thread(save, self.index, encode(self.config))
+                await self.store_config(self.config)
                 if not self.subs:
                     if self.timer:
                         self.timer.cancel()
@@ -2313,6 +2329,10 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 and not (action=="save" and name=="auto_pond" and body.get("config",{}).get("enabled") is False)
                 and not (action=="remove" and name=="auto_pond")):
             raise ValueError("查塘中，请先停止或等待查询完成")
+        if action == "disable_all":
+            for failed in self.unloaded.values():
+                if isinstance(failed, dict):
+                    failed["enabled"] = False
         if action in ("pond_save","pond_manual"):
             require(name=="auto_pond" and self.entries.get(name,{}).get("pond_bridge"), "需要原始签名版自动查鱼塘")
             row = self.config[name]
@@ -2352,6 +2372,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             name = m["id"]
             if action == "inspect":
                 return {"manifest":m, "exists":name in entries}
+            require(not m.get("compat_error"),m.get("compat_error",""))
             require(body.get("confirm") == m["sha256"], "请确认安装包摘要")
             require(len(entries) < 40 or name in entries, "最多安装 40 个插件")
             prev = config.get(name, {})
@@ -2471,7 +2492,10 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                         await asyncio.wait_for(self.rpc({"evict":name}), .3)
                     except Exception:
                         await self.kill()
-            await asyncio.to_thread(save, self.index, encode(config))
+            await self.store_config(config)
+            if action == "install":
+                self.unloaded.pop(name, None)
+                self.load_errors.pop(name, None)
             self.config, self.entries, self.pending_restart = config, entries, pending
             if action in ("install","reload"):
                 self.stats.pop(name, None)

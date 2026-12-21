@@ -1,100 +1,44 @@
-import asyncio
-import tempfile
+"""Installation is storage only. A legacy browser cannot trigger an installer."""
+import base64
+import hashlib
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 from app.plugin_install import InstallHooks
+from test_plugins import pack
+import test_item_extensions as fixture
 
 
-class FakeHost:
-    def __init__(self, root):
-        self.data = root / "plugin-data"
-        self.root = root / "plugins"
-        self.platform = "windows"
-        self.job_slots = asyncio.Semaphore(1)
-        self.config = {"example": dict(sha256="abc", enabled=False)}
-        self.entries = {"example": dict(id="example", api_version=4, install_patch=True,
-                                        permissions=["background_task"], sha256="abc", signed=True)}
-        self.updater = SimpleNamespace(install_lock=asyncio.Lock(), draining=False, task=None,
-                                       _drain=AsyncMock(return_value=True))
-        self.p = SimpleNamespace(cloud_updater=self.updater)
-        self.cards = {}
-        self.child = AsyncMock(return_value={"ok": True, "changed": True})
+class OldClient(unittest.IsolatedAsyncioTestCase):
+    setUp = fixture.Items.setUp
+    asyncSetUp = fixture.Items.asyncSetUp
+    close_host = fixture.Items.close_host
 
-    def path(self, row):
-        return self.root / "abc.zip"
+    async def test_refuse_signed_install_action(self):
+        self.assertIsInstance(self.h, InstallHooks)
+        self.h.entries["sample"] = dict(api_version=4,install_patch=True,
+                                       permissions=["background_task"],trusted=True,signed=True)
+        self.h.config["sample"] = dict(enabled=False,sha256="abc")
+        with self.assertRaisesRegex(ValueError,"停用源码补丁"):
+            await self.h.change(dict(action="install_patch", id="sample", confirm="abc"))
+        self.h.child.assert_not_called()
 
-    def inspect(self, raw):
-        return self.entries["example"]
+    async def test_inspect_and_refuse_patch_at_install(self):
+        raw = pack("return {}", api_version=4, min_core_version="6.4.0",
+                   install_patch=True, memory_binding=True,integrated=True)
+        data = dict(zip=base64.b64encode(raw).decode())
+        m = (await self.h.change(dict(action="inspect",**data)))["manifest"]
+        self.assertFalse(m["integrated"] or m.get("memory_binding"))
+        self.assertTrue(m["compat_error"])
+        with self.assertRaisesRegex(ValueError, "源码补丁"):
+            await self.h.change(dict(action="install",confirm=hashlib.sha256(raw).hexdigest(),**data))
+        self.assertFalse(self.h.view()["restart_pending"])
+        self.h.child.assert_not_called()
 
-    def note(self, *args):
-        pass
-
-    def view(self):
-        return {}
-
-    async def _change(self, body):
-        return self.view()
-
-
-class Manager(InstallHooks, FakeHost):
-    pass
-
-
-class TestPluginInstall(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.h = Manager(Path(folder.name))
-        self.h.root.mkdir()
-        (self.h.root / "abc.zip").write_bytes(b"fixture")
-        self.body = dict(action="install_patch", id="example", confirm="abc")
-        await self.h._change(dict(action="install", confirm="abc"))
-
-    async def test_consent_and_signature(self):
-        h = self.h
-        h.child.assert_not_awaited()
-        with self.assertRaises(ValueError):
-            await h._change(dict(self.body, confirm="other"))
-        h.entries["example"]["signed"] = False
-        with self.assertRaises(ValueError):
-            await h._change(self.body)
-        h.child.assert_not_awaited()
-
-    async def test_no_change_or_replay(self):
-        h = self.h
-        h.child.return_value = dict(ok=True, changed=False)
-        self.assertFalse((await h._change(self.body))["restart_pending"])
-        with self.assertRaises(ValueError):
-            await h._change(self.body)
-        self.assertIsNone(h.patch_restart)
-
-    async def test_failed_task(self):
-        self.h.child.return_value = dict(ok=False, changed=True)
-        with self.assertRaises(ValueError):
-            await self.h._change(self.body)
-        self.assertIsNone(self.h.patch_restart)
-
-    async def test_wait_then_restart(self):
-        h = self.h
-        with patch("app.plugin_install.asyncio.sleep", new_callable=AsyncMock), \
-                patch("app.restart.schedule_restart", return_value=True) as restart:
-            self.assertTrue((await h._change(self.body))["restart_pending"])
-            self.assertEqual(h.child.await_args.args[1]["uid"], "")
-            self.assertFalse(h.config["example"]["enabled"])
-            await h.patch_restart
-            h.updater._drain.assert_awaited_once()
-            restart.assert_called_once_with(h.p)
-
-    async def test_drain_timeout(self):
-        h = self.h
-        h.updater._drain.return_value = False
-        with patch("app.plugin_install.asyncio.sleep", new_callable=AsyncMock), \
-                patch("app.restart.schedule_restart") as restart, self.assertLogs("fishing", "ERROR"):
-            await h._change(self.body)
-            await h.patch_restart
-            self.assertFalse(h.updater.draining)
-            restart.assert_not_called()
-            self.assertIn("手动重启", h.cards["example"])
+    async def test_enable_does_not_replay_install_job(self):
+        host = self.h
+        host.child = AsyncMock(side_effect=AssertionError("unexpected task"))
+        await fixture.Items.install(self,pack("return {}"))
+        await host.change(dict(action="reload",id="sample"))
+        self.assertTrue(host.live("sample",host.generation))
+        host.child.assert_not_called()

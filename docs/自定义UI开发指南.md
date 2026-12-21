@@ -301,3 +301,11 @@ manifest.ui 为布局声明。plugins 数组每项的 ui 保存该插件最近�
 ## 6.4.1 文字身份查询
 
 GET /api/plugins 返回 capabilities.query_identity 为 1，且已安装插件的操作声明 query 为 identity 时，展示插件提供的按钮名称，并把 query_identity 权限标为「查游戏昵称和 ID」。确认框需列明将由所选账号在群 A 逐个 @ 游戏机器人发送「我是谁」以及允许写入的字段。沿用 action_start、action_status 和 action_stop。发送后显示「等待文字回复」。完成后重新读取账号覆盖，保留字符串 ID 的前导零。旧核心缺少该能力时提示升级，不要改发其他指令。
+
+## 6.5.0 插件运行状态
+
+当 GET /api/plugins 的 capabilities.host_bindings 为 1 时，读取每一项的 registration。enabled 为保存的开关，registered 表示已加入调度，accounts 为仍在本机且有有效群授权的账号。takeover 只列出当前已绑定道具规则或独占提供器的账号，features 按账号给出实际功能键。bindings 是已通过检查的接口版本表。不要把已注册显示为所有账号已接管。
+
+state 可取 disabled、pending、waiting、registered、bound、partial、unbound、fallback、incompatible 或 integrated。优先显示 reason，并在详情里按账号展示 features。使用 textContent 显示所有文字。加载失败且无法解析清单的项目列在顶层 load_errors 中。发生冲突、模式变化或授权撤回后重新读取最新状态。
+
+移除补丁安装与重启轮询。manifest.compat_error 非空时提示迁移，禁用安装与启用。integrated 为真时只提供移除旧包的选项。旧界面的 install_patch 请求会被拒绝。仍按原有摘要确认流程安装、启用与选择功能接管。

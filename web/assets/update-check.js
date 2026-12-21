@@ -1199,35 +1199,8 @@ body.lake-ui{flex-direction:column}
     input.onchange=async()=>{try{const f=input.files[0];if(f)await fn(f)}catch(e){alert(e.message)}};
     input.click();
   };
-  const usesPatch=m=>m.signed&&m.api_version===4&&m.install_patch===true&&m.permissions.includes("background_task");
-  const patchNotice=m=>m.integrated?"\n已集成，无需再安装。":m.memory_binding?"\n本体已支持此插件。授权启用后刷新页面即可，无需重启。":usesPatch(m)?"\n本次安装将运行签名补丁，修改主程序文件。若有改动，控制台将在收竿后自动重启。插件仍需单独授权启用。":"";
-  async function installed(data,m){
-    if(!usesPatch(m)||!data.console_start){render(data);return}
-    let result;
-    try{
-      result=await api({action:"install_patch",id:m.id,confirm:m.sha256});
-    }catch(e){render(data);throw e}
-    render(result);
-    if(!result.restart_pending)return;
-    const banner=document.createElement("div");
-    banner.setAttribute("role","status");
-    banner.style.cssText="position:fixed;inset:12px 12px auto;z-index:2147483647;background:#173c35;color:#fff;padding:14px;border-radius:10px;text-align:center";
-    banner.textContent="补丁已安装，等待收竿并重启控制台。重启完成后本页将自动刷新。";
-    (document.querySelector("dialog[open]")||document.body).append(banner);
-    const until=Date.now()+660000;
-    while(Date.now()<until){
-      await new Promise(resolve=>setTimeout(resolve,1500));
-      try{
-        const current=await api();
-        if(current.console_start&&current.console_start!==result.console_start){
-          location.reload();return
-        }
-        if(!current.restart_pending){banner.remove();render(current);return}
-      }catch{/* 服务切换时连接会暂时断开。 */}
-    }
-    banner.remove();
-    alert("未确认控制台重启，请检查服务状态和插件日志。");
-  }
+  const patchNotice=m=>m.integrated?"\n已集成，无需再安装。":m.compat_error?"\n"+m.compat_error:m.memory_binding?"\n授权后通过本体道具接口生效。":"";
+  function installed(data){render(data)}
   async function install(f){
     if(f.size>12582912)throw Error("插件包最大 12 MiB，API 1 最大 384 KiB");
     const bytes=new Uint8Array(await f.arrayBuffer());
@@ -1269,7 +1242,8 @@ body.lake-ui{flex-direction:column}
     el(top,"b","插件中心");
     const close=button(top,"关闭",()=>{if(discard())dlg.close()});
     const box=part(dlg,"hub640"),tools=row(box);
-    el(tools,"b","已安装 "+data.plugins.length+"  ·  运行中 "+data.plugins.filter(x=>x.active).length);
+    el(tools,"b","已安装 "+data.plugins.length+"  ·  已注册 "+data.plugins.filter(x=>x.registration?.registered??x.active).length);
+    for(const [id,why] of Object.entries(data.load_errors||{}))el(box,"p",id+" 兼容检查失败，已保留配置 · "+why);
     const browse=button(tools,"插件市场",()=>{market.open=!market.open;market.hidden=!market.open;if(market.open)market.scrollIntoView({block:"nearest"})},true);
     const menu=fold(box,"管理");
     tools.append(menu);
@@ -1418,7 +1392,7 @@ body.lake-ui{flex-direction:column}
       el(rail,"h3","还没有安装插件");el(rail,"p","从插件市场选择需要的功能。");
       button(rail,"浏览插件",()=>browse.click(),true);
     }
-    list.forEach(({manifest:m,config,stats,active,pending,panel,queued,busy,previous,item_status,ui},i)=>{
+    list.forEach(({manifest:m,config,stats,active,pending,panel,queued,busy,previous,item_status,ui,registration:reg},i)=>{
       const id=m.id,tile=part(rail,"card640"),card=part(grid,"detail640");
       card.dataset.plugin=id;tile.dataset.entry=id;card.hidden=true;
       screens.set(id,{tile,card});
@@ -1426,7 +1400,15 @@ body.lake-ui{flex-direction:column}
       const detail=row(card),title=el(detail,"b",m.name);
       el(detail,"small","v"+m.version);
       const enabled=!!config.enabled;
-      const state=el(tile,"small",m.integrated?"已集成 · 无需启用":(active?"运行中":pending?"待重启":enabled?"等待依赖":"未启用")+" · "+(config.accounts.length?config.accounts.length+" 个账号":m.scope==="global"?"全局":"未选账号"),active?"on640":"");
+      const label=reg?reg.reason+(reg.state==="registered"&&config.accounts.length?" · "+reg.accounts.length+"/"+config.accounts.length+" 个账号":""):(active?"已注册":pending?"待重启":enabled?"等待依赖":"未启用");
+      const state=el(tile,"small",label,reg?["bound","registered"].includes(reg.state)?"on640":"":active?"on640":"");
+      if(reg&&["partial","unbound","waiting","fallback","incompatible","bound"].includes(reg.state)){
+        el(card,"p",reg.reason);
+        for(const uid of config.accounts){
+          const bound=reg.features[uid]||[];
+          el(card,"small",(data.nicknames?.[uid]||"尾号 "+uid.slice(-4))+" · "+(bound.map(k=>k==="item_rules"?"道具规则":data.features?.[k]||k).join("、")||(reg.accounts.includes(uid)?"未接管":"待授权")));
+        }
+      }
       const quick=part(tile,"quick640"),task=part(tile,"progress640");
       const prefs=button(quick,"设置",()=>openCard(id));prefs.className="settings640";
       const line=row(sorted);el(line,"span",config.priority+" · "+m.name);
@@ -1445,9 +1427,13 @@ body.lake-ui{flex-direction:column}
       switcher.className="switch640";switcher.setAttribute("role","switch");
       switcher.setAttribute("aria-label","启用"+m.name);
       switcher.setAttribute("aria-checked",String(enabled));
-      switcher.disabled=!!m.integrated;
+      switcher.disabled=!!(m.integrated||m.compat_error);
       let togglePond=null;
       if(m.ui?.description)el(card,"p",m.ui.description);
+      if(m.compat_error){
+        button(card,"卸载插件",async()=>{if(discard()&&confirm("卸载 "+m.name+"？"))render(await api({action:"remove",id,purge:false}))});
+        return;
+      }
       if(m.integrated){
         el(card,"p","主程序已包含此修复，可直接卸载旧补丁。");
         button(card,"卸载补丁",async()=>{if(discard()&&confirm("卸载 "+m.name+"？"))render(await api({action:"remove",id,purge:false}))});
@@ -1490,7 +1476,7 @@ body.lake-ui{flex-direction:column}
           for(const r of info.ui?.stats||[]){
             const cell=part(cells,"");el(cell,"small",r.label);el(cell,"b",r.value);
           }
-          state.textContent=running?"查询中":!enabled?"未启用":ready?"自动选号 · "+targets.length+" 个授权账号":"请检查账号授权";
+          state.textContent=running?"查询中":reg&&enabled&&!reg.registered?reg.reason:!enabled?"未启用":ready?"自动选号 · "+targets.length+" 个授权账号":"请检查账号授权";
           lock();clearTimeout(timer);
           if(running)timer=setTimeout(poll,1800);
         }

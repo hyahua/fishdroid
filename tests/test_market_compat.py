@@ -1,0 +1,178 @@
+"""Exercise the actual distribution in a temporary console, without protocol delivery."""
+import base64
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import test_item_extensions as fixture
+from app.main import ConsolePlugins
+
+A, B, G = fixture.A, fixture.B, fixture.G
+folder = Path(os.getenv("MARKET_CURRENT_DIR", "not-supplied"))
+
+
+class Registrations(unittest.IsolatedAsyncioTestCase):
+    setUp = fixture.Items.setUp
+    asyncSetUp = fixture.Items.asyncSetUp
+    close_host = fixture.Items.close_host
+    raw = fixture.Items.raw
+    install = fixture.Items.install
+    restart = fixture.Items.restart
+
+    def status(self, name):
+        return next(r["registration"] for r in self.h.view()["plugins"] if r["manifest"]["id"] == name)
+
+    async def test_registration_survives_host_upgrade(self):
+        m = await self.install(self.raw(min_core_version="6.5.0", requires_capabilities={"host_bindings":1},
+                             host_bindings={"item_rules":1,"event.on_panel":1}), [A,B],
+                             overrides={A:{"keep":4}})
+        self.assertEqual(self.status("sample")["takeover"], [A,B])
+        await self.restart()
+        self.assertEqual(self.h.item_source(A)["2"]["reserve"], 4)
+        self.assertEqual(self.status("sample")["state"], "bound")
+        await self.install(self.raw("collision"), [A])
+        self.assertEqual(self.status("sample")["state"], "partial")
+        self.assertEqual(self.status("sample")["takeover"], [B])
+        self.assertEqual(self.status("collision")["state"], "fallback")
+        await self.h.change(dict(action="remove", id="collision"))
+        self.assertEqual(self.status("sample")["state"], "bound")
+        await self.h.change(dict(action="save",id="sample",confirm=m["sha256"],config={"groups":{A:[]}}))
+        self.assertEqual(self.status("sample")["takeover"], [B])
+        self.h.child.assert_not_called()
+
+    async def test_invalid_bindings(self):
+        for value in ({"item_rules":True},{"provider.reel":1},{"item_rules":2},{"event.on_image":1},{}):
+            with self.assertRaises(ValueError):
+                self.h.inspect(self.raw(requires_capabilities={"host_bindings":1},host_bindings=value))
+        m = self.h.inspect(self.raw(bindings={"admin":1},pond_ui=True, memory_binding=True))
+        self.assertFalse(m["pond_ui"] or m.get("memory_binding") or "admin" in m["bindings"])
+
+    async def test_bad_archive_survives_unrelated_save(self):
+        await self.install(self.raw())
+        path = self.h.path(self.h.config["sample"])
+        raw = path.read_bytes()
+        path.write_bytes(b"damaged")
+        await self.restart()
+        self.assertIn("sample", self.h.view()["load_errors"])
+        self.assertFalse(self.h.item_source(A))
+        await self.install(self.raw("other"), [B])
+        self.assertIn("sample", json.loads(self.h.index.read_bytes()))
+        path.write_bytes(raw)
+        await self.restart()
+        self.assertEqual(self.status("sample")["takeover"], [A])
+
+    async def test_unsupported_patch_cannot_replace_active_plugin(self):
+        await self.install(self.raw())
+        data = self.raw(install_patch=True)
+        with self.assertRaises(ValueError):
+            await self.h.change(dict(action="install",zip=base64.b64encode(data).decode(),
+                                     confirm=hashlib.sha256(data).hexdigest()))
+        self.assertEqual(self.status("sample")["state"], "bound")
+        self.h.child.assert_not_called()
+
+
+@unittest.skipUnless(os.getenv("MARKET_CURRENT_DIR"), "run tools/market_check.py with the live catalog")
+class SignedMarket(unittest.IsolatedAsyncioTestCase):
+    setUp = fixture.Items.setUp
+    asyncSetUp = fixture.Items.asyncSetUp
+    close_host = fixture.Items.close_host
+    install = fixture.Items.install
+    restart = fixture.Items.restart
+    status = Registrations.status
+
+    async def test_original_market_packages(self):
+        enqueue = ConsolePlugins.enqueue
+        def no_backfill(host, name, event, uid, payload, job, *args, **kwargs):
+            if (name=="fish_report" and event=="on_start" and job.get("kind")=="backfill"
+                    and set(job) <= {"kind","encounters","invalid_groups"}):
+                return True
+            return enqueue(host,name,event,uid,payload,job,*args,**kwargs)
+        background = patch.object(ConsolePlugins,"enqueue",no_backfill)
+        background.start()
+        self.addCleanup(background.stop)
+        automatic = patch.object(ConsolePlugins,"pond_start")
+        automatic.start()
+        self.addCleanup(automatic.stop)
+        rows = json.loads((folder/"catalog.json").read_bytes())["plugins"]
+        self.assertGreater(len(rows), 0)
+        for row in rows:
+            name = row["id"]
+            with self.subTest(plugin=name, version=row["version"]):
+                raw = (folder/(name+".zip")).read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), row["sha256"])
+                self.assertEqual(len(raw), row["size"])
+                platform = self.h.platform
+                for target in ("windows", "android"):
+                    self.h.platform = target
+                    m = self.h.inspect(raw)
+                    self.assertTrue(m["signed"] and m["trusted"])
+                    self.assertEqual((m["id"],m["version"]), (name,row["version"]))
+                    self.assertFalse(m.get("install_patch") or m.get("compat_error"))
+                self.h.platform = platform
+                if m["integrated"]:
+                    self.assertEqual(name,"pond_fix630")
+                    with self.assertRaisesRegex(ValueError,"已集成"):
+                        await self.install(raw, trusted=False)
+                    self.assertEqual(self.status(name)["state"],"integrated")
+                else:
+                    await self.install(raw, trusted=False)
+                    self.assertTrue(self.status(name)["registered"])
+                    await self.exercise(m)
+                    self.h.child.assert_not_called()
+                    await self.restart()
+                    self.assertTrue(self.status(name)["registered"])
+                    self.assertEqual(self.h.config[name]["accounts"], [A])
+                    await self.exercise(m)
+                    await self.h.change(dict(action="save", id=name, config={"enabled":False}))
+                    self.assertEqual(self.status(name)["state"], "disabled")
+                    self.assertFalse(self.h.live(name,self.h.generation))
+                self.h.child.assert_not_called()
+                await self.h.change(dict(action="remove",id=name))
+
+    async def exercise(self, m):
+        name = m["id"]
+        h = self.h
+        if name == "auto_pond":
+            self.assertTrue(h.pond_enabled())
+            with patch.object(h,"pond_start") as start:
+                h.action_request(dict(action="action_start",id=name,accounts=[A],key="pond_query",confirm=m["sha256"]))
+                start.assert_called_once_with(manual=True)
+            return
+        if name == "better_items":
+            self.assertTrue(h.legacy_active(A) and not h.legacy_active(B))
+            self.assertEqual(self.status(name)["takeover"],[A])
+        if name == "strategy_demo":
+            if not h.routes:
+                self.assertEqual(self.status(name)["state"],"unbound")
+                key = next(r["key"] for r in h.choices() if r["feature"]=="reel")
+                from app.main import Plugins
+                module = sys.modules[Plugins.__module__]
+                await h.select_provider(dict(uid=A,feature="reel",key=key),module.save,module.encode)
+            self.assertEqual(self.status(name)["takeover"],[A])
+            self.assertEqual(h.provider("reel", A, G)[0],name)
+            self.assertIsNone(h.provider("reel", B, G))
+        event, data = {
+            "strategy_demo":("on_decide",dict(provider="fast",feature="reel",reason="auto.bite")),
+            "hello_fish":("on_command",dict(command="/问好")),
+            "income_sum":("on_timer",dict(income={A:2})),
+            "item_preview":("before_item_plan",dict(items=["25"])),
+            "poetry_offering":("before_offering",dict(group=G,threshold_fallback=True))
+        }.get(name,("on_panel",{}))
+        if event not in m["events"]:
+            event = m["events"][0]
+        async with h.lock:
+            # Exercise the real worker; stop at the boundary of poster rendering.
+            with patch.object(h,"enqueue",return_value=True) as queued:
+                result = await h.invoke(name,event,"" if m["scope"]=="global" else A,data,6)
+            for args, _ in queued.call_args_list:
+                self.assertEqual(args[1], "on_panel")
+                self.assertNotIn("install_patch",args[4])
+        self.assertEqual(h.stats[name]["errors"],0,list(h.logs)[-2:])
+        if name == "strategy_demo":
+            self.assertEqual(result["text"],"收竿")
+        if name == "poetry_offering":
+            self.assertTrue(result.get("answer"))

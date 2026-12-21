@@ -143,11 +143,15 @@ class ItemBindings:
         m.pop("memory_binding", None)
         if m["id"] == LEGACY and m["sha256"] in REVIEWED_PACKAGES and m["signed"]:
             # These labels are presentation metadata. Do not edit the signed ZIP.
+            m.pop("compat_error", None)
+            m["bindings"]["item_rules"] = 1
             m["memory_binding"] = True
             m["install_patch"] = False
             m["schema"]["install_patch"]["label"] = "自动接入道具规则（无需改写文件）"
             m["schema"]["restore_patch"]["label"] = "暂停接管并恢复内置策略"
         if "item_rules" in m:
+            if m.get("compat_error"):
+                raise ValueError(m["compat_error"])
             resolve_rules(m, {k:v["default"] for k,v in m["schema"].items()})
         return m
 
