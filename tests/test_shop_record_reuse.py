@@ -8,7 +8,11 @@ from test_auto_shop import A, B, event
 
 class RecordReuse(unittest.IsolatedAsyncioTestCase):
     setUp = fx.Flow.setUp
-    asyncSetUp = fx.Flow.asyncSetUp
+    async def asyncSetUp(self):
+        window=patch.object(shop.a,"midnight_window",return_value=True)
+        window.start()
+        self.addCleanup(window.stop)
+        await fx.Flow.asyncSetUp(self)
     close_host = fx.Flow.close_host
     install = fx.Flow.install
     restart = fx.Flow.restart
@@ -106,6 +110,23 @@ class RecordReuse(unittest.IsolatedAsyncioTestCase):
         scan=self.s.funding.scans[A]
         self.assertEqual((scan["nick"],scan["id"]),("新名","00123"))
         self.assertEqual(self.sent(),["商店","我是谁","商店"])
+
+    async def test_midnight_carry_requires_proof_and_no_intervening_cost(self):
+        self.s=await self.start_market()
+        now=57630
+        self.s.current(A,57590)["purchase_ts"]=57561
+        self.s.current(A,now)
+        self.snapshot(3000)
+        state=self.p._state
+        state.update(last_reel_ts=0,last_record_ts=57565,stats_last_ts=57600)
+        source=state["shop_record_source"]
+        source.update(sent=57560,ts=57565)
+        self.assertIsNone(self.s.record_balance(A,now,shopping=True))
+        source.update(sent=57562)
+        self.assertIsNone(self.s.record_balance(A,now))
+        self.assertEqual(self.s.record_balance(A,now,shopping=True),3000)
+        source.pop("coins")
+        self.assertIsNone(self.s.record_balance(A,now,shopping=True))
 
     async def test_normal_record_path(self):
         from app.daily_stats import DailyStats

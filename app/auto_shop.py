@@ -101,8 +101,15 @@ def bag_counts(boxes, rows):
                 item_catalog.CATALOG[row["id"]][1])
             if not section:
                 continue
-            sizes = [int(m[1]) for b in boxes if (m := re.fullmatch(
-                section + r"(\d+)[件项个]", clean(b["text"])))]
+            # OCR may split “一消耗品” and “4件” into adjacent boxes.
+            sizes = []
+            for y, label in parser.section_headers(boxes):
+                if label != section:
+                    continue
+                for b in boxes:
+                    if abs(b["y0"]-y) <= 12 and (m := re.fullmatch(
+                            rf"(?:.{{0,2}}{section})?(\d+)[件项个]",clean(b["text"]))):
+                        sizes.append(int(m[1]))
             entries = [i for i in items if i.get("section") == section]
             if sizes == [len(entries)] and len({i["id"] for i in entries}) == len(entries):
                 result[row["id"]] = 0
@@ -479,7 +486,8 @@ class Funding:
             options=self.h.options(self.name,u)
             if options.get("funding_member") and options.get("funding_enabled"):
                 return True
-        if not setting or row.get("pending"):
+        if (not setting or row.get("pending") or
+                row.get("bought") and s.owner==u and s.private.get(u,{}).get("from_record") is False):
             return False
         scope=setting[0]
         record=self.e.doc["rounds"].setdefault(self.name+"."+scope,{})
@@ -509,15 +517,13 @@ class Funding:
             if coins is None:
                 if s.owner == u:
                     s.release(u)
-                return True  # No owner or wait: normal fishing may refresh the record.
+                # No transfers with a pre-reel record. Own purchases still reserve the upgrade.
+                return s.record_balance(u,now,shopping=True) is None
             data=s.private.setdefault(u,{})
             data.update(coins=coins,from_record=True)
             ids=whitelist(setting[4])
             cards=[] if row.get("done") else s.selected(row,ids)
-            rows=s.inventory(row,cards,now)
-            if rows is None:
-                await s.fetch_bag(u,row,now)
-                return True
+            rows=s.candidates(row,cards,now)
             data["rows"]=rows
             binding=self.binding(u,setting)
             if not binding.get("id"):
@@ -564,7 +570,7 @@ class Shop:
         self.private = {}
         self.seen = set()
 
-    def record_balance(self, uid, now):
+    def record_balance(self, uid, now, *, shopping=False):
         """A real post-reel record, never a midnight baseline or income delta."""
         p = self.p
         state = p._accounts.get(uid, {})
@@ -573,15 +579,24 @@ class Shop:
             return None
         sent = source.get("sent")
         coins = state.get("stats_last_coins")
-        if (type(sent) not in (int, float) or not 0 <= now-sent < 900 or day(sent) != day(now)
+        reel = state.get("last_reel_ts") or 0
+        # A purchase can use the last observed amount as a spending ceiling.
+        # Never project reel income, or use that ceiling for a transfer.
+        if shopping and self.before_record():
+            reel = 0
+        carry = (shopping and midnight_window(now) and source.get("coins")==coins
+                 and type(sent) in (int,float) and day(sent)!=day(now))
+        if (type(sent) not in (int, float) or not 0 <= now-sent < 900 or (day(sent) != day(now) and not carry)
                 or type(coins) is not int or coins < 0 or coins != state.get("coins")
                 or source.get("uid") != uid or source.get("group") != p.group_a or source.get("bot") != p.game_bot
                 or type(source.get("ts")) not in (float, int)
-                or source["ts"] != state.get("stats_last_ts") or source.get("ts") != state.get("last_record_ts")
+                or (not carry and source["ts"] != state.get("stats_last_ts"))
+                or source["ts"] != state.get("last_record_ts")
+                or sent <= self.book.get("last_debit",{}).get(uid,0)
                 or any(sent <= self.book.get("accounts", {}).get(uid, {}).get(k, 0)
                        for k in ("transfer_ts", "purchase_ts"))
                 or state.get("pond_upgrade_pending")
-                or any(sent <= (state.get(k) or 0) for k in ("last_reel_ts", "pond_upgrade_sent_ts"))):
+                or sent <= max(reel,state.get("pond_upgrade_sent_ts") or 0)):
             return None
         return coins
 
@@ -598,11 +613,14 @@ class Shop:
         if self.book.get("day") != today:
             posts = self.book.get("posts", {})
             for who, old in self.book.get("accounts", {}).items():
-                if old.get("bought") and not old.get("done"):
+                if old.get("bought",0)>old.get("refreshed_count",0) and not old.get("done"):
                     posts.setdefault(who, self.book["day"])
                 if old.get("pending"):
                     self.log(who, "昨日订单未确认，不跨日重发，请核对群记录")
-            self.book = dict(day=today, accounts={}, posts=posts, identities=self.book.get("identities",{}))
+            debits = {who:max(old.get("purchase_ts",0),old.get("transfer_ts",0))
+                      for who,old in self.book.get("accounts",{}).items()}
+            self.book = dict(day=today, accounts={}, posts=posts, identities=self.book.get("identities",{}),
+                             last_debit=debits)
             self.owner = self.wait = None
             self.delay.clear()
             self.private.clear()
@@ -636,6 +654,26 @@ class Shop:
                 and st.get("refresh_reason") in ("shortage","starhole_items")
                 and (st.get("record_ask_ts") or 0) < (st.get("refresh_ts") or 0) and not self.p._expect)
 
+    def purchase_window(self, now):
+        return midnight_window(now) or self.before_record()
+
+    def candidates(self, row, cards, now):
+        # Missing inventory must not start another OCR request. Only a confirmed
+        # capacity rejection requires a later normal bag showing free space.
+        result = []
+        for card in cards:
+            key = str(card["id"])
+            if key in row.get("deferred",{}):
+                continue
+            known = self.inventory(row,[card],now)
+            held = known[0]["held"] if known else row.get("retry_held",{}).get(key)
+            if held == card["cap"]:
+                # The server decides whether the account is still full.
+                held = None
+            left = row.get("remaining",{}).get(key,card["limit"])
+            result.append(dict(card,held=held or 0,left=left,unknown_held=held is None))
+        return result
+
     def selected(self, row, ids):
         return [c for c in self.book.get("cards", []) if c["id"] in ids
                 and str(c["id"]) not in row.get("handled", {})]
@@ -659,9 +697,9 @@ class Shop:
         sent = float(self.p._state.get("bag_asked_ts") or 0)
         if (self.enabled(uid) and 0 < sent <= time.time() <= sent+180
                 and exact_reply(event,uid,self.p.group_a,self.p.game_bot,sent)):
-            self.cache_bag(uid,boxes,sent)
+            self.cache_bag(uid,boxes,sent,normal=True)
 
-    def cache_bag(self, uid, boxes, sent):
+    def cache_bag(self, uid, boxes, sent, normal=False):
         domain = self.p.plugins.engine.domain(uid)
         cards = self.book.get("shelves",{}).get(domain,[])
         if not cards or self.book.get("day") != day(sent):
@@ -671,27 +709,26 @@ class Shop:
             return
         counts = bag_counts(boxes,cards)
         row["inventory"] = dict(domain=domain,ts=sent,held={str(k):v for k,v in counts.items()})
+        if normal:
+            for card in cards:
+                key = str(card["id"])
+                blocked = row.get("deferred",{}).get(key)
+                held = counts.get(card["id"])
+                if (blocked and blocked["domain"] == domain and sent > blocked["time"]
+                        and held is not None and held < card["cap"]):
+                    del row["deferred"][key]
+                    row.setdefault("retry_held",{})[key] = held
+                    if row.pop("waiting_space",False):
+                        row.pop("done",None)
+                    self.log(uid,card["name"]+" 已有空位，等待下个购买时机")
         self.save()
-
-    async def fetch_bag(self, uid, row, now):
-        # Outside midnight prefer an ordinary refresh. Never start a second refresh
-        # in front of a shortage when we cannot prove the inventory yet.
-        if now-self.last < max(2,self.p.min_interval):
-            return True
-        if not row.get("pending"):
-            if not midnight_window(now) or self.before_record() or row.get("bag_requested"):
-                self.release(uid)
-                return False
-            row["bag_requested"] = now
-            self.save()
-        self.owner = uid
-        return await self.send(uid,"bag","背包",now)
 
     def close(self, uid, row, reason):
         row["done"] = True
         row["reason"] = reason
-        if row.get("bought"):
+        if row.get("bought",0)>row.get("refreshed_count",0):
             self.book["posts"].setdefault(uid, self.book["day"])
+            row["refreshed_count"] = row["bought"]
         self.save()
         self.log(uid, reason)
         self.release(uid)
@@ -721,7 +758,7 @@ class Shop:
         def valid():
             return (self.wait is request and gen == p.plugins.generation and day(time.time()) == request["day"]
                     and group == p.group_a and bot == p.game_bot and self.ready(uid) and not p._state.get("pond_upgrade_pending")
-                    and (not order or (not p.plugins.engine.locked(uid) and order["id"] in whitelist(p.plugins.options(self.name, uid)["whitelist"])
+                    and (not order or (self.purchase_window(time.time()) and not p.plugins.engine.locked(uid) and order["id"] in whitelist(p.plugins.options(self.name, uid)["whitelist"])
                     and order["count"]*order["price"]<=self.funding.budget(uid,order["before"]))))
         content = [{"type":"at","data":{"qq":bot}}, {"type":"text","data":{"text":" "+text}}]
         try:
@@ -817,6 +854,21 @@ class Shop:
                 self.save()
                 self.owner=uid
                 return await self.send(uid,"shop","商店",now)
+            if not row.get("pending") and not self.purchase_window(now):
+                if self.owner==uid:
+                    self.release(uid)
+                if not row.get("done") and row.get("bought",0)>row.get("refreshed_count",0):
+                    self.book["posts"].setdefault(uid,self.book["day"])
+                    row["refreshed_count"]=row["bought"]
+                    self.save()
+                    return True
+                return False
+            if (self.before_record() and ids and not row.get("pending") and not row.get("done")
+                    and self.record_balance(uid,now,shopping=True) is not None and not p._state.get("pond_upgrade_pending")
+                    and (now-self.last < max(2,p.min_interval)
+                         or now-(p._state.get("last_send_ts") or 0)<p.min_interval)
+                    and now-p._state["refresh_ts"] < max(60,p.min_interval+5)):
+                return True
         if await self.funding.step(uid,now,row):
             transfer=self.funding.transaction(uid)
             if transfer and transfer["stage"]=="review":
@@ -835,7 +887,7 @@ class Shop:
             return self.owner == uid
         previous_data = self.private.get(uid, {})
         if not row.get("pending") and (previous_data.get("from_record") or "coins" not in previous_data):
-            balance = self.record_balance(uid, now)
+            balance = self.record_balance(uid, now, shopping=True)
             if balance is None:
                 self.release(uid)
                 return False
@@ -846,19 +898,22 @@ class Shop:
         if not selected and not row.get("pending"):
             self.close(uid, row, "本轮购买结束" if row.get("bought") else "没有可购的白名单商品")
             return bool(row.get("bought"))
-        if data.get("from_record") or data.get("rows") is None:
-            data["rows"] = self.inventory(row,selected,now)
-            if data["rows"] is None:
-                return await self.fetch_bag(uid,row,now)
         if row.get("pending"):
-            # Only a fresh record can reconcile an ambiguous payment.
+            # Only unresolved payments use isolated inventory and balance checks.
+            if not data.get("recheck_bag"):
+                return await self.send(uid,"bag","背包",now)
             return await self.send(uid, "coins", "钓鱼记录", now)
-        candidates = [r for r in data["rows"] if r["id"] in {s["id"] for s in selected}]
+        candidates = self.candidates(row,selected,now)
+        if not candidates and row.get("deferred"):
+            row["waiting_space"] = True
+            self.close(uid,row,"等待正常背包确认空位")
+            return bool(row.get("bought"))
         answer = await h.dispatch("on_action", uid, dict(key="shop_plan", group=p.group_a,
                                   cards=candidates, coins=self.funding.budget(uid,data["coins"])), only=self.name)
-        if (day(time.time()) != self.book["day"] or self.owner != uid or not self.enabled(uid)
+        if (not self.purchase_window(time.time()) or day(time.time()) != self.book["day"]
+                or self.owner != uid or not self.enabled(uid)
                 or self.private.get(uid) is not data
-                or (data.get("from_record") and self.record_balance(uid,time.time()) != data["coins"])):
+                or (data.get("from_record") and self.record_balance(uid,time.time(),shopping=True) != data["coins"])):
             self.release(uid)
             return False
         orders = answer.get("orders")
@@ -866,6 +921,8 @@ class Shop:
             self.retry(uid, row, now, "插件未返回购买计划")
             return False
         if not orders:
+            if row.get("deferred"):
+                row["waiting_space"] = True
             budget=self.funding.budget(uid,data["coins"])
             self.close(uid, row, f'本轮结束，已购 {row.get("bought",0)} 件，可用 {budget} 金币 · '+
                        "、".join(f'{c["name"]} 余{c["left"]} 持{c["held"]}/{c["cap"]}' for c in candidates))
@@ -876,7 +933,10 @@ class Shop:
                 not 0 < count <= min(card["left"], card["cap"]-card["held"], self.funding.budget(uid,data["coins"])//card["price"])):
             self.close(uid, row, "已拦截无效购买计划")
             return False
-        order = dict(card, count=count, before=data["coins"], sent=now)
+        order = dict(card, count=count, before=data["coins"], sent=now,
+                     previous_purchase=row.get("purchase_ts",0),
+                     ceiling=bool(data.get("ceiling") or data.get("from_record") and self.record_balance(uid,now) is None))
+        data.pop("recheck_bag",None)
         row["purchase_ts"] = now
         row["pending"] = order
         self.save()
@@ -887,10 +947,13 @@ class Shop:
         row.setdefault("handled", {})[str(pending["id"])] = left
         row["bought"] = row.get("bought", 0)+pending["count"]
         row.setdefault("remaining",{})[str(pending["id"])]=left
-        self.private.setdefault(uid, {}).update(coins=coins, from_record=False)
+        if pending.get("ceiling"):
+            coins=min(coins,pending["before"]-pending["count"]*pending["price"])
+        self.private.setdefault(uid, {}).update(coins=coins, from_record=False,
+                                               ceiling=bool(pending.get("ceiling")))
         self.funding.scans.pop(uid,None)
         self.save()
-        self.log(uid, f'确认 {pending["name"]} ×{pending["count"]}，剩余 {coins} 金币')
+        self.log(uid, f'确认 {pending["name"]} ×{pending["count"]}，本轮剩余预算上限 {coins} 金币')
 
     def apply_image(self, uid, request, text, boxes):
         row = self.current(uid, time.time())
@@ -918,6 +981,7 @@ class Shop:
             if order:
                 ids.add(order["id"])
             self.cache_bag(uid,boxes,request["time"])
+            data["recheck_bag"] = True
             data["rows"] = self.inventory(row,self.selected(row,ids),time.time())
             if data["rows"] is None:
                 if order:
@@ -941,7 +1005,7 @@ class Shop:
             if order:
                 match = next((r for r in data["rows"] if r["id"] == order["id"]), None)
                 n = order["count"]
-                if (match and match["held"] == order["held"]+n
+                if (match and not order.get("unknown_held") and match["held"] == order["held"]+n
                         and data["coins"] == order["before"]-n*order["price"]):
                     self.confirmed(uid, row, order, data["coins"], order["left"]-n)
                 elif (order.get("declined") and match and match["left"] == order["left"]
@@ -988,8 +1052,10 @@ class Shop:
             order = row.get("pending")
             if (active and request["kind"] == "buy" and order and reply["name"] == order["name"]
                     and reply["count"] == order["count"] and reply["cost"] == order["price"]*order["count"]
-                    and reply["coins"] == order["before"]-reply["cost"]
-                    and reply["held"] == order["held"]+order["count"]
+                    and (reply["coins"] == order["before"]-reply["cost"] or
+                         order.get("ceiling") and reply["coins"] > order["before"]-reply["cost"])
+                    and order["count"] <= reply["held"] <= order["cap"]
+                    and (order.get("unknown_held") or reply["held"] == order["held"]+order["count"])
                     and reply["left"] == order["left"]-order["count"]):
                 self.confirmed(uid, row, order, reply["coins"], reply["left"])
                 self.wait = None
@@ -1005,15 +1071,27 @@ class Shop:
                 self.private.pop(uid, None)
                 self.save()
             return False
-        if active and request["kind"] == "buy" and re.search("金币不足|售罄|达到.*上限|余额不足|今日限购", text):
+        if active and request["kind"] == "buy" and text:
             row = self.current(uid, now)
             order = row.get("pending")
-            if order and order["name"] in text and re.search("售罄|达到.*上限",text):
-                row.setdefault("handled", {})[str(order["id"])] = 0
+            sold = re.search(r"售罄|售完|今日.{0,8}(?:限购|买满)|当日.{0,8}限购|限购.{0,6}(?:上限|已满)",text)
+            full = re.search(r"背包.{0,6}(?:满|不足)|(?:持有|库存|数量|容量|堆叠).{0,10}上限|(?:达到|达到了|超过|已达).{0,6}上限",text)
+            if not (sold or full or re.search("金币不足|余额不足",text)):
+                return False
+            if order and (sold or full):
+                if any(c["name"] in text and c["id"]!=order["id"] for c in self.book["cards"]):
+                    return False
+                key = str(order["id"])
+                row["purchase_ts"] = order.get("previous_purchase",0)
+                if sold:
+                    row.setdefault("handled",{})[key] = 0
+                else:
+                    row.setdefault("deferred",{})[key] = dict(time=now,domain=self.scope)
+                    row.get("retry_held",{}).pop(key,None)
                 del row["pending"]
                 self.wait = None
                 self.save()
-                self.log(uid, order["name"]+" 已售罄或达到上限")
+                self.log(uid,order["name"]+(" 今日不可再买" if sold else " 持有已满，等待正常背包刷新"))
                 return True
             if order and re.search("金币不足|余额不足", text):
                 order["declined"] = True
@@ -1062,7 +1140,7 @@ class ShopMixin:
         if (len(values) == 1 and len(values[0]) <= 32 and re.fullmatch(NUM, values[0])
                 and number(values[0]) == state.get("stats_last_coins")):
             state["shop_record_source"] = dict(uid=uid, group=self.group_a, bot=self.game_bot,
-                                              sent=sent, ts=ts)
+                                              sent=sent, ts=ts, coins=state["stats_last_coins"])
 
     async def _tick_one(self):
         h = self.plugins
