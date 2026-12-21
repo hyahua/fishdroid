@@ -161,6 +161,7 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         "app/runtime_524.py",
         "app/receiver_527.py",
         "app/plugin_api4.py",
+        "app/plugin_api5.py",
         "app/plugin_install.py",
         "app/auto_shop.py",
         "app/fast_events.py",
@@ -216,10 +217,14 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         b"from .plugins_530 import", f"from .{module} import".encode()
     )
     # Older installers retain unversioned platform files, including previous manual patches.
-    for basename in ("auto_shop", "fast_events", "item_extensions", "private_update", "plugin_install"):
+    for basename in ("auto_shop", "fast_events", "item_extensions", "private_update", "plugin_install", "plugin_api5"):
         versioned = basename + "_" + version.replace(".", "_")
         filename = f"app/{versioned}.py"
         pc[filename] = pc[f"app/{basename}.py"]
+        if basename == "plugin_api5":
+            pc[path] = pc[path].replace(b"from . import plugin_api5 as",f"from . import {versioned} as".encode())
+            shop = "app/auto_shop_" + version.replace(".", "_") + ".py"
+            pc[shop] = pc[shop].replace(b"from .plugin_api5 import", f"from .{versioned} import".encode())
         if basename == "item_extensions":
             pc[filename] = pc[filename].replace(b"from .plugin_api4 import",f"from .{extension} import".encode())
         shared.add(filename)

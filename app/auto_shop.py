@@ -13,6 +13,8 @@ from pathlib import Path
 
 from . import item_catalog, ocr, parser
 from .components import Image
+from .plugin_api5 import chain, receipt as exact_reply, integer, need
+import uuid
 
 NAME = "auto_shop"
 CST = timezone(timedelta(hours=8))
@@ -123,10 +125,369 @@ def store(path, data):
     tmp.replace(path)
 
 
+
+class Funding:
+    """Single writer for the shared game scope. Only the plugin chooses allocations."""
+    def __init__(self,shop):
+        self.s=shop
+        self.h=shop.p.plugins
+        self.e=self.h.engine
+        self.name=shop.name
+        self.waiting={}
+        self.scans={}
+        self.planning=set()
+        self.blocked={}
+        self.offline=set()
+
+    def policy(self,u):
+        h,p,n=self.h,self.s.p,self.name
+        if not h.entries.get(n,{}).get("requires_capabilities",{}).get("shop_funding"):
+            return None
+        tok=p._UIN.set(u)
+        try:
+            if (not self.s.enabled(u) or not self.e.authorized(n,u,p.group_a) or
+                    h.config[n].get("targets",{}).get(u)!=self.e.target(u)):
+                return None
+            opts=h.options(n,u)
+            if not opts.get("funding_member") or not opts.get("funding_enabled"):
+                return None
+            return (self.e.domain(u),p.group_a,p.game_bot,p.pond_upgrade_amount(),opts.get("whitelist",""),
+                    opts.get("funding_mode","topup"),h.config[n]["sha256"])
+        finally:
+            p._UIN.reset(tok)
+
+    def budget(self,u,coins):
+        setting=self.policy(u)
+        return max(0,coins-setting[3]) if setting else coins
+
+    def ready(self,u):
+        p=self.s.p
+        token=p._UIN.set(u)
+        try:
+            hub=p.hubs.get(u)
+            return (hub and u in getattr(hub,"_connections",{}) and self.s.ready(u)
+                    and not p._state.get("pond_upgrade_pending") and not p.plugins.scan_window
+                    and p._state.get("phase") in ("idle","cooldown"))
+        finally:
+            p._UIN.reset(token)
+
+    def members(self,scope):
+        return {u:s for u in self.h.config[self.name]["accounts"]
+                if (s:=self.policy(u)) and s[0]==scope}
+
+    def limit(self,u,amount,now):
+        bounds=self.e.doc["limits"].get(u,{})
+        rows=[t for t in self.e.doc["transactions"].values()
+              if t["payer"]==u and day(t["time"])==day(now) and t["stage"]!="rejected"]
+        return (amount<=bounds.get("once",10**12) and len(rows)<bounds.get("count",10**9)
+                and sum(t["amount"] for t in rows)+amount<=bounds.get("daily",10**12))
+
+    def transaction(self,u):
+        return next((t for t in self.e.doc["transactions"].values()
+                     if u in (t["payer"],t["recipient"]) and t["stage"] not in ("complete","resolved","rejected")),None)
+
+    def mark(self,t,stage,reason=""):
+        t.update(stage=stage,reason=reason)
+        self.e.save()
+        if stage in ("complete","review","rejected"):
+            self.h.note(self.name,"调配 "+t["id"][:8]+" · "+stage+" "+reason)
+            self.h.emit("on_transaction",t["payer"],self.name,transfer_id=t["id"],round_id=t["round_id"],
+                        status=stage,amount=t["amount"],reason=reason,payer=t["refs"][0],recipient=t["refs"][1],group=t["group"])
+
+    def valid(self,t):
+        u,v=t["payer"],t["recipient"]
+        return (day(t["time"])==day(time.time()) and self.h.generation==t["gen"]
+                and all(self.policy(w)==t["settings"][w] and self.scans.get(w)==t["snap"][w]
+                        and time.time()-t["snap"][w]["time"]<240 for w in (u,v))
+                and self.e.doc["limits"].get(u,{})==t["limits"]
+                and self.budget(u,t["snap"][u]["balance"])>=t["amount"]
+                and not self.e.broken)
+
+    async def transmit(self,t,confirm=False):
+        u=t["payer"]
+        p=self.s.p
+        token=p._UIN.set(u)
+        try:
+            if t["stage"] in ("complete","rejected","resolved","review"):
+                return
+            if not self.valid(t):
+                self.mark(t,"review","授权、余额或设置变化")
+                return
+            if confirm:
+                while t["stage"]=="confirm_ready" and time.time()-t["sent"]<32 and not self.ready(u):
+                    await asyncio.sleep(.25)
+                if t["stage"]!="confirm_ready":
+                    return
+                if time.time()-t["sent"]>=32:
+                    self.mark(t,"review","确认窗口已关闭")
+                    return
+            elif t["stage"]!="planned":
+                return
+            if not self.valid(t):
+                self.mark(t,"review","授权、余额或设置变化")
+                return
+            if not self.ready(u) or not self.ready(t["recipient"]):
+                return
+            if self.s.wait or self.s.owner:
+                return
+            stage="confirm_sent" if confirm else "sent"
+            command="是" if confirm else f'赠送金币 {t["snap"][t["recipient"]]["id"]} {t["amount"]}'
+            t["sent"]=time.time()
+            self.mark(t,stage)
+            def valid():
+                return (t["stage"]==stage and time.time()-t["sent"]<10 and self.valid(t) and self.ready(u)
+                        and self.ready(t["recipient"]) and not self.s.wait)
+            try:
+                ok=await p._plugin_send_group(u,t["group"],chain(t["bot"],command),valid)
+            except Exception:
+                ok=False
+            if not ok and t["stage"]==stage:
+                self.mark(t,"review","发送结果不明")
+        finally:
+            p._UIN.reset(token)
+
+    def receive(self,event):
+        u=str(event.get_self_id())
+        t=self.transaction(u)
+        now=time.time()
+        if t and t["payer"]==u and t["stage"] in ("sent","confirm_sent"):
+            if not self.valid(t):
+                self.mark(t,"review","授权或身份变化")
+                return False
+            if not exact_reply(event,u,t["group"],t["bot"],t["sent"]) or now-t["sent"]>35:
+                return False
+            text=event.message_str.strip()
+            mid=str(event.message_obj.message_id)
+            if not mid or mid in t["messages"]:
+                return False
+            if t["stage"]=="sent" and re.fullmatch(
+                    r"将为"+re.escape(t["snap"][t["recipient"]]["nick"])+"赠送"+str(t["amount"])+r"金币哦，确定吗？",text):
+                t["messages"].append(mid)
+                self.mark(t,"confirm_ready")
+                self.e.supervise(self.name,("confirm",u),self.transmit(t,True))
+                return True
+            if t["stage"]=="confirm_sent" and re.fullmatch(r"赠送了"+str(t["amount"])+r"金币喵[~～]?",text):
+                t["messages"].append(mid)
+                self.mark(t,"verify")
+                for w in (u,t["recipient"]):
+                    self.s.private.pop(w,None)
+                return True
+        request=self.s.wait
+        if (request and request["kind"]=="identity" and request["uid"]==u
+                and 0<request["time"]<=now<=request["time"]+40
+                and exact_reply(event,u,request["group"],request["bot"],request["time"])):
+            text=unicodedata.normalize("NFKC",event.message_str)
+            names=re.findall(r"昵称(?:是|为|[:：])\s*[「『【]([^」』】\r\n]{1,40})[」』】]",text)
+            ids=re.findall(r"(?i)ID(?:是|为|[:：])\s*(\d{1,24})(?!\d)",text)
+            if len(names)==len(ids)==1 and names[0].strip() and self.policy(u):
+                self.s.private.setdefault(u,{})["identity"]=(names[0].strip(),ids[0])
+                self.s.wait=None
+                return True
+        return False
+
+    def verify(self,t,u,coins):
+        if t["stage"]!="verify" or u not in t["snap"] or not self.valid(t):
+            if t["stage"]=="verify":
+                self.mark(t,"review","复核条件变化")
+            return
+        t.setdefault("verified",{})[u]=coins
+        if len(t["verified"])<2:
+            self.e.save()
+            return
+        a,b=t["payer"],t["recipient"]
+        if (t["verified"][a]!=t["snap"][a]["balance"]-t["amount"]
+                or t["verified"][b]!=t["snap"][b]["balance"]+t["amount"]):
+            self.mark(t,"review","实际余额变化不符")
+            return
+        for w,value in t["verified"].items():
+            self.scans[w]["balance"]=value
+            self.scans[w]["time"]=time.time()
+        # Bind each remaining recommendation to the new, verified balances.
+        for later in self.e.doc["transactions"].values():
+            if later["round_id"]==t["round_id"] and later["stage"]=="queued":
+                for w in later["snap"].keys() & t["verified"].keys():
+                    later["snap"][w]=dict(self.scans[w])
+        self.mark(t,"complete")
+
+    def plan(self,inputs,reply,late):
+        need(set(reply)=={"revision","round_id","transfers"} and type(reply["revision"]) is int
+             and reply["revision"]==inputs["revision"] and reply["round_id"]==inputs["round_id"])
+        rows=reply["transfers"]
+        need(isinstance(rows,list) and len(rows)<=128)
+        known={x["ref"]:x for x in inputs["accounts"]}
+        spent={}
+        pairs=set()
+        for row in rows:
+            need(isinstance(row,dict) and set(row)=={"from","to","amount"})
+            a,b=row["from"],row["to"]
+            amount=integer(row["amount"],1)
+            need(a!=b and a in known and b in known and (a,b) not in pairs and (not late or b==late))
+            pairs.add((a,b))
+            spent[a]=spent.get(a,0)+amount
+            need(spent[a]<=known[a]["available"])
+        need(not set(spent).intersection(b for _,b in pairs))
+        if sum(x["available"] for x in known.values())<sum(x["reserve_gap"] for x in known.values()):
+            need(not rows)
+        return rows
+
+    async def allocate(self,u,scope,members,round_,now):
+        available={w:self.scans[w] for w in members if w in self.scans and self.scans[w]["settings"]==members[w]
+                   and now-self.scans[w]["time"]<240 and not self.e.locked(w) and w not in self.offline}
+        if u not in available:
+            return False
+        if len(available)!=len(members) and now-self.waiting.setdefault(scope,now)<150:
+            return False
+        if any(self.transaction(w) for w in members) or self.s.wait or self.s.owner:
+            return False
+        if len(available)<2:
+            round_["done"].append(u)
+            self.e.save()
+            return False
+        if len({v["nick"] for v in available.values()})!=len(available) or len({v["id"] for v in available.values()})!=len(available):
+            self.h.note(self.name,"身份冲突，跳过金币调配")
+            round_["done"]=list(set(round_["done"])|set(available))
+            self.e.save()
+            return False
+        if scope in self.planning:
+            return False
+        self.planning.add(scope)
+        try:
+            refs={uuid.uuid4().hex[:12]:w for w in available}
+            late=next(k for k,w in refs.items() if w==u) if round_["done"] else None
+            rr=round_["id"]
+            round_["rev"]+=1
+            data=dict(key="shop_funding_plan",round_id=rr,revision=round_["rev"],
+                      reason="late" if late else "daily",mode=members[u][5],target_ref=late,accounts=[])
+            for k,w in refs.items():
+                info=available[w]
+                reserve=members[w][3]
+                balance=info["balance"]
+                data["accounts"].append(dict(ref=k,available=max(0,balance-reserve),
+                                      reserve_gap=max(0,reserve-balance),shop_need=info["need"]))
+            gen=self.h.generation
+            raw=await self.e.ask(self.name,u,"on_action",data,1)
+            need(gen==self.h.generation and members==self.members(scope) and day(now)==day(time.time()))
+            rows=self.plan(data,raw,late)
+            if not rows:
+                round_["done"]=sorted(set(round_["done"])|({u} if late else set(available)))
+                self.e.save()
+                return False
+            need(round_["rev"]<=128 and not self.s.wait and self.s.owner is None)
+            batch=uuid.uuid4().hex
+            plan={}
+            totals={}
+            for idx,part in enumerate(rows):
+                a,b=refs[part["from"]],refs[part["to"]]
+                amount=part["amount"]
+                count,total=totals.get(a,(0,0))
+                totals[a]=count+1,total+amount
+                prior=sum(1 for x in self.e.doc["transactions"].values() if x["payer"]==a
+                          and day(x["time"])==day(now) and x["stage"]!="rejected")
+                bounds=self.e.doc["limits"].get(a,{})
+                need(self.limit(a,amount,now) and count+prior<bounds.get("count",10**9))
+                need(not self.e.locked(a) and not self.e.locked(b))
+                need(sum(x["amount"] for x in self.e.doc["transactions"].values() if x["payer"]==a
+                        and day(x["time"])==day(now) and x["stage"]!="rejected")+total+amount<=bounds.get("daily",10**12))
+                key=uuid.uuid4().hex
+                plan[key]=dict(id=key,plugin=self.name,payer=a,recipient=b,amount=amount,group=members[a][1],
+                       bot=members[a][2],round_id=rr,settings={w:members[w] for w in (a,b)},time=now,
+                       messages=[],snap={w:dict(available[w]) for w in (a,b)},gen=gen,
+                       limits=dict(bounds),refs=[part["from"],part["to"]],index=idx,batch=batch,
+                       stage="queued" if idx else "planned")
+            # One durable decision per daily group. Never recalculate after a partial payment.
+            round_["done"]=sorted(set(round_["done"])|({u} if late else set(available)))
+            self.e.doc["transactions"].update(plan)
+            self.e.save()
+            await self.transmit(next(iter(plan.values())))
+        except Exception as exc:
+            self.blocked[scope]=now+60
+            self.h.note(self.name,"调配计划未通过，暂缓购物 "+type(exc).__name__)
+        finally:
+            self.planning.discard(scope)
+        return True
+
+    async def step(self,u,now,row):
+        s=self.s
+        t=self.transaction(u)
+        if t:
+            if t["stage"]=="review":
+                return True
+            if t["stage"]=="queued":
+                earlier=[x for x in self.e.doc["transactions"].values() if x.get("batch")==t["batch"] and x["index"]<t["index"]]
+                if any(x["stage"] in ("review","resolved","rejected") for x in earlier):
+                    self.mark(t,"rejected","前序未完成，取消未发送计划")
+                elif all(x["stage"]=="complete" for x in earlier):
+                    self.mark(t,"planned")
+                return True
+            if (now-t["time"]>180 or t["gen"]!=self.h.generation or not self.policy(u)
+                    or (t["stage"] in ("sent","confirm_sent") and now-t["sent"]>35)):
+                self.mark(t,"review","超时、重启或授权变化")
+            elif t["stage"]=="verify":
+                if (not s.wait and not s.owner and self.ready(u) and u not in t.get("verified",{})):
+                    s.owner=u
+                    return await s.send(u,"coins","钓鱼记录",now)
+            elif t["stage"] in ("planned","confirm_ready"):
+                if t["stage"]=="confirm_ready" and now-t["sent"]>35:
+                    self.mark(t,"review","确认超时")
+                elif t["stage"]=="planned" or ("confirm",t["payer"]) not in self.e.tasks:
+                    await self.transmit(t,t["stage"]=="confirm_ready")
+            return True
+        setting=self.policy(u)
+        if not setting and "transfer_coins" in self.h.entries[self.name]["permissions"]:
+            options=self.h.options(self.name,u)
+            if options.get("funding_member") and options.get("funding_enabled"):
+                return True
+        if not setting or row.get("pending"):
+            return False
+        scope=setting[0]
+        record=self.e.doc["rounds"].setdefault(self.name+"."+scope,{})
+        if record.get("day")!=day(now):
+            record.clear()
+            record.update(day=day(now),id=uuid.uuid4().hex,done=[],rev=0)
+            self.waiting.pop(scope,None)
+        members=self.members(scope)
+        if row.get("errors",0)>=3:
+            return True
+        if u in record["done"] and (not (set(members)-set(record["done"])) or
+                not any(w in self.scans and now-self.scans[w]["time"]<240 for w in set(members)-set(record["done"]))):
+            return False
+        if now<self.blocked.get(scope,0):
+            return True
+        if s.delay.get(u,0)>now or s.wait or s.owner not in (None,u) or not self.ready(u):
+            return True
+        scan=self.scans.get(u)
+        if (not scan or scan["settings"]!=setting or now-scan["time"]>=240 or day(scan["time"])!=day(now)):
+            if now-s.last<max(2,s.p.min_interval):
+                return True
+            if s.owner!=u:
+                s.private.pop(u,None)
+            s.owner=u
+            data=s.private.setdefault(u,{})
+            if "rows" not in data:
+                return await s.send(u,"shop","商店",now)
+            if "coins" not in data:
+                return await s.send(u,"coins","钓鱼记录",now)
+            if "identity" not in data:
+                return await s.send(u,"identity","我是谁",now)
+            ids=whitelist(setting[4])
+            need_total=sum(r["price"]*max(0,min(r["left"],r["cap"]-r["held"]))
+                           for r in data["rows"] if r["id"] in ids and not row.get("done"))
+            nick,identity=data["identity"]
+            self.scans[u]=dict(settings=setting,time=now,balance=data["coins"],nick=nick,id=identity,need=need_total)
+            s.owner=None
+        if u in record["done"]:
+            return False
+        await self.allocate(u,scope,members,record,now)
+        return True
+
+
 class Shop:
-    def __init__(self, host):
+    def __init__(self, host, name=NAME):
         self.p = host
-        self.path = host.plugins.data / NAME / "orders.json"
+        self.name = name
+        self.funding = Funding(self)
+        self.scope = None
+        self.path = host.plugins.data / self.name / "orders.json"
         self.book = json.loads(self.path.read_bytes()) if self.path.exists() else {}
         self.wait = None
         self.owner = None
@@ -139,8 +500,8 @@ class Shop:
 
     def log(self, uid, msg):
         text = f"尾号 {uid[-4:]} · {msg}"
-        self.p.plugins.note(NAME, text)
-        self.p.plugins.cards[NAME] = text
+        self.p.plugins.note(self.name, text)
+        self.p.plugins.cards[self.name] = text
 
     def save(self):
         store(self.path, self.book)
@@ -158,18 +519,19 @@ class Shop:
             self.owner = self.wait = None
             self.delay.clear()
             self.private.clear()
+            self.funding.scans.clear()
             self.seen.clear()
         return self.book["accounts"].setdefault(uid, {})
 
     def enabled(self, uid):
         p, h = self.p, self.p.plugins
-        cfg = h.config.get(NAME, {})
-        m = h.entries.get(NAME, {})
-        return (cfg.get("mode") == "enhance" and h.live(NAME, h.generation)
+        cfg = h.config.get(self.name, {})
+        m = h.entries.get(self.name, {})
+        return (cfg.get("mode") == "enhance" and h.live(self.name, h.generation)
                 and m.get("trusted") and {"send_group","read_images","read_messages","read_stats","read_bag"}
-                <= set(m.get("permissions", [])) and h.active(NAME, uid)
+                <= set(m.get("permissions", [])) and h.active(self.name, uid)
                 and p.group_a.isdecimal() and p.game_bot.isdecimal()
-                and h.permitted(NAME, uid, p.group_a) and p.enabled and not p.dry_run)
+                and h.permitted(self.name, uid, p.group_a) and p.enabled and not p.dry_run)
 
     def ready(self, uid):
         p = self.p
@@ -215,8 +577,9 @@ class Shop:
         self.recent[uid] = now
         def valid():
             return (self.wait is request and gen == p.plugins.generation and day(time.time()) == request["day"]
-                    and group == p.group_a and bot == p.game_bot and self.ready(uid)
-                    and (not order or order["id"] in whitelist(p.plugins.options(NAME, uid)["whitelist"])))
+                    and group == p.group_a and bot == p.game_bot and self.ready(uid) and not p._state.get("pond_upgrade_pending")
+                    and (not order or (not p.plugins.engine.locked(uid) and order["id"] in whitelist(p.plugins.options(self.name, uid)["whitelist"])
+                    and order["count"]*order["price"]<=self.funding.budget(uid,order["before"]))))
         content = [{"type":"at","data":{"qq":bot}}, {"type":"text","data":{"text":" "+text}}]
         try:
             ok = await p._plugin_send_group(uid, group, content, valid)
@@ -231,20 +594,32 @@ class Shop:
     async def step(self, uid, now):
         p, h = self.p, self.p.plugins
         if not self.enabled(uid):
+            self.funding.scans.pop(uid,None)
             self.release(uid)
             self.observed.pop(uid, None)
             return False
         previous = self.observed.get(uid, 0)
         self.observed[uid] = now
         row = self.current(uid, now)
+        domain=h.engine.domain(uid)
+        if self.scope!=domain and self.owner is None:
+            self.scope=domain
+            self.book["cards"]=self.book.get("shelves",{}).get(domain)
+            if not self.book["cards"]:
+                self.book.pop("cards")
         if not previous or now-previous > 90:
+            self.funding.scans.pop(uid,None)
             row["uncertain"] = True
             if not self.wait or self.wait["uid"] != uid:
                 self.release(uid)
-        if uid in getattr(p, "_offline", ()):
+        if uid in getattr(p, "_offline", ()) or (self.funding.policy(uid) and
+                uid not in getattr(p.hubs.get(uid),"_connections",{})):
+            self.funding.scans.pop(uid,None)
+            self.funding.offline.add(uid)
             row["uncertain"] = True
             self.release(uid)
             return False
+        self.funding.offline.discard(uid)
         if self.wait and (self.wait["day"] != day(now) or now-self.wait["time"] > 55):
             old, self.wait = self.wait, None
             who = old["uid"]
@@ -252,18 +627,28 @@ class Shop:
                 self.retry(who, self.current(who, now), now, "回执超时或发送未确认")
             else:
                 self.release(who)
-        if self.owner and (now-self.last > 90 or self.owner not in h.config[NAME]["accounts"]):
+        if self.owner and (now-self.last > 90 or self.owner not in h.config[self.name]["accounts"]):
             self.release(self.owner)
+        if self.owner is None and self.scope!=domain:
+            return False
         post = self.book["posts"].get(uid)
         if post and not p._state.get("refresh_stage") and self.ready(uid):
             key = f"shop:{uid}:{post}"
-            if p._state.get("refresh_key") == key or p._start_refresh_chain(NAME, key=key):
+            if p._state.get("refresh_key") == key or p._start_refresh_chain(self.name, key=key):
                 p._save_state(force=True)
                 del self.book["posts"][uid]
                 self.save()
                 self.log(uid, "已交给查记录 → 背包 → 道具流程")
                 return False
-        if row.get("done") or post or self.delay.get(uid, 0)>now:
+        if h.engine.doc["pending"].get(uid) or h.engine.broken:
+            return False
+        if await self.funding.step(uid,now,row):
+            transfer=self.funding.transaction(uid)
+            if transfer and transfer["stage"]=="review":
+                return False
+            return bool(self.owner==uid or transfer or
+                        (self.funding.policy(uid) and uid in self.funding.scans and now-self.funding.scans[uid]["time"]<150))
+        if h.engine.locked(uid) or row.get("done") or post or self.delay.get(uid, 0)>now:
             return False
         if self.owner and self.owner != uid:
             return False
@@ -271,7 +656,7 @@ class Shop:
             return False
         if self.wait:
             return True
-        ids = whitelist(h.options(NAME, uid)["whitelist"])
+        ids = whitelist(h.options(self.name, uid)["whitelist"])
         if not ids and not row.get("pending"):
             if row.get("bought"):
                 self.close(uid, row, "白名单已清空")
@@ -295,7 +680,7 @@ class Shop:
             return await self.send(uid, "coins", "钓鱼记录", now)
         candidates = [r for r in data["rows"] if r["id"] in {s["id"] for s in selected}]
         answer = await h.dispatch("on_action", uid, dict(key="shop_plan", group=p.group_a,
-                                  cards=candidates, coins=data["coins"]), only=NAME)
+                                  cards=candidates, coins=self.funding.budget(uid,data["coins"])), only=self.name)
         if (day(time.time()) != self.book["day"] or self.owner != uid or not self.enabled(uid)
                 or self.private.get(uid) is not data):
             self.release(uid)
@@ -310,7 +695,7 @@ class Shop:
         iid, count = orders[0]
         card = next((r for r in candidates if r["id"] == iid), None)
         if (not card or type(iid) is not int or type(count) is not int or
-                not 0 < count <= min(card["left"], card["cap"]-card["held"], data["coins"]//card["price"])):
+                not 0 < count <= min(card["left"], card["cap"]-card["held"], self.funding.budget(uid,data["coins"])//card["price"])):
             self.close(uid, row, "已拦截无效购买计划")
             return False
         order = dict(card, count=count, before=data["coins"], sent=now)
@@ -323,6 +708,7 @@ class Shop:
         row.setdefault("handled", {})[str(pending["id"])] = left
         row["bought"] = row.get("bought", 0)+pending["count"]
         self.private.setdefault(uid, {})["coins"] = coins
+        self.funding.scans.pop(uid,None)
         self.save()
         self.log(uid, f'确认 {pending["name"]} ×{pending["count"]}，剩余 {coins} 金币')
 
@@ -335,6 +721,7 @@ class Shop:
             if not rows or self.book.get("cards", shared(rows)) != shared(rows):
                 return False
             self.book["cards"] = shared(rows)
+            self.book.setdefault("shelves",{})[self.p.plugins.engine.domain(uid)]=self.book["cards"]
             row["uncertain"] = False
             data["rows"] = rows
             self.log(uid, "货架 "+ "、".join(f'{r["name"]}({r["id"]}) {r["price"]}' for r in rows))
@@ -342,7 +729,7 @@ class Shop:
         elif kind == "bag":
             if not parser.section_headers(boxes):
                 return False
-            ids = whitelist(self.p.plugins.options(NAME, uid)["whitelist"])
+            ids = whitelist(self.p.plugins.options(self.name, uid)["whitelist"])
             cards = [r for r in self.book["cards"] if r["id"] in ids]
             counts = bag_counts(boxes, cards)
             if len(counts) != len(cards):
@@ -356,6 +743,11 @@ class Shop:
                     or rec.get("stamina") is None and rec.get("karma") is None):
                 return False
             data["coins"] = number(amounts[0])
+            transfer=self.funding.transaction(uid)
+            if transfer and transfer["stage"]=="verify":
+                self.funding.verify(transfer,uid,data["coins"])
+                self.owner=self.wait=None
+                return True
             order = row.get("pending")
             if order:
                 match = next((r for r in data["rows"] if r["id"] == order["id"]), None)
@@ -385,12 +777,17 @@ class Shop:
                 or str(event.get_sender_id()) != p.game_bot or p._all_mentioned(event) != [uid]
                 or not self.enabled(uid)):
             return False
+        if self.funding.receive(event):
+            return True
         now = time.time()
         request = self.wait
         ts = p._rare_time(event)
         active = (request and request["uid"] == uid and request["day"] == day(now)
                   and request["group"] == p.group_a and request["bot"] == p.game_bot
                   and 0 < int(request["time"]) <= ts <= now+5 and now-request["time"] <= 55)
+        if active and (self.funding.policy(uid) or self.funding.transaction(uid)):
+            if not exact_reply(event,uid,request["group"],request["bot"],request["time"]):
+                return False
         text = event.message_str or ""
         reply = receipt(text)
         if reply:
@@ -402,6 +799,7 @@ class Shop:
             order = row.get("pending")
             if (active and request["kind"] == "buy" and order and reply["name"] == order["name"]
                     and reply["count"] == order["count"] and reply["cost"] == order["price"]*order["count"]
+                    and reply["coins"] == order["before"]-reply["cost"]
                     and reply["held"] == order["held"]+order["count"]
                     and reply["left"] == order["left"]-order["count"]):
                 self.confirmed(uid, row, order, reply["coins"], reply["left"])
@@ -461,11 +859,15 @@ class ShopMixin:
         if (getattr(self.cloud_updater, "draining", False) or getattr(self, "_restart_requested", False)
                 or self._state.get("phase") == "wait_bite"):
             return await super()._tick_one()
-        if NAME in h.subs.get("on_action", ()) and not self._shop_failed:
+        candidates=[n for n in h.subs.get("on_action",()) if n==NAME or
+                    (h.entries[n]["api_version"]==5 and h.entries[n].get("requires_capabilities",{}).get("shop_plan")
+                     and "whitelist" in h.entries[n]["schema"])]
+        if len(candidates)==1 and not self._shop_failed:
+            name=candidates[0]
             uid = self._current_uin()
             try:
-                if self._shop is None:
-                    self._shop = Shop(self)
+                if self._shop is None or self._shop.name!=name:
+                    self._shop = Shop(self,name)
                 if await self._shop.step(uid, time.time()):
                     return
             except Exception as exc:

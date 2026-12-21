@@ -1174,8 +1174,11 @@ body.lake-ui{flex-direction:column}
   const scopes={global:"全局",account:"按账号",hybrid:"混合"};
   const modes={observe:"观察",enhance:"增强",takeover:"接管"};
   const perms={read_policy:"读取账号策略",write_policy:"修改账号策略",control_shade:"调整幽影等待",control_stamina:"选择体力药",notify:"控制台通知",control_account:"账号调度",control_mode:"钓鱼模式",control_reel:"收竿策略",control_bite:"咬钩识别",control_recovery:"超时恢复",control_command:"接管指令",read_raw:"消息正文",query_identity:"查游戏昵称和 ID",query_record:"查钓鱼记录",query_bag:"查背包",write_settings:"写入插件设置",read_segments:"结构化消息",read_history:"近期群消息",shared_ocr:"共享 OCR",bus:"插件通信",wait_receipt:"等待游戏回复",custom_page:"独立页面",widget:"总览卡片",send_forward:"合并转发",control_bait:"调整鱼饵",send_group:"授权群主动发送",read_images:"游戏机器人图片",read_profile:"授权账号资料",background_task:"后台任务与文件",panel:"插件面板",send_image:"发送图片",send_private:"私聊管理员",read_bag:"背包",read_effects:"效果",read_stats:"收益",read_messages:"群消息",reply:"回复指令",use_item:"调整用道具",control_cast:"推迟抛竿",control_discard:"阻止丢弃",control_offering:"调整献祭词"};
+  Object.assign(perms,{workflow:"安排任务",replace_flow:"完全接管流程（含收竿）",command_template:"发送游戏指令",automatic_confirmation:"自动确认",transfer_coins:"赠送游戏金币",coordinate:"跨账号协调",provide_service:"提供接口",call_service:"调用其他插件",network:"外部服务",read_resources:"读取资源",consume_resources:"消耗资源"});
   const summary=m=>[m.name+"  v"+m.version+" · "+scopes[m.scope]+" · "+modes[m.mode],
-    "权限  "+(m.permissions.map(k=>perms[k]).join("、")||"无额外权限"),
+    "权限  "+(m.permissions.map(k=>perms[k]||k).join("、")||"无额外权限"),
+    m.api_version===5?Object.values(m.templates||{}).map(s=>"游戏指令 "+s.text+" · "+s.effect).join("\n"):"",
+    m.permissions.includes("transfer_coins")?"允许在参与调配的账号之间赠送游戏金币、查询身份并代答确认。可在协作与任务中设置额度。":"",
     m.missing_modules?.length?"缺少模块 "+m.missing_modules.join("、"):"",
     m.aliases?Object.keys(m.aliases).join(" · "):"",
     m.commands.length?"指令  "+m.commands.join(" "):"",
@@ -1206,9 +1209,9 @@ body.lake-ui{flex-direction:column}
     const bytes=new Uint8Array(await f.arrayBuffer());
     let binary="";
     for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
-    const zip=btoa(binary), {manifest:m,exists}=await api({action:"inspect",zip});
+    const zip=btoa(binary), {manifest:m,exists,inherits}=await api({action:"inspect",zip});
     if(m.integrated){alert("主程序已包含此修复，无需安装");return}
-    if(confirm(summary(m)+patchNotice(m)+"\nSHA-256\n"+m.sha256+"\n"+(exists?"覆盖并停用当前插件？":"安装后默认停用，继续吗？")))
+    if(confirm(summary(m)+patchNotice(m)+"\nSHA-256\n"+m.sha256+"\n"+(inherits?"将保留原授权、启停状态和兼容设置，继续？":exists?"覆盖并停用当前插件？":"安装后默认停用，继续吗？")))
       await installed(await api({action:"install",zip,confirm:m.sha256}),m);
   }
   function field(parent,label,spec,v,change){
@@ -1256,6 +1259,96 @@ body.lake-ui{flex-direction:column}
       if(!discard()){develop.checked=!v;return}
       localStorage.setItem("fish.plugin.dev",v?"1":"0");render(data);
     });
+    const ex=data.execution;
+    if(ex){
+      const command=async(uid,kind,extra={})=>{
+        if(!discard())return;
+        const value=await api({action:"execution",kind,uid,confirmed:true,...extra});
+        render(value);
+        const result=dlg.querySelector(".flow700");if(result)result.open=true;
+      };
+      const review=ex.transactions.filter(t=>t.stage==="review").length+ex.pending.filter(t=>t.stage==="review").length;
+      const work=fold(box,review?"有 "+review+" 笔操作待核对":"协作与任务");
+      work.classList.add("flow700");work.open=review>0;
+      work.style.cssText="max-width:100%;overflow-wrap:anywhere";
+      const line=(p)=>{const r=row(p);r.style.cssText="flex-wrap:wrap;gap:6px;max-width:100%";return r};
+      el(work,"small","按游戏机器人自动分组。手动分组请为协作账号填写同一名称。限额留空表示未设置，填 0 表示禁止。");
+      if(ex.broken)el(work,"p","执行记录异常。已暂停相关操作，请从可信备份恢复。");
+      const input=(p,key,v,type="text")=>{
+        const a=el(p,"label",key+" ");const i=el(a,"input");i.type=type;i.value=v??"";
+        i.style.cssText="width:112px;max-width:100%";i.oninput=()=>dirty.add("execution");return i;
+      };
+      for(const u of data.accounts){
+        const d=fold(work,nick(u)+" · "+(ex.groups[u]?.slice(7)||"自动分组"));
+        const amt=ex.amounts?.[u];
+        if(amt)el(d,"small","升级预留 "+amt.reserve+" · 今日已核实收入 "+amt.incoming+" · 已赠送 "+amt.outgoing);
+        const r=line(d),g=input(r,"协作组",ex.groups[u]?.slice(7));
+        button(r,"保存分组",async()=>{
+          if(!confirm("修改 "+nick(u)+" 的协作范围？请先核对游戏区服和已授权的转账账号。"))return;
+          dirty.delete("execution");await command(u,"domain",{value:g.value.trim()});
+        });
+        const cap=line(d),fields={};
+        for(const [k,label] of Object.entries({once:"单笔金币",daily:"每日金币",count:"每日赠送次数"})){
+          fields[k]=input(cap,label,ex.limits[u]?.[k],"number");fields[k].min=0;
+        }
+        button(cap,"保存限额",async()=>{
+          const value={};
+          for(const [k,v] of Object.entries(fields))if(v.value!=="")value[k]=Number(v.value);
+          if(!confirm("确认更改 "+nick(u)+" 的赠送限额？"))return;
+          dirty.delete("execution");await command(u,"limit",{value});
+        });
+        const points={};
+        for(const x of data.plugins.filter(x=>x.active&&x.config.mode==="takeover"&&x.config.accounts.includes(u))){
+          const m=x.manifest;
+          if(m.api_version!==5)continue;
+          for(const [k,t] of Object.entries(m.flows||{})){
+            if(t.stage==="replace")(points[t.point]??=[]).push([m.id+":"+k+":"+m.sha256,m.name+" · "+(t.label||k)]);
+          }
+        }
+        for(const [point,choices] of Object.entries(points)){
+          const lineEl=line(d);el(lineEl,"b",point);
+          const select=el(lineEl,"select");
+          for(const [id,t] of [["","本体默认"],...choices])el(select,"option",t).value=id;
+          select.value=ex.routes[u]?.[point]||"";
+          button(lineEl,"应用接管",async()=>{if(confirm("允许所选策略替换 "+point+"？可能改变收竿及发送行为。"))await command(u,"route",{point,key:select.value})});
+        }
+      }
+      if(data.accounts.length){
+        const auto=fold(work,"插件自动更新");
+        el(auto,"small","默认关闭。空闲时每小时检查一次，同一签名且授权范围未扩大时自动更新。");
+        for(const x of data.plugins.filter(x=>x.manifest.signed&&x.manifest.trusted&&!x.manifest.integrated)){
+          const id=x.manifest.id,on=!!ex.updates?.[id],r=line(auto);
+          el(r,"span",x.manifest.name);
+          button(r,on?"关闭自动更新":"启用自动更新",async()=>{
+            if(on||confirm("仅对 "+x.manifest.name+" 启用兼容版本自动更新？"))
+              await command(data.accounts[0],"updates",{plugin:id,value:!on});
+          });
+        }
+      }
+      const stages={waiting:"等待信号",interrupted:"执行中断，需核对",queued:"待执行",executing:"执行中",review:"待核对",confirmed:"已提交确认",confirm_ready:"等待确认",confirm_sent:"已提交确认",sent:"已发送",verify:"核对余额",complete:"已完成",resolved:"人工核对完成",planned:"已计划",rejected:"已拒绝",ready:"等待执行",failed:"失败",paused:"暂停"};
+      for(const x of [...ex.transactions,...ex.pending].reverse()){
+        const r=line(work),u=x.payer||x.uid;
+        el(r,"span",nick(u)+(x.recipient?" → "+nick(x.recipient)+" · "+x.amount+" 金币":" · "+x.plugin)+" · "+(stages[x.stage]||x.stage)+" "+(x.reason||""));
+        if(x.stage==="review")button(r,"人工核对",async()=>{
+          if(confirm("已在游戏中核实双方余额与记录？解除冻结不会补发该笔操作。"))await command(u,"resolve",{id:x.token||x.id});
+        });
+      }
+      for(const task of ex.jobs){
+        const r=line(work);el(r,"span",nick(task.uid)+" · "+task.plugin+" · "+(stages[task.state]||task.state));
+        for(const [kind,title] of [...(task.state==="ready"?[["pause","暂停"]]:task.state==="paused"?[["resume","继续"]]:[]),["cancel","取消任务"]])
+          button(r,title,()=>command(task.uid,kind,{id:task.id}));
+      }
+      button(line(work),"刷新状态",async()=>{if(discard()){render(await api());dlg.querySelector(".flow700").open=true}});
+      if(dev()){
+        const apiList=fold(work,"API 浏览器 · v5");
+        el(apiList,"p",Object.entries(data.capabilities||{}).map(([k,v])=>k+" v"+v).join(" · "));
+        for(const [n,specs] of Object.entries(ex.services))for(const [k,s] of Object.entries(specs))
+          el(apiList,"p",n+"."+k+" v"+s.version+" "+JSON.stringify(s));
+        const trace=fold(work,"流程调试");
+        for(const t of [...ex.trace].reverse())el(trace,"p",nick(t.uid)+" · "+t.plugin+" / "+t.point+" · "+t.action+" · "+t.ms+"ms");
+      }
+    }
+
     const sorted=fold(menu,"执行顺序");
     el(sorted,"small","优先级高的先执行。同优先级可上下移动。");
     const logs=fold(menu,"运行诊断");
@@ -1326,11 +1419,11 @@ body.lake-ui{flex-direction:column}
     }
     async function retrieve(id,action,name=id){
       if(!discard())return;
-      const {manifest:m}=await marketRequest({id,action},name);
+      const {manifest:m,inherits}=await marketRequest({id,action},name);
       if(m.integrated){alert("此修复已集成");return}
       const old=data.plugins.find(x=>x.manifest.id===id);
       if(old?.manifest.sha256===m.sha256){alert("已安装相同版本");return}
-      if(confirm(summary(m)+patchNotice(m)+"\n"+(old?"本地版本 "+old.manifest.version+"。覆盖后需重新授权。":"安装后默认停用。")+"\nSHA-256 "+m.sha256+"\n继续？"))
+      if(confirm(summary(m)+patchNotice(m)+"\n"+(inherits?"同一签名且授权兼容，保留原启用状态。":old?"本地版本 "+old.manifest.version+"。覆盖后需重新授权。":"安装后默认停用。")+"\nSHA-256 "+m.sha256+"\n继续？"))
         await installed(await marketRequest({id,action,confirm:m.sha256},"安装 "+m.name),m);
     }
     const controls=row(market);
@@ -1702,8 +1795,8 @@ body.lake-ui{flex-direction:column}
           ...[m.group_reply_setting,m.report_bridge?"host_compat":null].filter(Boolean).map(k=>x.settings[k]??specs[k]?.default)]);
         const publicReply=!!(m.report_bridge&&(next.settings.host_compat??specs.host_compat?.default)==="安装并允许全群回复")||
           !!(m.group_reply_setting&&next.settings[m.group_reply_setting]);
-        if(next.enabled&&(!enabled||scope(before)!==scope(next))){
-          const targets=next.accounts.map(u=>nick(u)+(next.groups[u]?"（"+(next.groups[u].join("、")||"无群")+"）":"")).join("、");
+        if(next.enabled&&(!enabled||scope(before)!==scope(next)||m.permissions.includes("transfer_coins")&&JSON.stringify([before.settings,before.overrides])!==JSON.stringify([next.settings,next.overrides]))){
+          const targets=next.accounts.map(u=>nick(u)+(m.permissions.includes("transfer_coins")?" · A群 "+(ex?.targets?.[u]?.[0]||"未配置"):"")+(next.groups[u]?"（"+(next.groups[u].join("、")||"无群")+"）":"")).join("、");
           if(!confirm(summary(m)+"\n生效账号  "+(targets||"仅全局")+(publicReply?"\n允许在授权群范围以外的原群回复查询，请检查黑名单。":"")+"\n"+modes[next.mode]+"模式，确认授权？"))return;
         }
         const updated=await api({action:"save",id,config:next,confirm:m.sha256});
@@ -1943,7 +2036,7 @@ body.lake-ui{flex-direction:column}
           },true);
           start.disabled=!available;
           if(quickKeys.includes(key)){
-            const shortcut=button(quick,spec.label,()=>{if(!openCard(id))return;if(available&&!choose)start.click();else if(choose)choose.focus()},available);
+            const shortcut=button(quick,spec.label,()=>{if(!openCard(id))return;if(available&&!choose)start.click();else if(choose)choose.focus()},available);shortcut.dataset.slotAction=key;
             shortcut.dataset.key=key;copies.push(shortcut);
           }
         }
@@ -2011,6 +2104,18 @@ body.lake-ui{flex-direction:column}
         const data=await api({action:"widgets"});
         widgets.replaceChildren();
         document.querySelectorAll("[data-plugin-nav]").forEach(n=>n.remove());
+        for(const item of data.slots||[]){
+          const dest={account:"accounts",overview:"overview",navigation:"overview",items:"items",stats:"stats",settings:"settings",tasks:"overview",notice:"overview"}[item.slot];
+          const parent=document.querySelector('[data-view="'+dest+'"]')||widgets;
+          const entry=button(parent,item.label,async()=>{
+            render(await api(),item.id);dlg.showModal();
+            const tile=dlg.querySelector('[data-entry="'+item.id+'"]');
+            tile?.querySelector(".settings640")?.click();
+            const a=Array.from(tile?.querySelectorAll("[data-slot-action]")||[]).find(x=>x.dataset.slotAction===item.key);
+            if(a)a.click();else dlg.querySelector('[data-plugin-page="'+item.id+'"]')?.click();
+          });
+          entry.dataset.pluginNav=item.id;
+        }
         for(const page of data.pages||[]){
           const entry=el(nav.parentNode,"a",page.label);
           entry.dataset.pluginNav=page.id;entry.href="#plugins";

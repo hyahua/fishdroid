@@ -57,7 +57,7 @@ def isolate_retired_imports():
 def resolve_rules(m, settings):
     source = m["item_rules"]
     perms = set(m["permissions"])
-    if (m["api_version"] != 4 or m["mode"] != "takeover" or m["scope"] == "global"
+    if (m["api_version"] < 4 or m["mode"] != "takeover" or m["scope"] == "global"
             or not {"read_bag", "use_item"} <= perms or m.get("install_patch")
             or tuple(map(int, m.get("min_core_version", "0").split("."))) < (6, 2, 0)
             or not isinstance(source, dict) or not 1 <= len(source) <= 256):

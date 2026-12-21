@@ -48,7 +48,8 @@ class InstallHooks:
                 return status("waiting", "等待切群设置或授权")
         rules = m.get("memory_binding") or "item_rules" in m
         features = {s["feature"] for s in m.get("providers", {}).values()}
-        if not rules and not features:
+        flows={k:v for k,v in m.get("flows",{}).items() if v["stage"]=="replace"} if m["api_version"]==5 else {}
+        if not rules and not features and not flows:
             return status("registered", "已注册")
         for uid in accounts:
             bound = []
@@ -64,6 +65,11 @@ class InstallHooks:
                             bound.append(feature)
                 finally:
                     self.p._UIN.reset(token)
+            if flows and cfg["mode"]=="takeover":
+                routes=self.engine.doc["routes"].get(uid,{})
+                for key,spec in flows.items():
+                    if routes.get(spec["point"])==name+":"+key+":"+m["sha256"]:
+                        bound.append(spec["point"])
             if bound:
                 result["features"][uid] = bound
                 result["takeover"].append(uid)

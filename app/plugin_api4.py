@@ -42,7 +42,7 @@ def validate_sharing(m):
         if field not in m:
             continue
         bindings = m[field]
-        check(m["api_version"] == 4 and "bus" in m["permissions"] and isinstance(bindings, dict)
+        check(m["api_version"] >= 4 and "bus" in m["permissions"] and isinstance(bindings, dict)
               and 1 <= len(bindings) <= 16, "自定义接口共享需要 API 4 和 bus 权限")
         for key, spec in bindings.items():
             check(KEY.fullmatch(key) and isinstance(spec, dict))
@@ -58,7 +58,7 @@ def validate_sharing(m):
 
 def validate_custom_api(m):
     rules = m["custom_api"]
-    check(m["api_version"] == 4 and isinstance(rules, dict) and 0 < len(rules) <= 16,
+    check(m["api_version"] >= 4 and isinstance(rules, dict) and 0 < len(rules) <= 16,
           "custom_api 需要 API 4，支持 1 到 16 个定义")
 
     def field(path, event):
@@ -174,7 +174,7 @@ def validate_definitions(m):
     defs = m.get("api_definitions", {})
     if "api_definitions" not in m:
         return
-    check(m["api_version"] == 4 and isinstance(defs, dict) and 1 <= len(defs) <= 24)
+    check(m["api_version"] >= 4 and isinstance(defs, dict) and 1 <= len(defs) <= 24)
     prior = set(m.get("custom_api", {}))
     for key, spec in defs.items():
         check(KEY.fullmatch(key) and key not in prior and key not in CAPABILITIES
@@ -271,7 +271,7 @@ def validate_ui(m):
     if "ui" not in m:
         return
     ui = m["ui"]
-    check(m["api_version"] == 4 and isinstance(ui, dict) and type(ui.get("version")) is int
+    check(m["api_version"] >= 4 and isinstance(ui, dict) and type(ui.get("version")) is int
           and ui["version"] == 1 and set(ui) <= {"version","description","fields","groups","quick"})
     schema = m["schema"]
     def text(v, limit=48):
@@ -323,7 +323,7 @@ def validate_ui(m):
 
 
 def panel_ui(m, payload):
-    check(m["api_version"]==4 and "panel" in m["permissions"] and isinstance(payload,dict)
+    check(m["api_version"]>=4 and "panel" in m["permissions"] and isinstance(payload,dict)
           and set(payload)<={"stats","chart","progress"}, "插件面板格式或权限无效")
     for key, limit in (("stats",6),("chart",16)):
         rows=payload.get(key,[])
@@ -346,18 +346,23 @@ def register_bindings(m):
     for k in ("memory_binding","integrated","compat_error","report_bridge","pond_bridge","pond_ui"):
         m.pop(k, None)
     native = {}
-    if m.get("api_version") == 4:
+    if m.get("api_version",0) >= 4:
         if "item_rules" in m:
             native["item_rules"] = 1
         for spec in m.get("providers", {}).values():
             native["provider." + spec["feature"]] = 1
         for event in m["events"]:
             native["event." + event] = 1
+        if m["api_version"]==5:
+            for key, spec in m.get("services",{}).items():
+                native["service."+key]=spec["version"]
+            for key in m.get("flows",{}):
+                native["flow."+key]=1
         for key, spec in m.get("api_providers", {}).items():
             native["api." + key] = spec["version"]
     if "host_bindings" in m:
         required = m["host_bindings"]
-        check(m.get("api_version")==4 and isinstance(required,dict) and 0<len(required)<=64,
+        check(m.get("api_version",0)>=4 and isinstance(required,dict) and 0<len(required)<=64,
               "host_bindings 需要 API 4 和非空接口版本表")
         check(m.get("requires_capabilities",{}).get("host_bindings")==1,
               "请声明 requires_capabilities.host_bindings 为 1")
@@ -371,14 +376,14 @@ def validate_manifest(m):
     validate_definitions(m)
     if "group_reply_setting" in m:
         key = m["group_reply_setting"]
-        check(m["api_version"]==4 and "reply" in m["permissions"] and "on_command" in m["events"]
+        check(m["api_version"]>=4 and "reply" in m["permissions"] and "on_command" in m["events"]
               and isinstance(key,str) and m["schema"].get(key,{}).get("type")=="boolean"
               and m["schema"][key]["default"] is False)
 
     validate_sharing(m)
     if "custom_api" in m:
         validate_custom_api(m)
-    if m["api_version"] != 4:
+    if m["api_version"] < 4:
         m.pop("actions",None)
         m.pop("providers",None)
         return
@@ -778,6 +783,7 @@ class Extensions:
             return dict(message="已停止")
         patch=result.get("settings_patch",{})
         check(isinstance(patch,dict) and set(patch)<=set(spec.get("write",[])))
+        check(not set(patch).intersection({"funding_member","funding_enabled","funding_mode"}))
         if "policy_value" in result:
             check(not patch,"请分开修改账号策略和插件设置")
             check(spec.get("policy") in POLICIES and type(result["policy_value"]) is bool)

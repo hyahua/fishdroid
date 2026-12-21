@@ -367,7 +367,7 @@ class RuntimeMixin:
             finally:
                 TICKET.reset(token)
                 self._local_block.reset(block)
-        ok = await self._lanes.setdefault(uid, Lane()).run(priority, expiry-time.monotonic(), send)
+        ok = await self._lanes.setdefault(uid, Lane()).run(getattr(self,"_flow_priority",lambda x:x)(priority), expiry-time.monotonic(), send)
         if not ok and time.monotonic() >= expiry:
             self._event("error", "发送队列超时", priority=priority, cycle=cycle)
         return ok
@@ -389,7 +389,7 @@ class RuntimeMixin:
             if ok:
                 self._state["last_send_ts"]=time.time()
             return ok
-        return await self._lanes.setdefault(uid,Lane()).run(5,10,submit)
+        return await self._lanes.setdefault(uid,Lane()).run(getattr(self,"_flow_priority",lambda x:x)(5),10,submit)
 
     async def _send_chain(self, group_id, chain, *args, **kwargs):
         ticket = TICKET.get()

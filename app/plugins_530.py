@@ -20,6 +20,8 @@ from copy import deepcopy
 
 if __name__ != "__main__":
     from . import plugin_api4 as v4
+    from . import plugin_api5 as v5
+    v4.CAPABILITIES.update(v5.CAPS)
 
 LOG = logging.getLogger("fishing")
 ROOT = Path(__file__).resolve().parents[1]
@@ -634,7 +636,7 @@ class PluginAPI3:
         uid=ctx["uid"]
         ctx["limits"]=m["limits"]
         ctx["platform"]=self.platform
-        if m["api_version"]==4:
+        if m["api_version"]>=4:
             ctx["api_versions"]=dict(v4.CAPABILITIES)
             ctx["capabilities"]=list(ctx["api_versions"])
             if "api_providers" in m:
@@ -834,7 +836,7 @@ class PluginAPI3:
                     items[n] = {key: entry[key] for key in
                                 ("id","name","version","min_core_version","api_version","size","sha256")}
                     items[n]["integrated"] = entry["sha256"] in RETIRED_PATCHES
-                    items[n]["compatible"] = minimum <= version(self.p.VERSION) and entry["api_version"] <= 4
+                    items[n]["compatible"] = minimum <= version(self.p.VERSION) and entry["api_version"] <= 5
             except (KeyError, TypeError, ValueError, RecursionError) as exc:
                 raise ValueError("插件目录格式错误，请稍后刷新") from exc
             self.market_items = items
@@ -861,8 +863,11 @@ class PluginAPI3:
         action=body["action"]
         n=body.get("id","")
         if action=="widgets":
-            return {"pages":[dict(id=n,label=m["navigation"]) for n,m in self.entries.items()
-                             if m["api_version"]==4 and m.get("navigation") and self.live(n,self.generation)],
+            return {"slots":[dict(id=n,key=k,slot=slot,label=m.get("actions",{}).get(k,{}).get("label",m["name"]))
+                             for n,m in self.entries.items() if n in self.engine.v5 and self.live(n,self.generation)
+                             for k,slot in m["slots"].items()],
+                    "pages":[dict(id=n,label=m["navigation"]) for n,m in self.entries.items()
+                             if m["api_version"]>=4 and m.get("navigation") and self.live(n,self.generation)],
                     "notices":[dict(id=n,**msg) for n,msg in self.notices.items()
                                if self.live(n,self.generation) and time.time()-msg["time"]<90],
                     "has_widgets":any("notify" in m["permissions"] and self.live(k,self.generation)
@@ -881,7 +886,7 @@ class PluginAPI3:
                 m=await asyncio.to_thread(self.inspect,raw)
                 require(m["id"]==n and m["trusted"])
             if "confirm" not in body:
-                return {"manifest":m}
+                return {"manifest":m,"inherits":bool(v5.inherit(self.entries.get(n),m))}
             require(m["sha256"]==body["confirm"])
             self.market_progress()["stage"] = "installing"
             return await self.change(dict(action="install",confirm=m["sha256"],zip=base64.b64encode(raw).decode()))
@@ -932,7 +937,7 @@ def unpack(raw, root, engine, platform):
                 and {"manifest.json","main.py"}<=set(names))
         require(z.getinfo("manifest.json").file_size<16384)
         api=json.loads(z.read("manifest.json")).get("api_version")
-        v2=api in (2,3,4)
+        v2=api in (2,3,4,5)
         basic={"manifest.json","main.py","config.schema.json","README.md","icon.png","manifest.sig"}
         if api>=3:basic.add("page.html")
         require(v2 or len(raw)<=MAX)
@@ -956,7 +961,7 @@ def unpack(raw, root, engine, platform):
         trusted = allow.is_file() and digest(raw) in allow.read_text("ascii").split()
     require(len(files["manifest.json"]) < 16384 and len(files.get("config.schema.json", b"")) < 32768)
     m = json.loads(files["manifest.json"])
-    require(isinstance(m, dict) and ID.fullmatch(m["id"]) and type(m["api_version"]) is int and m["api_version"] in (1,2,3,4), "插件 ID 或 API 版本无效")
+    require(isinstance(m, dict) and ID.fullmatch(m["id"]) and type(m["api_version"]) is int and m["api_version"] in (1,2,3,4,5), "插件 ID 或 API 版本无效")
     require(isinstance(m["name"], str) and 0 < len(m["name"]) <= 50)
     version(m["version"])
     require(version(m.get("min_core_version", "5.30.0")) <= version(engine), "请先升级核心")
@@ -964,8 +969,8 @@ def unpack(raw, root, engine, platform):
     require(m["scope"] in ("global", "account", "hybrid"))
     require(m.setdefault("mode", "observe") in ("observe", "enhance", "takeover"))
     require(type(m.setdefault("priority", 500)) is int and 1 <= m["priority"] <= 1000)
-    require(strings(m["events"], EVENTS | V2_EVENTS | V3_EVENTS | (v4.EVENTS if api==4 else set()) if api>=3 else EVENTS | V2_EVENTS if v2 else EVENTS), "未订阅事件")
-    perms = strings(m.setdefault("permissions", []), PERMS | V2_PERMS | V3_PERMS | (v4.PERMS if api==4 else set()) if api>=3 else PERMS | V2_PERMS if v2 else PERMS)
+    require(strings(m["events"], EVENTS | V2_EVENTS | V3_EVENTS | (v5.EVENTS if api==5 else set()) | (v4.EVENTS if api>=4 else set()) if api>=3 else EVENTS | V2_EVENTS if v2 else EVENTS), "未订阅事件")
+    perms = strings(m.setdefault("permissions", []), PERMS | V2_PERMS | V3_PERMS | (v5.PERMS if api==5 else set()) | (v4.PERMS if api>=4 else set()) if api>=3 else PERMS | V2_PERMS if v2 else PERMS)
     if v2:
         require(version(engine)>=version("5.31.0"))
         require(("task.py" in files)==("background_task" in perms))
@@ -1001,21 +1006,21 @@ def unpack(raw, root, engine, platform):
                 "自定义接口需声明最低主程序版本 6.1.0，避免旧版忽略筛选")
     if "image_filter" in m:
         rule=m["image_filter"]
-        require(api==4 and isinstance(rule,dict) and {"on_image","on_ocr"} & set(m["events"])
+        require(api>=4 and isinstance(rule,dict) and {"on_image","on_ocr"} & set(m["events"])
                 and set(rule)<={"group","window","enabled_setting"}, "图片筛选配置无效")
         require(rule.get("group") in ("A","B") and rule.get("window","always") in ("always","reel_to_cast"))
         require(rule.get("window")!="reel_to_cast" or rule["group"]=="B")
         if "enabled_setting" in rule:
             key=rule["enabled_setting"]
             require(isinstance(key,str) and schema.get(key,{}).get("type")=="boolean")
-    if api==4:require(version(engine)>=version("6.0.0"),"API 4 需要主程序 6.0.0")
+    if api>=4:require(version(engine)>=version("6.0.0"),"API 4 需要主程序 6.0.0")
     if {"api_definitions","api_providers","group_reply_setting"}.intersection(m):
         require(version(m.get("min_core_version","0.0.0"))>=version("6.3.0"),"请声明最低主程序版本 6.3.0")
     v4.validate_manifest(m)
     v4.validate_ui(m)
     if "api_providers" in m:
         providers=m["api_providers"]
-        require(api==4 and isinstance(providers,dict) and 1<=len(providers)<=16)
+        require(api>=4 and isinstance(providers,dict) and 1<=len(providers)<=16)
         for key,spec in providers.items():
             require(v4.KEY.fullmatch(key) and key not in v4.CAPABILITIES and key not in m.get("custom_api",{})
                     and key not in m.get("api_definitions",{}) and isinstance(spec,dict)
@@ -1023,13 +1028,15 @@ def unpack(raw, root, engine, platform):
                     and type(spec["version"]) is int and 1<=spec["version"]<=99,"自定义提供器声明无效")
     if "requires_capabilities" in m:
         needs = m["requires_capabilities"]
-        require(api==4 and isinstance(needs,dict) and version(m.get("min_core_version","0.0.0"))>=version("6.2.0"))
+        require(api>=4 and isinstance(needs,dict) and version(m.get("min_core_version","0.0.0"))>=version("6.2.0"))
         for key,rev in needs.items():
+            require(api>=5 or key not in v5.CAPS,"接口需要 API 5")
             available = v4.CAPABILITIES.get(key,m.get("api_definitions",{}).get(key,m.get("api_providers",{}).get(key,{})).get("version",0))
             require(type(rev) is int and 1 <= rev <= available, "主程序或插件未提供所需接口 "+key[:60])
             if key in ("item_rules","item_context"):require("read_bag" in m["permissions"])
             if key in ("report_targets_v3","encounters"):require({"read_profile","read_stats"}<=set(m["permissions"]))
     v4.register_bindings(m)
+    v5.validate(m)
     m["trusted"] = trusted
     m["signed"] = "manifest.sig" in files
     m["sha256"] = digest(raw)
@@ -1430,7 +1437,7 @@ class PluginJobs:
                     from . import ocr
                     with tempfile.TemporaryDirectory() as tmp:
                         path=Path(tmp)/"source.png"
-                        region=self.entries[name].get("ocr_region") if self.entries[name]["api_version"]==4 else None
+                        region=self.entries[name].get("ocr_region") if self.entries[name]["api_version"]>=4 else None
                         image=await asyncio.to_thread(self.region_image,raw,region) if region else raw
                         await asyncio.to_thread(path.write_bytes,image)
                         text,boxes=await asyncio.wait_for(ocr.recognize(path),45)
@@ -1669,6 +1676,7 @@ class PluginJobs:
         else:
             text=item["text"]
             require(isinstance(text,str) and 0<len(text.strip())<=500)
+            require(private or not v5.forbidden(text),"受保护的游戏指令须使用交易接口")
             content=[{"type":"text","data":{"text":text}}]
         if item.get("quote"):
             require(not item.get("forward"))
@@ -1753,6 +1761,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         self.generation = 0
         self.started = False
         self.init_extensions()
+        self.engine=v5.Runtime(self)
         if self.index.is_file():
             try:
                 self.config = json.loads(self.index.read_bytes())
@@ -1916,6 +1925,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 if any(x["feature"]==feature for x in self.entries[k].get("providers",{}).values()):
                     self.subs.setdefault(hook,[])
 
+        self.engine.index()
         if self.started:
             self.refresh_commands()
 
@@ -1963,6 +1973,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         ctx = dict(event=event, uid=uid, settings=settings, state=state.get(key, {}),
                    data=payload, mode=row["mode"], time=time.time(), account={})
         if m["api_version"]>=3:self.context_v3(name,ctx)
+        if m["api_version"]==5 and uid and "read_resources" in perms:
+            ctx["resources"]=self.engine.snapshot(name,uid)
         if "read_profile" in perms:
             if m.get("report_api") and event == "on_command" and command_sender:
                 allowed = [u for u in row["accounts"] if self._report_account(name,u,command_sender,payload)]
@@ -2011,6 +2023,11 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             require("error" not in answer, answer.get("error", "执行异常"))
             result = answer["result"]
             require(isinstance(result, dict))
+            if m["api_version"]==5:
+                if event=="on_transaction":
+                    require(set(result)<= {"panel","widget"},"交易通知只允许更新展示")
+                if event=="on_action" and payload.get("key")=="shop_plan":
+                    require(set(result)<= {"orders","action","message"},"购物决策禁止附加操作")
             action = result.get("action", "PASS")
             require(action in ("PASS","MODIFY","HANDLED","BLOCK","DEFER"), "返回值无效")
             if event=="on_decide":
@@ -2030,6 +2047,9 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 require(isinstance(exports,dict) and set(exports)<=m["api_exports"].keys()
                         and len(encode(exports))<=4096 and uid and payload.get("group")
                         and self.permitted(name,uid,payload["group"]),"共享结果无效或未授权")
+            if m["api_version"]==5 and uid and ("steps" in result or "resources" in result):
+                require(event not in ("on_stop","on_transaction","on_service","on_decide","on_flow"))
+                self.engine.submit(name,uid,payload,result)
             if m["api_version"]>=3:self.returned(name,uid,event,payload,result)
             require(isinstance(answer["state"], dict) and isinstance(answer["shared"], dict))
             next_state = dict(state)
@@ -2202,6 +2222,9 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         while self.subs:
             now = time.monotonic()
             self.tick3(now)
+            if self.engine.v5 or self.engine.doc.get("updates"):
+                try:self.engine.pump()
+                except Exception as exc:self.note("core","调度暂停 "+type(exc).__name__)
             if ("on_image" in self.subs or "on_ocr" in self.subs) and now>=self.next_media_check:
                 self.next_media_check=now+30
                 self.refresh_media()
@@ -2251,11 +2274,12 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         for name in self.subs.get("on_start", ()):
             for uid in self.lifecycle("on_start", name):
                 self.emit("on_start", uid, name)
-        if any(k in self.subs for k in ("on_online","on_offline","on_timer","on_image","on_trigger","on_ocr","on_schedule","on_state_change","on_receipt","on_reconnect")):
+        if self.engine.v5 or self.engine.doc.get('updates') and self.subs or any(k in self.subs for k in ("on_flow","on_service","on_result","on_clock","on_signal","on_transaction","on_online","on_offline","on_timer","on_image","on_trigger","on_ocr","on_schedule","on_state_change","on_receipt","on_reconnect")):
             self.timer = asyncio.create_task(self.periodic())
 
     async def close(self):
         self.started = False
+        await self.engine.stop()
         if self.scan_task and not self.scan_task.done():
             self.scan_window=None
             await asyncio.gather(self.scan_task,return_exceptions=True)
@@ -2307,7 +2331,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             view_entries["auto_pond"] = dict(m,schema={"pond_time":m["schema"]["pond_time"]},
                 ui=dict(m["ui"],groups=m["ui"]["groups"][:1]))
             view_config["auto_pond"] = dict(cfg,overrides={},settings={"pond_time":cfg["settings"].get("pond_time","00:00")})
-        return dict(features=v4.FEATURES,providers=self.choices(),routes=self.routes,accounts=accounts,
+        return dict(execution=self.engine.report(),features=v4.FEATURES,providers=self.choices(),routes=self.routes,accounts=accounts,
                     nicknames=nicknames,items={str(k):v[0] for k,v in CATALOG.items()},
                     groups={u:sorted(self.groups(u)) for u in self.p._all_uins() if u.isdigit()},
                     plugins=[dict(manifest=m,ui=self.panel_data.get(k,{}) if k in active else {},widget=self.widgets.get(k,"") if k in active else "",previous=(self.root/(k+".previous")).is_file(),panel=self.cards.get(k,""), queued=len(self.queues.get(k,())),
@@ -2365,13 +2389,14 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         config = deepcopy(self.config)
         entries = self.entries.copy()
         pending = self.pending_restart.copy()
+        inheriting=False
         old = None
         if action in ("inspect","install"):
             raw = base64.b64decode(body["zip"], validate=True)
             m = await asyncio.to_thread(self.inspect, raw)
             name = m["id"]
             if action == "inspect":
-                return {"manifest":m, "exists":name in entries}
+                return {"manifest":m, "exists":name in entries, "inherits":bool(v5.inherit(entries.get(name),m))}
             require(not m.get("compat_error"),m.get("compat_error",""))
             require(body.get("confirm") == m["sha256"], "请确认安装包摘要")
             require(len(entries) < 40 or name in entries, "最多安装 40 个插件")
@@ -2381,11 +2406,21 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             row = dict(enabled=False, priority=m["priority"], order=prev.get("order",len(entries)),
                        accounts=[], settings={}, overrides={}, mode=m["mode"], sha256=m["sha256"])
             if name in entries and entries[name]["scope"] == m["scope"]:
+                inheriting = v5.inherit(entries[name],m)
+                if body.get("automatic"):
+                    require(inheriting and prev["sha256"]==body.get("previous") and self.engine.updatable(name),"更新期间授权或任务变化")
+                if inheriting:
+                    if "targets" in prev:
+                        row["targets"]=prev["targets"]
+                    row["enabled"]=prev["enabled"]
+                    row["mode"]=prev["mode"]
                 for k in ("accounts", "priority", "settings", "overrides"):
                     row[k] = prev[k]
                 try:
                     self.validate(m, row, False)
                 except (KeyError, TypeError, ValueError):
+                    if inheriting:
+                        raise ValueError("新包与当前设置不兼容，保留原版本")
                     row.update(settings={}, overrides={})
             if prev:
                 row["groups"]={a:gs for a,gs in prev.get("groups",{}).items() if a in row["accounts"]}
@@ -2439,9 +2474,16 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     require(fresh["sha256"] == row["sha256"])
                     entries[name] = m = fresh
                 self.validate(m, row)
+                if m["api_version"]==5 and row["enabled"] and "transfer_coins" in m["permissions"]:
+                    row["targets"]={u:self.engine.target(u) for u in row["accounts"]}
             else:
                 raise ValueError("操作无效")
         active = {k for k in entries if config[k]["enabled"]}
+        if body.get("automatic"):
+            require(action=="install" and inheriting)
+        shops=[k for k in active if k=="auto_shop" or (entries[k]["api_version"]==5 and
+               entries[k].get("requires_capabilities",{}).get("shop_plan") and "whitelist" in entries[k]["schema"])]
+        require(len(shops)<=1,"请先停用已启用的购物插件")
         for k in active:
             meta = entries[k]
             missing = set(meta["requires"]) - active
@@ -2492,6 +2534,30 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                         await asyncio.wait_for(self.rpc({"evict":name}), .3)
                     except Exception:
                         await self.kill()
+            if inheriting:
+                old_hash=self.config[name]["sha256"]
+                new_hash=config[name]["sha256"]
+                routes=deepcopy(self.routes)
+                for table in (routes,self.engine.doc["routes"]):
+                    for values in table.values():
+                        for field,target in list(values.items()):
+                            if target.startswith(name+":") and target.endswith(":"+old_hash):
+                                values[field]=target[:-64]+new_hash
+                if routes!=self.routes:
+                    await asyncio.to_thread(save,self.route_file,encode(routes))
+                    self.routes=routes
+                self.engine.save()
+            if action=="remove" or (action=="install" and not inheriting):
+                if self.engine.doc.get("updates",{}).pop(name,None):
+                    self.engine.save()
+            for t in self.engine.doc["transactions"].values():
+                if t["stage"] not in ("rejected","complete","review","resolved"):
+                    t.update(stage="review",reason="插件设置或授权变化")
+                    self.engine.save()
+            for t in self.engine.doc["pending"].values():
+                if t["stage"]!="review":
+                    t["stage"]="review"
+                    self.engine.save()
             await self.store_config(config)
             if action == "install":
                 self.unloaded.pop(name, None)
@@ -2525,7 +2591,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     if n in changed or n not in was:
                         for uid in self.lifecycle("on_start", n):
                             self.emit("on_start", uid, n)
-                periodic = any(k in self.subs for k in ("on_online","on_offline","on_timer","on_image","on_trigger","on_ocr","on_schedule","on_state_change","on_receipt","on_reconnect"))
+                periodic = bool(self.engine.v5 or self.engine.doc.get('updates') and self.subs) or any(k in self.subs for k in ("on_flow","on_service","on_result","on_clock","on_signal","on_transaction","on_online","on_offline","on_timer","on_image","on_trigger","on_ocr","on_schedule","on_state_change","on_receipt","on_reconnect"))
                 if not periodic and self.timer:
                     self.timer.cancel()
                     self.timer = None
@@ -2564,6 +2630,10 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             require(isinstance(data, dict))
             if data.get("action") in ("action_start","action_stop","action_status"):
                 return web.json_response(self.action_request(data))
+            if data.get("action")=="execution":
+                async with self.changes:
+                    self.engine.configure(data)
+                return web.json_response(self.view())
             if data.get("action")=="provider":
                 return web.json_response(await self.select_provider(data,save,encode))
             if data.get("action") == "transfer_status":

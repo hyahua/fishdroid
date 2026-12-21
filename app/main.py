@@ -33,9 +33,10 @@ from .runtime_524 import RuntimeMixin
 from .plugins_530 import Plugins, PluginMixin
 from .plugin_install import InstallHooks
 from .auto_shop import ShopMixin
+from .plugin_api5 import Pipeline
 from .fast_events import Hubs
 
-VERSION = "6.5.0"
+VERSION = "7.0.0"
 
 
 _qr_middleware = _qr_console = None
@@ -78,7 +79,7 @@ class ConsolePlugins(ItemBindings, InstallHooks, Plugins):
     """Add explicit installation tasks to the console plugin manager."""
 
 
-class Main(ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
+class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, CharmDiscardMixin, RareEffectsMixin, StateMixin, ConfigMixin, SenderMixin, ItemsMixin, ModesMixin,
              CastingMixin, StaminaMixin, RecordsMixin, MessagesMixin, ProfitMixin,
              LoopMixin, OfferingMixin, ConsoleMixin, CommandMixin):
     VERSION = VERSION

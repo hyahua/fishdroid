@@ -309,3 +309,20 @@ GET /api/plugins 返回 capabilities.query_identity 为 1，且已安装插件�
 state 可取 disabled、pending、waiting、registered、bound、partial、unbound、fallback、incompatible 或 integrated。优先显示 reason，并在详情里按账号展示 features。使用 textContent 显示所有文字。加载失败且无法解析清单的项目列在顶层 load_errors 中。发生冲突、模式变化或授权撤回后重新读取最新状态。
 
 移除补丁安装与重启轮询。manifest.compat_error 非空时提示迁移，禁用安装与启用。integrated 为真时只提供移除旧包的选项。旧界面的 install_patch 请求会被拒绝。仍按原有摘要确认流程安装、启用与选择功能接管。
+
+## 7.0.0 协作与任务
+
+调用同源 GET /api/plugins，检测 execution.version 等于 5 后显示扩展。保留旧版 registration 的注册、授权账号、实际接管和回退提示。显示账号优先用 nicknames。execution.targets 为各号 A 群和机器人，首次或变更授权时明确列出目标。groups 为手动覆盖的协作范围，limits 为账号额度，amounts 包含预留和今天已核对收支，routes 为账号的点位选择，updates 为插件自动更新开关。服务发现使用 services 和 dependencies。
+
+通过同源 POST /api/plugins 提交 JSON，例如 `{"action":"execution","kind":"limit","confirmed":true,"uid":"账号","value":{"daily":3000}}`。返回新视图，刷新前处理未保存的草稿。
+
+| kind | 补充参数 |
+|---|---|
+| domain | value 为不超过 30 字的组名，留空恢复按机器人分组 |
+| limit | value 为 once、daily、count 组成的对象，省略不限，0 禁止 |
+| route | point 与 key，key 由插件 ID、flows 键和包摘要用英文冒号连接，空串回退 |
+| updates | plugin 为插件 ID，value 为布尔值。全插件开关，uid 使用当前有效账号 |
+| pause / resume / cancel | id 为 jobs 中的任务 ID。只恢复 paused 任务 |
+| resolve | transactions 用付款方 uid 和 id，pending 用 uid 和 token。仅 review 可手动核对 |
+
+当 broken 为真时提示暂停并核对备份。不要自动调用 resolve。展示 trace 时只取最近记录并用文本节点渲染。widgets 操作返回 slots，每项包含 id、key、slot、label。映射到当前主题已有页面，触发时通过原有动作确认或隔离页加载流程。自定义 UI 不应直接执行插件提供的脚本或使用未经检查的外链。
