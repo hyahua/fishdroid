@@ -27,6 +27,13 @@ def box(x,y,t):
     return dict(x0=x,y0=y,x1=x+24,y1=y+15,text=t)
 
 
+def bag(iid=None,held=0):
+    boxes = [box(1,1,"鱼饵 0 件"),box(1,55,f"消耗品 {int(bool(iid))} 件")]
+    if iid:
+        boxes.extend([box(150,100,f"ID {iid}"),box(310,100,f"持有 {held}/10")])
+    return boxes
+
+
 def fixture():
     boxes = [box(61,354,"今日货架共5件")]
     for k,(iid,name,price,left,cap) in enumerate([
@@ -84,6 +91,9 @@ class ShopFlow(unittest.IsolatedAsyncioTestCase):
     setUp = t.RuntimeTest.setUp
 
     async def asyncSetUp(self):
+        window=patch.object(a,"midnight_window",return_value=True)
+        window.start()
+        self.addCleanup(window.stop)
         p=self.p
         p._all_uins=lambda:[A,B]
         p.hubs[B]=self.hub
@@ -178,13 +188,89 @@ class ShopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent(),["商店","背包","商店 13 2"])
         self.assertEqual(self.hub.send_group_msg.await_args_list[-1].kwargs["self_id"],B)
 
+    async def test_claim_survives_timeout_restart_and_bad_ocr(self):
+        await self.tick()
+        self.s.wait["time"]-=65
+        await self.tick(B)
+        self.s=a.Shop(self.p)
+        for uid in (A,B,A,B):
+            await self.tick(uid)
+        self.assertEqual(self.sent(),["商店"])
+        self.s.book["day"]="2000-01-01"
+        await self.tick(B)
+        await self.picture("今日货架",fixture()[:-1])
+        await self.tick(A)
+        self.assertEqual(self.sent(),["商店","商店"])
+
+    async def test_after_window_reuses_normal_bag_without_extra_ocr(self):
+        await self.tick()
+        await self.picture("今日货架",fixture())
+        with patch.object(a,"midnight_window",return_value=False):
+            self.assertFalse(await self.tick(B))
+            self.assertEqual(self.sent(),["商店"])
+            self.p._state["bag_asked_ts"]=time.time()-1
+            self.s.remember_bag(event(B,target=A),bag(13,9))
+            await self.tick(B)
+            self.assertEqual(self.sent(),["商店"])
+            self.s.remember_bag(event(B),bag(13,9))
+            await self.tick(B)
+            self.assertEqual(self.sent(),["商店","商店 13 1"])
+            with patch.object(ocr,"recognize",AsyncMock()) as recognize:
+                self.assertFalse(await self.s.consume(event(B)))
+                recognize.assert_not_awaited()
+
+    async def test_shortage_merges_pending_chain(self):
+        await self.tick()
+        await self.picture("今日货架",fixture())
+        self.p._state.update(refresh_stage="record",refresh_reason="shortage",
+                             refresh_attempts=0,refresh_ts=time.time(),record_ask_ts=0)
+        with patch.object(a,"midnight_window",return_value=False):
+            await self.tick()
+            self.assertEqual(self.sent(),["商店","商店 33 2"])
+            self.assertTrue(await self.s.consume(event(text="购买了「微光」×2，花费1040金币。当前持有：2个剩余金币：660今日剩余0")))
+            await self.tick()
+            self.assertEqual(self.sent()[-1],"商店 5 1")
+            self.assertTrue(await self.s.consume(event(text="购买了「引潮饵」×1，花费650金币。当前持有：1个剩余金币：10今日剩余2")))
+            await self.tick()
+            self.assertFalse(await self.tick())
+            self.assertFalse(self.s.book["posts"])
+            self.assertEqual(self.p._state["refresh_reason"],"shortage")
+            self.assertEqual(self.p._state["refresh_stage"],"record")
+
+    async def test_five_accounts_one_shelf_ocr(self):
+        users=[A,B,"10003","10004","10005"]
+        self.p._all_uins=lambda:users
+        for u in users:
+            self.p.hubs[u]=self.hub
+            self.hub._connections[u]=1
+            self.record(u,"持有金币 1950")
+            self.p._state.update(phase="cooldown")
+        await self.h.change(dict(action="save",id=a.NAME,confirm=self.sha,config=dict(
+            accounts=users,enabled=True,groups={u:[G] for u in users},settings={"whitelist":"5"},overrides={})))
+        with patch.object(ocr,"recognize",AsyncMock(return_value=("今日货架",fixture()))) as recognize:
+            await self.tick()
+            self.assertTrue(await self.s.consume(event(A)))
+            for u in users:
+                self.p._UIN.set(u)
+                if u!=A:
+                    self.p._state["bag_asked_ts"]=time.time()-1
+                    self.s.remember_bag(event(u),bag())
+                await self.tick(u)
+                self.assertEqual(self.sent()[-1],"商店 5 3")
+                self.assertTrue(await self.s.consume(event(u,REPLY.replace("132986","0"))))
+                await self.tick(u)
+                self.assertFalse(await self.s.consume(event(u)))
+            self.assertEqual(recognize.await_count,1)
+        self.assertEqual(self.sent(),["商店"]+["商店 5 3"]*5)
+        self.assertEqual(set(self.s.book["posts"]),set(users))
+
     async def test_recheck(self):
         await self.tick()
         await self.picture("今日货架",fixture())
         self.s.close(A,self.row,"本轮结束")
         await self.tick(B)
-        self.assertEqual(self.sent(),["商店","商店"])
-        await self.picture("今日货架",fixture())
+        self.assertEqual(self.sent(),["商店","背包"])
+        await self.picture("背包",bag(13,10))
         await self.tick(B)
         self.assertNotIn(B,self.s.book["posts"])
         self.assertNotIn("商店 13 2",self.sent())
@@ -193,7 +279,7 @@ class ShopFlow(unittest.IsolatedAsyncioTestCase):
         await self.start()
         self.s=a.Shop(self.p)
         await self.tick()
-        await self.picture("今日货架",fixture())
+        await self.picture("背包",bag())
         await self.tick()
         await self.picture(RECORD,[])
         await self.tick()
@@ -207,10 +293,7 @@ class ShopFlow(unittest.IsolatedAsyncioTestCase):
         await self.tick()
         self.s.delay.clear()
         await self.tick()
-        fresh=fixture()
-        fresh[14]["text"]="存货0/2"
-        fresh[15]["text"]="持有2/10"
-        await self.picture("今日货架",fresh)
+        await self.picture("背包",bag(33,2))
         await self.tick()
         await self.picture("当前体力 99/100 持有金币 660",[])
         self.assertEqual(self.row["bought"],2)
@@ -324,7 +407,7 @@ class ShopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.s.consume(event(text="金币不足")))
         self.s.delay.clear()
         await self.tick()
-        await self.picture("今日货架",fixture())
+        await self.picture("背包",bag())
         await self.tick()
         await self.picture("当前体力 90/100 持有金币 650",[])
         await self.tick()
@@ -335,11 +418,7 @@ class ShopFlow(unittest.IsolatedAsyncioTestCase):
         await self.picture("今日货架",fixture())
         self.s.close(A,self.row,"测试")
         await self.tick(B)
-        private=fixture()
-        private[7]["text"]="温石"
-        private[9]["text"]="存货2/3"
-        private[10]["text"]="持有9/10"
-        await self.picture("今日货架",private)
+        await self.picture("背包",bag(13,9))
         await self.tick(B)
         self.assertEqual(self.sent()[-1],"商店 13 1")
         self.assertNotIn("left",self.s.book["cards"][1])

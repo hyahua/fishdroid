@@ -294,6 +294,12 @@ class RecordsMixin:
             self._items = items
             self._state["items"] = items
             self._state["last_bag_ts"] = time.time()
+            shop = getattr(self,"_shop",None)
+            if shop and boxes and event and expect == "bag":
+                try:
+                    shop.remember_bag(event,boxes)
+                except Exception as exc:
+                    self._log_event("[商店] 未复用背包 "+type(exc).__name__)
             try:
                 self._sync_bait_counts(items)
             except Exception as e:  # noqa: BLE001

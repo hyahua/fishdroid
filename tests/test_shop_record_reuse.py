@@ -25,10 +25,12 @@ class RecordReuse(unittest.IsolatedAsyncioTestCase):
 
     async def test_wait_without_extra_query(self):
         self.s = await self.start_market()
+        self.assertTrue(await self.tick())
+        await self.picture("今日货架",shop.fixture())
         self.assertFalse(await self.tick())
         self.assertFalse(await self.tick(B))
         self.assertIsNone(self.s.owner)
-        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.sent(), ["商店"])
 
     async def test_reuse_and_real_identity(self):
         self.s = await self.start_market()
@@ -88,6 +90,23 @@ class RecordReuse(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.s.book["accounts"][A]["identity_failed"])
         self.assertEqual(self.sent(), ["商店","我是谁"])
 
+    async def test_fixed_identity_across_restart_rollover_and_rename(self):
+        self.s = await self.start_market()
+        self.snapshot(7000)
+        await self.tick()
+        await self.picture("今日货架", shop.fixture())
+        await self.tick()
+        self.assertTrue(await self.s.consume(event(text="昵称是「初名」，ID是00123")))
+        self.s = shop.a.Shop(self.p,"new_market")
+        self.s.book["day"]="2000-01-01"
+        self.h.config["new_market"]["overrides"].setdefault(A,{})["shop_nickname"]="新名"
+        await self.tick()
+        await self.picture("今日货架",shop.fixture())
+        await self.tick()
+        scan=self.s.funding.scans[A]
+        self.assertEqual((scan["nick"],scan["id"]),("新名","00123"))
+        self.assertEqual(self.sent(),["商店","我是谁","商店"])
+
     async def test_normal_record_path(self):
         from app.daily_stats import DailyStats
         from app import ocr
@@ -107,9 +126,12 @@ class RecordReuse(unittest.IsolatedAsyncioTestCase):
     async def test_ordinary_shop_waits_for_record(self):
         self.s = await self.start_market()
         self.h.config["new_market"]["settings"]["funding_enabled"] = False
+        self.assertTrue(await self.tick())
+        await self.picture("今日货架",shop.fixture())
         self.assertFalse(await self.tick())
+        self.assertFalse(await self.tick(B))
         self.assertIsNone(self.s.owner)
-        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.sent(), ["商店"])
 
     async def test_ordinary_shop_reuses_balance(self):
         self.s = await self.start_market()
@@ -136,12 +158,15 @@ class RecordReuse(unittest.IsolatedAsyncioTestCase):
         for uid, coins, nick, player in [(A, 8000, "甲", "001"), (B, 2000, "乙", "002")]:
             self.p._UIN.set(uid)
             self.snapshot(coins)
-            await self.tick(uid)
-            await self.picture("今日货架", shop.fixture())
+            if uid==A:
+                await self.tick(uid)
+                await self.picture("今日货架", shop.fixture())
+            else:
+                self.s.cache_bag(uid,shop.bag(),time.time()-1)
             await self.tick(uid)
             self.assertTrue(await self.s.consume(event(uid, text=f"昵称是“{nick}”，ID是{player}")))
             await self.tick(uid)
-        self.assertEqual(self.sent(), ["商店", "我是谁", "商店", "我是谁", "赠送金币 002 1950"])
+        self.assertEqual(self.sent(), ["商店", "我是谁", "我是谁", "赠送金币 002 1950"])
         self.p._UIN.set(A)
         self.p._state["last_send_ts"] = 0
         self.assertTrue(await self.s.consume(event(A, text="将为乙赠送1950金币哦，确定吗？")))

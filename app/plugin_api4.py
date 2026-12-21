@@ -675,9 +675,9 @@ class Extensions:
     def action_live(self,name,status):
         return (not status.get("stop") and self.live(name,status["gen"]))
 
-    def query_ready(self,uid,group):
+    def query_ready(self,uid,group,*,before_record=False):
         p=self.p
-        return (p._stats_ready(group) and not p._state.get("refresh_stage")
+        return (p._stats_ready(group) and (before_record or not p._state.get("refresh_stage"))
                 and not p._expect and uid not in p._receipts and uid not in p._reeling
                 and uid not in p._bite_sending and not p._pending_charm()
                 and not p._state.get("giant_wave_cleanse_inflight")

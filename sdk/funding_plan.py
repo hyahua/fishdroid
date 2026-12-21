@@ -8,11 +8,13 @@ def allocate(data):
     result = {"round_id":data["round_id"],"revision":data["revision"],"transfers":[]}
     if total < 0 or not ids:
         return result
+    priority = sorted(range(len(ids)),key=lambda i:rows[i].get("payer_rank",-balance[i]))
     late = data.get("target_ref")
     if late:
         target = ids.index(late)
         gap = max(0,need[target]-balance[target])
-        for i,u in enumerate(ids):
+        for i in priority:
+            u=ids[i]
             if i != target and gap:
                 amount = min(max(0,balance[i]-need[i]),gap)
                 if amount:
@@ -38,7 +40,7 @@ def allocate(data):
                 goal[i]+=delta
                 left-=delta
     delta=[n-g for n,g in zip(balance,goal)]
-    for i in sorted(range(len(ids)),key=lambda x:-delta[x]):
+    for i in priority:
         for j in sorted(range(len(ids)),key=lambda x:delta[x]):
             n=min(delta[i],-delta[j])
             if n>0:
