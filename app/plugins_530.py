@@ -299,6 +299,9 @@ class PluginAPI3:
                     while not self.switch_idle(uid) and self.pond_online(uid):
                         check()
                         await asyncio.sleep(1)
+                    self.panel_data[name] = v4.panel_ui(self.entries[name],dict(
+                        stats=[dict(label="已识别",value=len(scores)),dict(label="待处理",value=total-done)],
+                        progress=(turn-1)*50+int(50*done/max(1,total))))
                     self.pond_status(f"{label} · {done}/{total} 群，已成功 {len(scores)} 群")
                     if sent_at:
                         await asyncio.sleep(max(0,sent_at+4-time.monotonic()))
@@ -325,6 +328,10 @@ class PluginAPI3:
                  f"去重群聊 {len(owners)} 个，含机器人 {len(eligible)} 个，未核实 {len(owners)-len(eligible)} 个\n"
                  f"收到回图 {len(images)} 群，补查 {len(retried)} 群，成功 {len(scores)} 群，失败 {len(failures)} 群")
         details = [f"失败群 {g}（{failures[g]}）" for g in sorted(failures,key=int)]
+        self.panel_data[name] = v4.panel_ui(self.entries[name],dict(progress=100,
+            stats=[dict(label=k,value=len(v)) for k,v in (
+                ("账号",sources),("去重群",owners),("可查",eligible),
+                ("补查",retried),("成功",scores),("失败",failures))]))
         result = dict(day=job["day"],scores=scores,effects=effects,stats=stats,details=details)
         return dict(panel="\n".join([stats,*details]),result=result)
 
@@ -366,7 +373,11 @@ class PluginAPI3:
             return
         self.pond_running = True
         self.pond_status("正在等待收竿" if manual else "定时查询到点，正在等待收竿")
+        self.panel_data.pop(name,None)
         self.runners[name] = asyncio.create_task(self.pond_run(self.generation,manual,day))
+        if manual:
+            self.pond_manual_runner = self.runners[name]
+            self.runners[name].add_done_callback(self.pond_finished)
 
     async def pond_run(self, generation, manual, planned):
         name, p = "auto_pond", self.p
@@ -1072,6 +1083,7 @@ def worker():
 
 # API 2. A short-lived child owns imports, decoding and disk-heavy operations.
 RETIRED_PATCH = "5d057c556e2e3c953520c62ec81532152ab4df5f248d5e51e37488cd6e8b9148"
+POND_UI_SHA = "72589cf169d34ca5e4069d3dcc46029eb30eae4b639eb2787c703a3155a51cd2"
 POND_SHA = "33e506b56180eef01da2488b5be2e283e489e85a4a78eda80c0eb7da4e13693b"
 
 
@@ -1208,7 +1220,7 @@ def background_main():
         sys.stdout = sys.stderr
         try:
             task = runpy.run_path(str(Path(tmp)/"task.py"))
-            if msg["event"] == "pond_query" and msg["sha256"] == POND_SHA:
+            if msg["event"] == "pond_query" and msg["sha256"] in (POND_SHA,POND_UI_SHA):
                 result = pond_query(task,msg)
             else:
                 result = task["run"](msg)
@@ -1284,7 +1296,10 @@ class PluginJobs:
                 and self.config[name]["enabled"] and any(name in v for v in self.subs.values()))
 
     def image_subs(self):
-        return set(self.subs.get("on_image",()))|set(self.subs.get("on_ocr",()))|set(self.subs.get("on_query",()))
+        queries = {n for n in self.subs.get("on_query",())
+                   if any(a.get("query") in ("record","bag")
+                          for a in self.entries[n].get("actions",{}).values())}
+        return set(self.subs.get("on_image",())) | set(self.subs.get("on_ocr",())) | queries
 
     def image_eligible(self,name,account,group,stamp):
         rule=self.entries[name]["image_filter"]
@@ -1299,7 +1314,7 @@ class PluginJobs:
         return v4.reel_window(state,group,stamp)
 
     def capture(self, event):
-        if not self.started or not self.p.enabled or self.p.dry_run or len(self.pictures) >= 32:
+        if not self.started or not self.p.enabled or self.p.dry_run:
             return
         from .components import Image, At
         uid, group, sender = map(str, (event.get_self_id(),event.get_group_id(),event.get_sender_id()))
@@ -1309,6 +1324,21 @@ class PluginJobs:
         targets = {str(c.qq) for c in parts if isinstance(c, At)}
         stamp = self.p._rare_time(event)
         ts = stamp or time.time()
+        window = self.scan_window
+        inbox = self.identity_inbox
+        if window and inbox is not None and not any(isinstance(c, Image) for c in parts):
+            name, target, room, sent, future = window
+            mentions = [c for c in parts if isinstance(c, At)]
+            text = (event.message_str or "").strip()
+            if (not future.done() and uid == target and group == room and sent <= stamp <= time.time()+2
+                    and len(mentions) == 1 and not getattr(mentions[0], "synthetic", False)
+                    and targets == {target} and self.active(name, target) and self.permitted(name, target, room)
+                    and 0 < len(text) <= 512 and "昵称" in text and re.search("ID|ＩＤ", text, re.I)):
+                if not inbox.full():
+                    inbox.put_nowait(text)
+            return
+        if len(self.pictures)>=32:
+            return
         for part in [c for c in parts if isinstance(c,Image)][:8]:
             for name in self.image_subs():
                 if name not in self.subs.get("on_image",()) and name not in self.subs.get("on_ocr",()) and not (self.scan_window and name==self.scan_window[0]):
@@ -1321,7 +1351,7 @@ class PluginJobs:
                 if not candidates or len(self.pictures)>=32:
                     continue
                 window = self.scan_window
-                if window and (window[0]!=name or targets!={window[1]} or window[1] not in candidates
+                if window and (inbox is not None or window[0]!=name or targets!={window[1]} or window[1] not in candidates
                                or window[2]!=group or stamp<window[3]):
                     window=None
                 # An explicit query is a separate operation, never a passive sample.
@@ -1744,19 +1774,59 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
     async def store_config(self,updated):
         await asyncio.to_thread(save,self.index,encode(updated))
 
+    def action_request(self, body):
+        name = body.get("id")
+        if name != "auto_pond" or not self.entries.get(name, {}).get("pond_ui"):
+            if body.get("action")=="action_start" and self.pond_running:
+                raise ValueError("自动查鱼塘正在运行")
+            return super().action_request(body)
+        row = self.config[name]
+        action = body["action"]
+        if action == "action_start":
+            require(body.get("key") == "pond_query" and not body.get("uid"),
+                    "主动查鱼塘由主程序自动选择账号")
+            require(body.get("confirm") == row["sha256"] and
+                    sorted(body.get("accounts", [])) == sorted(row["accounts"]),
+                    "账号或插件已变更，请刷新后确认")
+            require(row["mode"] == "enhance" and self.live(name,self.generation),
+                    "请先授权启用自动查鱼塘")
+            require(not self.scan_task or self.scan_task.done(), "请等待其他操作完成")
+            self.pond_start(manual=True)
+        runner = self.runners.get(name)
+        running = bool(runner and not runner.done())
+        manual = running and runner is getattr(self, "pond_manual_runner", None)
+        if action == "action_stop" and running:
+            require(manual and self.pond_running, "只能停止尚未切群的主动查询")
+            runner.cancel()
+            self.pond_status("正在停止主动查询")
+        return dict(id=name,key="pond_query",running=running,manual=manual,
+                    stoppable=manual and self.pond_running,rows=[],
+                    stage=self.cards.get(name,""),total=len(row["accounts"]),
+                    ui=self.panel_data.get(name,{}) if self.pond_enabled() else {})
+
+    def pond_finished(self, runner):
+        if runner is self.runners.get("auto_pond") and runner.cancelled():
+            self.pond_running = False
+            self.panel_data.pop("auto_pond",None)
+            self.pond_status("主动查询已停止，未切群")
+
     def inspect(self, raw):
         m = unpack(raw, self.root, self.p.VERSION, self.platform)
         # Reviewed legacy task formats. Do not run their on-disk installers.
         m["integrated"] = m["signed"] and m["sha256"] == RETIRED_PATCH
         if m["integrated"]:
             m["install_patch"] = False
-        m["pond_bridge"] = m["signed"] and m["sha256"]==POND_SHA
+        m["pond_ui"] = m["signed"] and m["id"]=="auto_pond" and m["sha256"]==POND_UI_SHA
+        m["pond_bridge"] = m["pond_ui"] or (m["signed"] and m["sha256"]==POND_SHA)
         m["report_bridge"] = m["signed"] and m["sha256"]=="d872bc8f0dd0b3f7bc428bbe49e5972e2a9c09d6669bb18371cadba2a24a262a"
         m["report_api"] = m["report_bridge"] or bool({"report_targets_v3","encounters"}.intersection(m.get("requires_capabilities",{})))
         if m["report_bridge"]:
             m["install_patch"]=False
             m["schema"]["host_compat"]["label"]="原群回复范围（6.3 起由本体接管，无需写入补丁）"
-        if m["pond_bridge"]:
+        if m["pond_ui"]:
+            m["install_patch"]=False
+            m["schema"]["pond_from"]=dict(type="string",scope="global",default="")
+        if m["pond_bridge"] and not m["pond_ui"]:
             m["schema"]["pond_from"]=dict(type="string",scope="global",default="")
             m["schema"]["pond_time"]=dict(type="string",scope="global",default="00:00",label="查鱼塘时间")
             m["schema"]["install_patch"]["label"]="允许本体协调午夜切群"
@@ -2212,13 +2282,22 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         for uid in accounts:
             alias = getattr(self.p, "_acc_get_for", lambda *args: "")(uid,"display_name","")
             nicknames[uid] = str(alias or states.get(uid,{}).get("nickname") or "").strip()[:48]
+        view_entries = self.entries.copy()
+        view_config = self.config.copy()
+        if view_entries.get("auto_pond",{}).get("pond_ui"):
+            m, cfg = view_entries["auto_pond"], view_config["auto_pond"]
+            # Only the installer consumes legacy fields. Custom UIs get the same
+            # single clock control as the built-in card.
+            view_entries["auto_pond"] = dict(m,schema={"pond_time":m["schema"]["pond_time"]},
+                ui=dict(m["ui"],groups=m["ui"]["groups"][:1]))
+            view_config["auto_pond"] = dict(cfg,overrides={},settings={"pond_time":cfg["settings"].get("pond_time","00:00")})
         return dict(features=v4.FEATURES,providers=self.choices(),routes=self.routes,accounts=accounts,
                     nicknames=nicknames,items={str(k):v[0] for k,v in CATALOG.items()},
                     groups={u:sorted(self.groups(u)) for u in self.p._all_uins() if u.isdigit()},
                     plugins=[dict(manifest=m,ui=self.panel_data.get(k,{}) if k in active else {},widget=self.widgets.get(k,"") if k in active else "",previous=(self.root/(k+".previous")).is_file(),panel=self.cards.get(k,""), queued=len(self.queues.get(k,())),
-                                  busy=bool(k in self.runners and not self.runners[k].done()), config=self.config[k], stats=self.stats.get(k, {}),
+                                  busy=bool(k in self.runners and not self.runners[k].done()), config=view_config[k], stats=self.stats.get(k, {}),
                                   active=k in active, pending=k in self.pending_restart)
-                             for k,m in self.entries.items()],
+                             for k,m in view_entries.items()],
                     logs=list(self.logs), worker=bool(self.independent or self.proc and self.proc.returncode is None))
 
     async def change(self, body):
@@ -2228,11 +2307,18 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
     async def _change(self, body):
         action = body["action"]
         name = body.get("id")
+        if (self.entries.get("auto_pond",{}).get("pond_ui") and self.pond_running
+                and action not in ("pond_manual","inspect","disable_all")
+                and not (action=="pond_save" and name=="auto_pond" and body.get("enabled") is False)
+                and not (action=="save" and name=="auto_pond" and body.get("config",{}).get("enabled") is False)
+                and not (action=="remove" and name=="auto_pond")):
+            raise ValueError("查塘中，请先停止或等待查询完成")
         if action in ("pond_save","pond_manual"):
             require(name=="auto_pond" and self.entries.get(name,{}).get("pond_bridge"), "需要原始签名版自动查鱼塘")
             row = self.config[name]
             require(body.get("confirm")==row["sha256"], "请重新确认插件")
             if action=="pond_manual":
+                require(not self.entries[name].get("pond_ui"), "请使用新版主动查鱼塘操作")
                 self.pond_start(manual=True)
                 return self.view()
             enabled = body["enabled"]
@@ -2241,10 +2327,18 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             settings = dict(pond_time=body["time"],enabled_all=enabled,auto_switch=enabled,
                             pond_from=row["settings"].get("pond_from","") if row["enabled"] else v4.switch_clock()[0],
                             extra_groups=row["settings"].get("extra_groups",""),bot=row["settings"].get("bot",""))
+            if self.entries[name].get("pond_ui"):
+                if enabled and row["enabled"]:
+                    accounts = [u for u in row["accounts"] if u in self.p._all_uins()]
+                if enabled:
+                    require(sorted(body.get("accounts",[]))==sorted(accounts), "账号已变化，请刷新并确认")
+                settings = dict(pond_time=body["time"],pond_from=settings["pond_from"],bot="")
             if enabled:
                 require(any(re.fullmatch(r"[1-9]\d{4,11}",str(self.p._acc_get_for(u,"game_bot_qq","") or settings["bot"]).strip())
                             for u in accounts),"请先在主程序配置钓鱼机器人 QQ")
                 require(not self.pond_running,"查询中，请完成后再调整时间")
+            if self.entries[name].get("pond_ui"):
+                del settings["bot"]
             body = dict(body,config=dict(enabled=enabled,mode="enhance",accounts=accounts,settings=settings,overrides={},groups={}))
             action = "save"
             self.pond_retry = 0
@@ -2307,6 +2401,16 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             elif action == "save":
                 options = body["config"]
                 require(set(options) <= {"enabled","priority","accounts","settings","overrides","mode","groups"})
+                if m.get("pond_ui") and body["action"]=="save":
+                    require(not self.pond_running or options.get("enabled") is False,"查询中，请完成后再调整")
+                    if options.get("enabled",row["enabled"]):
+                        require(options.get("mode",row["mode"])=="enhance" and not options.get("groups",row.get("groups")),
+                                "查询只支持增强模式与完整授权群范围")
+                        values = {k:v for k,v in options.get("settings",row["settings"]).items() if k=="pond_time"}
+                        values.setdefault("pond_time","00:00")
+                        values["pond_from"] = row["settings"].get("pond_from","") if row["enabled"] else v4.switch_clock()[0]
+                        options["settings"] = values
+                        options["overrides"] = {}
                 row.update(options)
                 if row["enabled"]:
                     require(body.get("confirm") == row["sha256"], "请确认授权")
@@ -2452,6 +2556,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     folder=self.data/n/"files"/"reports"
                     files=await asyncio.to_thread(lambda: sorted(folder.glob("*.png"),key=lambda p:p.stat().st_mtime, reverse=True))
                     return web.json_response({"files":[p.name for p in files[:40]]})
+                require(not self.entries[n].get("pond_ui"), "请使用独立的主动查鱼塘操作")
                 if self.entries[n].get("pond_bridge") and self.pond_enabled():
                     self.pond_start(manual=True)
                     return web.json_response(self.view())

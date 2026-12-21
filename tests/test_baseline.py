@@ -145,3 +145,23 @@ class Market(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.h.deliver(n,self.h.generation,msg,dict(to="reply",text="test"))
         self.p._plugin_send_group.assert_awaited_once()
+
+    @unittest.skipUnless(os.environ.get("MARKET_ADAPTER_DIR"), "optional signed adapters")
+    async def test_signed_upgrade_adapters(self):
+        folder = Path(os.environ["MARKET_ADAPTER_DIR"])
+        m = await self.install((folder/"better_items.zip").read_bytes(), [A,B], trusted=False)
+        self.assertTrue(m["signed"] and m["memory_binding"] and not m["install_patch"])
+        self.assertTrue(self.h.legacy_active(A) and self.h.legacy_active(B))
+        self.assertEqual(self.h.item_status[m["id"]], "已接入本体道具接口")
+        m = await self.install((folder/"auto_pond.zip").read_bytes(), [A], trusted=False)
+        self.assertTrue(m["signed"] and m["pond_ui"] and not m["install_patch"])
+        self.assertEqual(set(next(x["manifest"]["schema"] for x in self.h.view()["plugins"]
+                                  if x["manifest"]["id"]==m["id"])), {"pond_time"})
+        with patch.object(self.h,"pond_start") as start:
+            args=dict(id=m["id"],action="action_start",key="pond_query",confirm=m["sha256"])
+            with self.assertRaises(ValueError):
+                self.h.action_request(dict(args,accounts=[B]))
+            start.assert_not_called()
+            self.h.action_request(dict(args,accounts=[A]))
+            start.assert_called_once_with(manual=True)
+        self.h.child.assert_not_called()

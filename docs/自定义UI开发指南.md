@@ -297,3 +297,7 @@ manifest.ui 为布局声明。plugins 数组每项的 ui 保存该插件最近�
 快捷操作仍走 action_start、action_status 和 action_stop。执行前列出授权目标、群消息与写入范围并确认。任务期间禁止保存冲突配置，完成后重新读取服务端配置和 overrides。panel 查询传已授权 uid。files 列表只用于请求同源受控图片，沿用管理鉴权。以纯文本显示所有来自插件的数据，自定义 HTML 使用受限 iframe 和原有内容安全策略。
 
 保存只传可写配置。确认启用或修改权限范围时展示当前包的权限、账号、群、模式和风险。即使常规保存不再弹窗，启用状态仍须附当前包的 SHA-256。功能接管须通过 provider 单独确认。开发者模式只控制调试控件可见性，不改变服务端核准流程。
+
+## 6.4.1 文字身份查询
+
+GET /api/plugins 返回 capabilities.query_identity 为 1，且已安装插件的操作声明 query 为 identity 时，展示插件提供的按钮名称，并把 query_identity 权限标为「查游戏昵称和 ID」。确认框需列明将由所选账号在群 A 逐个 @ 游戏机器人发送「我是谁」以及允许写入的字段。沿用 action_start、action_status 和 action_stop。发送后显示「等待文字回复」。完成后重新读取账号覆盖，保留字符串 ID 的前导零。旧核心缺少该能力时提示升级，不要改发其他指令。

@@ -35,7 +35,7 @@ from .plugin_install import InstallHooks
 from .auto_shop import ShopMixin
 from .fast_events import Hubs
 
-VERSION = "6.4.0"
+VERSION = "6.4.1"
 
 
 _qr_middleware = _qr_console = None

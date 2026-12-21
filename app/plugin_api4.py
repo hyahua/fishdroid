@@ -9,7 +9,7 @@ import time
 from copy import deepcopy
 
 EVENTS = {"on_action","on_query","on_decide","on_recovery","on_raw_message"}
-PERMS = {"query_record","query_bag","write_settings","control_reel","control_mode",
+PERMS = {"query_identity","query_record","query_bag","write_settings","control_reel","control_mode",
          "control_bite","control_recovery","control_command","read_raw","control_account","control_stamina","control_shade","read_policy","write_policy","notify"}
 POLICIES = {"item_use_enabled","item_discard_enabled","bait_dual_enabled","offering_skip_shade","offering_stats_enabled"}
 FEATURES = {"account":"账号运行计划","stamina":"体力恢复","shade":"幽影等待","reel":"收竿策略","mode":"钓鱼模式","bite":"咬钩识别","recovery":"超时恢复",
@@ -19,7 +19,7 @@ HOOKS = {"before_item_plan":"item","before_bait_plan":"bait","before_offering":"
          "before_discard":"discard","before_item_use":"use","before_cast":"cast"}
 RIGHTS = dict(item="use_item",bait="control_bait",offering="control_offering",
               discard="control_discard",use="use_item",cast="control_cast")
-QUERIES = {"record":"钓鱼记录","bag":"背包"}
+QUERIES = {"identity":"我是谁","record":"钓鱼记录","bag":"背包"}
 MODES = {"invert","rotate","weave","custom","starhole"}
 KEY = re.compile(r"[a-z][a-z0-9_]{0,39}")
 PLAN = contextvars.ContextVar("plugin_plan",default=None)
@@ -162,7 +162,7 @@ def custom_results(host, name, event, uid, data, settings, imports=None):
 
 
 # Scalar definitions operate only on already-authorized event snapshots.
-CAPABILITIES = {"item_rules":1, "item_context":1, "custom_api":1, "api_sharing":1,
+CAPABILITIES = {"query_identity":1,"item_rules":1, "item_context":1, "custom_api":1, "api_sharing":1,
                 "image_filter":1, "threshold_fallback":1, "group_reply_v2":2,
                 "report_targets_v3":3, "encounters":1, "group_switch":1, "shop_plan":1,
                 "api_definitions":1, "api_providers":1, "plugin_ui":1}
@@ -381,7 +381,13 @@ def validate_manifest(m):
                 query = spec.get("query")
                 if query:
                     check(query in QUERIES and "query_"+query in perms and "on_query" in events)
-                    check({"read_images","shared_ocr"}<=perms and m["scope"]=="hybrid")
+                    check(m["scope"]=="hybrid")
+                    if query == "identity":
+                        needs = m.get("requires_capabilities")
+                        check(isinstance(needs,dict) and needs.get("query_identity")==1,
+                              "文字身份查询需要声明 query_identity 能力版本 1")
+                    else:
+                        check({"read_images","shared_ocr"}<=perms)
                 keys = spec.get("write",[])
                 check(isinstance(keys,list) and all(k in m["schema"] and
                       m["schema"][k].get("scope")!="global" for k in keys))
@@ -456,6 +462,7 @@ def validate_decision(data,result):
 class Extensions:
     scan_task=None
     scan_window=None
+    identity_inbox=None
     scan_timeout=40
     scan_gap=3
     scan_idle=45
@@ -677,6 +684,7 @@ class Extensions:
                 finally:
                     self.p._UIN.reset(mark)
                     self.scan_window=None
+                    self.identity_inbox=None
                 status["rows"].append(dict(uid=uid,**result))
                 self.note(name,spec["label"]+" · 尾号 "+uid[-4:]+" · "+result["message"])
                 if spec.get("query") and pending and self.action_live(name,status):
@@ -711,20 +719,34 @@ class Extensions:
                     return dict(message="忙碌或已停止，跳过")
                 await asyncio.sleep(1)
             future=asyncio.get_running_loop().create_future()
+            inbox = asyncio.Queue(maxsize=8) if query == "identity" else None
             def sending():
                 if not ready():
                     return False
                 self.scan_window=(name,uid,group,int(time.time()),future)
+                self.identity_inbox=inbox
                 return True
             content=[dict(type="at",data=dict(qq=bot)),dict(type="text",data=dict(text=" "+QUERIES[query]))]
             if not await p._plugin_send_group(uid,group,content,sending):
                 return dict(message="发送失败或账号忙碌")
-            status["stage"]="等待回图"
+            status["stage"]="等待文字回复" if query=="identity" else "等待回图"
             deadline=time.monotonic()+self.scan_timeout
             while not future.done():
                 if not valid() or time.monotonic()>=deadline:
-                    return dict(message="未收到可确认的回图")
-                await asyncio.wait([future],timeout=1)
+                    return dict(message="未收到可确认的文字回复" if query=="identity" else "未收到可确认的回图")
+                remaining = max(0, min(1, deadline-time.monotonic()))
+                if inbox is None:
+                    await asyncio.wait([future],timeout=remaining)
+                    continue
+                # Serialize text replies only after a successful send. Duplicated
+                # deliveries must not start competing plugin callbacks.
+                try:
+                    text = await asyncio.wait_for(inbox.get(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    continue
+                window = self.scan_window
+                if window and window[4] is future and valid() and time.monotonic()<deadline:
+                    await self.query_reply(window, text, [])
             result=future.result()
         if not valid():
             return dict(message="已停止")

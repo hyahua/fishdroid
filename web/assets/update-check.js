@@ -1173,7 +1173,7 @@ body.lake-ui{flex-direction:column}
   };
   const scopes={global:"全局",account:"按账号",hybrid:"混合"};
   const modes={observe:"观察",enhance:"增强",takeover:"接管"};
-  const perms={read_policy:"读取账号策略",write_policy:"修改账号策略",control_shade:"调整幽影等待",control_stamina:"选择体力药",notify:"控制台通知",control_account:"账号调度",control_mode:"钓鱼模式",control_reel:"收竿策略",control_bite:"咬钩识别",control_recovery:"超时恢复",control_command:"接管指令",read_raw:"消息正文",query_record:"查钓鱼记录",query_bag:"查背包",write_settings:"写入插件设置",read_segments:"结构化消息",read_history:"近期群消息",shared_ocr:"共享 OCR",bus:"插件通信",wait_receipt:"等待游戏回复",custom_page:"独立页面",widget:"总览卡片",send_forward:"合并转发",control_bait:"调整鱼饵",send_group:"授权群主动发送",read_images:"游戏机器人图片",read_profile:"授权账号资料",background_task:"后台任务与文件",panel:"插件面板",send_image:"发送图片",send_private:"私聊管理员",read_bag:"背包",read_effects:"效果",read_stats:"收益",read_messages:"群消息",reply:"回复指令",use_item:"调整用道具",control_cast:"推迟抛竿",control_discard:"阻止丢弃",control_offering:"调整献祭词"};
+  const perms={read_policy:"读取账号策略",write_policy:"修改账号策略",control_shade:"调整幽影等待",control_stamina:"选择体力药",notify:"控制台通知",control_account:"账号调度",control_mode:"钓鱼模式",control_reel:"收竿策略",control_bite:"咬钩识别",control_recovery:"超时恢复",control_command:"接管指令",read_raw:"消息正文",query_identity:"查游戏昵称和 ID",query_record:"查钓鱼记录",query_bag:"查背包",write_settings:"写入插件设置",read_segments:"结构化消息",read_history:"近期群消息",shared_ocr:"共享 OCR",bus:"插件通信",wait_receipt:"等待游戏回复",custom_page:"独立页面",widget:"总览卡片",send_forward:"合并转发",control_bait:"调整鱼饵",send_group:"授权群主动发送",read_images:"游戏机器人图片",read_profile:"授权账号资料",background_task:"后台任务与文件",panel:"插件面板",send_image:"发送图片",send_private:"私聊管理员",read_bag:"背包",read_effects:"效果",read_stats:"收益",read_messages:"群消息",reply:"回复指令",use_item:"调整用道具",control_cast:"推迟抛竿",control_discard:"阻止丢弃",control_offering:"调整献祭词"};
   const summary=m=>[m.name+"  v"+m.version+" · "+scopes[m.scope]+" · "+modes[m.mode],
     "权限  "+(m.permissions.map(k=>perms[k]).join("、")||"无额外权限"),
     m.missing_modules?.length?"缺少模块 "+m.missing_modules.join("、"):"",
@@ -1454,6 +1454,90 @@ body.lake-ui{flex-direction:column}
         return;
       }
 
+      if(m.pond_ui && m.pond_bridge){
+        const key="pond_query", spec=m.actions[key], request={id,confirm:m.sha256};
+        const targets=config.accounts.filter(u=>data.accounts.includes(u));
+        const names=ids=>ids.map(nick).join("、")||"无可用账号";
+        const ready=active&&enabled&&config.mode==="enhance"&&targets.length>0;
+        const label=el(row(card),"label","每日查询时间（北京时间） ");
+        const clock=el(label,"input");clock.type="time";clock.max="23:44";clock.min="00:00";
+        const saved=config.settings.pond_time||"00:00";clock.value=saved;
+        el(card,"small",m.ui.fields.pond_time.hint);
+        const report=el(card,"p");report.style.whiteSpace="pre-wrap";report.setAttribute("role","status");
+        const cells=part(card,"stats640");
+        const compact=el(task,"small");compact.setAttribute("aria-live","polite");
+        const meter=el(task,"progress");meter.max=100;
+        const run=el(quick,"button",spec.label,"primary");run.type="button";run.dataset.key=key;
+        const stop=el(quick,"button","停止查询");stop.type="button";stop.hidden=true;
+        quick.append(prefs);
+        let running=busy, sending=false, timer, stoppable=false;
+        function lock(){
+          run.disabled=!ready||sending||running;
+          clock.disabled=running||sending;
+          stop.disabled=sending;
+          stop.hidden=!stoppable;
+          switcher.disabled=sending;
+          remove.disabled=sending||running;
+        }
+        function paint(info){
+          running=!!info.running;stoppable=running&&info.stoppable;
+          const text=info.stage||"";
+          report.textContent=text||(!enabled?"启用后自动选择在线账号。":"等待查询");
+          compact.textContent=text.split("\n")[0]||"";
+          meter.hidden=!running;
+          if(info.ui?.progress!=null)meter.value=info.ui.progress;else meter.removeAttribute("value");
+          cells.replaceChildren();
+          for(const r of info.ui?.stats||[]){
+            const cell=part(cells,"");el(cell,"small",r.label);el(cell,"b",r.value);
+          }
+          state.textContent=running?"查询中":!enabled?"未启用":ready?"自动选号 · "+targets.length+" 个授权账号":"请检查账号授权";
+          lock();clearTimeout(timer);
+          if(running)timer=setTimeout(poll,1800);
+        }
+        async function poll(){
+          if(!card.isConnected||!dlg.open)return;
+          try{
+            const info=await api({action:"action_status",id});
+            if(!info.running){
+              const entry=(await api()).plugins.find(x=>x.manifest.id===id);
+              if(entry)paint({running:entry.busy,stage:entry.panel,ui:entry.ui});
+            }else paint(info);
+          }catch(e){compact.textContent=e.message;timer=setTimeout(poll,3500)}
+        }
+        async function act(action){
+          if(sending||dirty.size){alert("请先保存修改");return}
+          if(action==="action_start"&&!confirm(spec.label+" · 自动选择可用账号\n授权范围："+names(targets)+"\n"+spec.hint+"\n确认执行？"))return;
+          sending=true;lock();
+          try{
+            const options=action==="action_start"?{...request,key,accounts:config.accounts}:{id};
+            paint(await api({...options,action}));
+          }catch(e){alert(e.message);await poll()}
+          finally{sending=false;lock()}
+        }
+        run.onclick=()=>act("action_start");
+        stop.onclick=()=>act("action_stop");
+        async function save(next){
+          if(dirty.size)throw Error("请先保存其他设置");
+          if(!clock.value||!clock.checkValidity())throw Error("时间范围为 00:00 至 23:44");
+          const accounts=enabled?targets:data.accounts;
+          if(next&&!enabled){
+            if(!accounts.length)throw Error("请先在主程序配置账号");
+            if(!confirm("启用自动查鱼塘 · 增强模式\n授权账号："+names(accounts)+"\n"+spec.hint+"\n每天按北京时间查询，已过设定时间可能立即补查。确认启用？"))return;
+          }
+          if(!next&&running&&!confirm("停用并中断当前任务？已经发出的消息无法撤回。"))return;
+          sending=true;lock();
+          try{render(await api({...request,action:"pond_save",time:clock.value,enabled:next,accounts}),id)}
+          finally{sending=false;lock()}
+        }
+        togglePond=()=>save(!enabled);
+        clock.onchange=async()=>{try{await save(enabled)}catch(e){clock.value=saved;alert(e.message)}};
+        const remove=button(row(card),"卸载",async()=>{
+          if(discard()&&confirm("卸载 "+m.name+"？"))render(await api({action:"remove",id,purge:false}));
+        });
+        paint({running:busy,stage:panel,ui});
+        if(busy)setTimeout(poll,0);
+        return;
+      }
       if(m.pond_bridge && m.schema.pond_time){
         const ready=config.settings.pond_time!==undefined;
         title.textContent=m.name+" · "+(active&&ready?"已启用":active?"待确认新设置":"已停用");
@@ -1861,7 +1945,7 @@ body.lake-ui{flex-direction:column}
           const start=button(bar,spec.label,async()=>{
             if(dirty.size)throw Error("请先保存修改，再执行操作");
             const accounts=choose?[choose.value]:config.accounts;
-            const query={record:"钓鱼记录",bag:"背包"}[spec.query];
+            const query={identity:"我是谁",record:"钓鱼记录",bag:"背包"}[spec.query];
             const prompt=[spec.label+" · "+accounts.length+" 个账号",spec.hint,
               query?"优先查询未抛竿的空闲账号，依次在授权群 A 中 @ 游戏机器人发送「"+query+"」":"",
               spec.policy?"可修改本账号策略 "+spec.policy:"",

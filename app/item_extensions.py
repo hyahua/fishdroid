@@ -21,7 +21,9 @@ LEGACY = "better_items"
 REVIEWED = "4aeebacff7e00bf5b58488411e705830e37b1cac499466ac3c48df18ed444899"
 BOUNDS = dict(reserve=99999, wave=20, energy=99999, daily=99999, cooldown=86400, age=1440)
 from .plugin_api4 import CAPABILITIES
-REVIEWED_PACKAGES = {REVIEWED,"b21e03314bd1c3e0c5e2bb25e4259cb2fc82c10b96e7010f8125b1ff260d5b83","897e6be71d4dbb44cae8f40416293958acbd6002f071f44b68d12011184f7f6b"}
+REVIEWED_PACKAGES = {
+    "a2e47d8dcda3c52e2c2fcc8e0b3d5de27d58eb40a81cfb1268d5dd19117691a1",  # 1.4.0
+    REVIEWED,"b21e03314bd1c3e0c5e2bb25e4259cb2fc82c10b96e7010f8125b1ff260d5b83","897e6be71d4dbb44cae8f40416293958acbd6002f071f44b68d12011184f7f6b"}
 _VALIDATOR = contextvars.ContextVar("item_validator", default=None)
 MODES = {"", "invert", "rotate", "weave", "starhole", "custom"}
 
