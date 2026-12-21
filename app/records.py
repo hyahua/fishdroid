@@ -531,6 +531,10 @@ class RecordsMixin:
             from .daily_stats import get_daily_stats
 
             stat = get_daily_stats().record_snapshot(uin, rec, self._state, now_ts)
+            # Reuse the income snapshot only when this record has a verified source.
+            remember = getattr(self, "_remember_shop_record", None)
+            if remember:
+                remember(event, text, record_request_ts, now_ts)
             bucket = stat["bucket"]
             self._log_event(
                 f"[记录] 今日抛竿 {bucket.get('casts', 0)}，"

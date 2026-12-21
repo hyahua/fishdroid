@@ -226,6 +226,10 @@ class Funding:
             if not self.valid(t):
                 self.mark(t,"review","授权、余额或设置变化")
                 return
+            if any(snap.get("from_record") and self.s.record_balance(w,time.time()) != snap["balance"]
+                   for w,snap in t["snap"].items()):
+                self.mark(t,"review" if confirm else "rejected","余额记录已变化或过期")
+                return
             if not self.ready(u) or not self.ready(t["recipient"]):
                 return
             if self.s.wait or self.s.owner:
@@ -233,6 +237,10 @@ class Funding:
             stage="confirm_sent" if confirm else "sent"
             command="是" if confirm else f'赠送金币 {t["snap"][t["recipient"]]["id"]} {t["amount"]}'
             t["sent"]=time.time()
+            if confirm:
+                for w in (t["payer"], t["recipient"]):
+                    self.s.current(w, t["sent"])["transfer_ts"] = t["sent"]
+                self.s.save()
             self.mark(t,stage)
             def valid():
                 return (t["stage"]==stage and time.time()-t["sent"]<10 and self.valid(t) and self.ready(u)
@@ -277,10 +285,14 @@ class Funding:
                 and 0<request["time"]<=now<=request["time"]+40
                 and exact_reply(event,u,request["group"],request["bot"],request["time"])):
             text=unicodedata.normalize("NFKC",event.message_str)
-            names=re.findall(r"昵称(?:是|为|[:：])\s*[「『【]([^」』】\r\n]{1,40})[」』】]",text)
+            pairs = {"「":"」", "『":"』", "【":"】", "“":"”"}
+            matches = re.findall(r"昵称(?:是|为|[:：])\s*([「『【“])([^「」『』【】“”\r\n]{1,40})([」』】”])", text)
+            if len(matches) != 1 or text.count("昵称") != 1 or pairs[matches[0][0]] != matches[0][2]:
+                return False
+            nick = matches[0][1].strip()
             ids=re.findall(r"(?i)ID(?:是|为|[:：])\s*(\d{1,24})(?!\d)",text)
-            if len(names)==len(ids)==1 and names[0].strip() and self.policy(u):
-                self.s.private.setdefault(u,{})["identity"]=(names[0].strip(),ids[0])
+            if len(ids)==1 and nick and self.policy(u):
+                self.s.private.setdefault(u,{})["identity"]=(nick,ids[0])
                 self.s.wait=None
                 return True
         return False
@@ -300,6 +312,7 @@ class Funding:
             self.mark(t,"review","实际余额变化不符")
             return
         for w,value in t["verified"].items():
+            self.scans[w].pop("from_record", None)
             self.scans[w]["balance"]=value
             self.scans[w]["time"]=time.time()
         # Bind each remaining recommendation to the new, verified balances.
@@ -332,7 +345,9 @@ class Funding:
 
     async def allocate(self,u,scope,members,round_,now):
         available={w:self.scans[w] for w in members if w in self.scans and self.scans[w]["settings"]==members[w]
-                   and now-self.scans[w]["time"]<240 and not self.e.locked(w) and w not in self.offline}
+                   and now-self.scans[w]["time"]<240 and not self.e.locked(w) and w not in self.offline
+                   and (not self.scans[w].get("from_record") or
+                        self.s.record_balance(w,now)==self.scans[w]["balance"])}
         if u not in available:
             return False
         if len(available)!=len(members) and now-self.waiting.setdefault(scope,now)<150:
@@ -446,7 +461,7 @@ class Funding:
             record.update(day=day(now),id=uuid.uuid4().hex,done=[],rev=0)
             self.waiting.pop(scope,None)
         members=self.members(scope)
-        if row.get("errors",0)>=3:
+        if row.get("errors",0)>=3 or row.get("identity_failed"):
             return True
         if u in record["done"] and (not (set(members)-set(record["done"])) or
                 not any(w in self.scans and now-self.scans[w]["time"]<240 for w in set(members)-set(record["done"]))):
@@ -456,24 +471,34 @@ class Funding:
         if s.delay.get(u,0)>now or s.wait or s.owner not in (None,u) or not self.ready(u):
             return True
         scan=self.scans.get(u)
+        if scan and scan.get("from_record") and s.record_balance(u,now)!=scan["balance"]:
+            self.scans.pop(u,None)
+            s.private.pop(u,None)
+            scan = None
         if (not scan or scan["settings"]!=setting or now-scan["time"]>=240 or day(scan["time"])!=day(now)):
             if now-s.last<max(2,s.p.min_interval):
                 return True
+            coins = s.record_balance(u, now)
+            if coins is None:
+                if s.owner == u:
+                    s.release(u)
+                return True  # No owner or wait: normal fishing may refresh the record.
             if s.owner!=u:
                 s.private.pop(u,None)
             s.owner=u
             data=s.private.setdefault(u,{})
             if "rows" not in data:
                 return await s.send(u,"shop","商店",now)
-            if "coins" not in data:
-                return await s.send(u,"coins","钓鱼记录",now)
+            data["coins"] = coins
+            data["from_record"] = True
             if "identity" not in data:
                 return await s.send(u,"identity","我是谁",now)
             ids=whitelist(setting[4])
             need_total=sum(r["price"]*max(0,min(r["left"],r["cap"]-r["held"]))
                            for r in data["rows"] if r["id"] in ids and not row.get("done"))
             nick,identity=data["identity"]
-            self.scans[u]=dict(settings=setting,time=now,balance=data["coins"],nick=nick,id=identity,need=need_total)
+            self.scans[u]=dict(settings=setting,time=now,balance=data["coins"],nick=nick,id=identity,
+                               need=need_total,from_record=True)
             s.owner=None
         if u in record["done"]:
             return False
@@ -497,6 +522,27 @@ class Shop:
         self.private = {}
         self.recent = {}
         self.seen = set()
+
+    def record_balance(self, uid, now):
+        """A real post-reel record, never a midnight baseline or income delta."""
+        p = self.p
+        state = p._accounts.get(uid, {})
+        source = state.get("shop_record_source") or {}
+        if not isinstance(source, dict):
+            return None
+        sent = source.get("sent")
+        coins = state.get("stats_last_coins")
+        if (type(sent) not in (int, float) or not 0 <= now-sent < 900 or day(sent) != day(now)
+                or type(coins) is not int or coins < 0 or coins != state.get("coins")
+                or source.get("uid") != uid or source.get("group") != p.group_a or source.get("bot") != p.game_bot
+                or type(source.get("ts")) not in (float, int)
+                or source["ts"] != state.get("stats_last_ts") or source.get("ts") != state.get("last_record_ts")
+                or any(sent <= self.book.get("accounts", {}).get(uid, {}).get(k, 0)
+                       for k in ("transfer_ts", "purchase_ts"))
+                or state.get("pond_upgrade_pending")
+                or any(sent <= (state.get(k) or 0) for k in ("last_reel_ts", "pond_upgrade_sent_ts"))):
+            return None
+        return coins
 
     def log(self, uid, msg):
         text = f"尾号 {uid[-4:]} · {msg}"
@@ -623,7 +669,11 @@ class Shop:
         if self.wait and (self.wait["day"] != day(now) or now-self.wait["time"] > 55):
             old, self.wait = self.wait, None
             who = old["uid"]
-            if old["day"] == day(now):
+            if old["day"] == day(now) and old["kind"] == "identity":
+                failed = self.current(who, now)
+                failed["identity_failed"] = True
+                self.close(who, failed, "身份未核实，今日不再重发，请核对我是谁回执")
+            elif old["day"] == day(now):
                 self.retry(who, self.current(who, now), now, "回执超时或发送未确认")
             else:
                 self.release(who)
@@ -663,6 +713,13 @@ class Shop:
             return False
         if not self.ready(uid) or now-self.last < max(2, p.min_interval):
             return self.owner == uid
+        previous_data = self.private.get(uid, {})
+        if not row.get("pending") and (previous_data.get("from_record") or "coins" not in previous_data):
+            balance = self.record_balance(uid, now)
+            if balance is None:
+                self.release(uid)
+                return False
+            self.private.setdefault(uid, {}).update(coins=balance, from_record=True)
         self.owner = uid
         data = self.private.setdefault(uid, {})
         cards = self.book.get("cards")
@@ -676,13 +733,15 @@ class Shop:
             if row.get("uncertain") or row.get("pending") or row.get("bought"):
                 return await self.send(uid, "shop", "商店", now)
             return await self.send(uid, "bag", "背包", now)
-        if "coins" not in data:
+        if row.get("pending"):
+            # Only a fresh record can reconcile an ambiguous payment.
             return await self.send(uid, "coins", "钓鱼记录", now)
         candidates = [r for r in data["rows"] if r["id"] in {s["id"] for s in selected}]
         answer = await h.dispatch("on_action", uid, dict(key="shop_plan", group=p.group_a,
                                   cards=candidates, coins=self.funding.budget(uid,data["coins"])), only=self.name)
         if (day(time.time()) != self.book["day"] or self.owner != uid or not self.enabled(uid)
-                or self.private.get(uid) is not data):
+                or self.private.get(uid) is not data
+                or (data.get("from_record") and self.record_balance(uid,time.time()) != data["coins"])):
             self.release(uid)
             return False
         orders = answer.get("orders")
@@ -699,6 +758,7 @@ class Shop:
             self.close(uid, row, "已拦截无效购买计划")
             return False
         order = dict(card, count=count, before=data["coins"], sent=now)
+        row["purchase_ts"] = now
         row["pending"] = order
         self.save()
         return await self.send(uid, "buy", f"商店 {iid} {count}", now, order)
@@ -707,7 +767,7 @@ class Shop:
         row.pop("pending", None)
         row.setdefault("handled", {})[str(pending["id"])] = left
         row["bought"] = row.get("bought", 0)+pending["count"]
-        self.private.setdefault(uid, {})["coins"] = coins
+        self.private.setdefault(uid, {}).update(coins=coins, from_record=False)
         self.funding.scans.pop(uid,None)
         self.save()
         self.log(uid, f'确认 {pending["name"]} ×{pending["count"]}，剩余 {coins} 金币')
@@ -742,7 +802,7 @@ class Shop:
             if (len(amounts) != 1 or not re.fullmatch(NUM, amounts[0])
                     or rec.get("stamina") is None and rec.get("karma") is None):
                 return False
-            data["coins"] = number(amounts[0])
+            data.update(coins=number(amounts[0]), from_record=False)
             transfer=self.funding.transaction(uid)
             if transfer and transfer["stage"]=="verify":
                 self.funding.verify(transfer,uid,data["coins"])
@@ -853,6 +913,19 @@ class ShopMixin:
     """仅在安装、授权并启用 auto_shop 时接入正常调度。"""
     _shop = None
     _shop_failed = False
+
+    def _remember_shop_record(self, event, text, sent, ts):
+        state = self._state
+        state.pop("shop_record_source", None)
+        uid = self._current_uin()
+        if (not event or not hasattr(event, "get_messages") or not 0 < sent <= ts <= sent+180
+                or not exact_reply(event, uid, self.group_a, self.game_bot, sent)):
+            return
+        values = re.findall(r"持有金币\s*:?\s*([\d,]+)", unicodedata.normalize("NFKC", text))
+        if (len(values) == 1 and len(values[0]) <= 32 and re.fullmatch(NUM, values[0])
+                and number(values[0]) == state.get("stats_last_coins")):
+            state["shop_record_source"] = dict(uid=uid, group=self.group_a, bot=self.game_bot,
+                                              sent=sent, ts=ts)
 
     async def _tick_one(self):
         h = self.plugins
