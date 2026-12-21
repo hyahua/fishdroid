@@ -248,14 +248,18 @@ class PluginAPI3:
             if not self.live(name,generation) or day != job["day"] or sec >= 85500:
                 raise RuntimeError("查询已取消或已进入跨日收竿期")
 
-        async def batch(uid, kind, groups=()):
+        async def batch(uid, kind, groups=(), **state):
             check()
             async with self.job_slots:
                 check()
-                if self.pond_sources().get(uid) != sources[uid]:
+                if kind == "collect":
+                    active = self.pond_sources()
+                    participants = {uid} | {r[0] for r in state["pending"].values()}
+                    state["bots"] = {u:sources[u] for u in participants if active.get(u)==sources[u]}
+                elif kind != "ocr" and self.pond_sources().get(uid) != sources[uid]:
                     return {}
                 ctx = dict(msg,uid=uid,settings=dict(bot=sources[uid]),
-                           job=dict(job,kind=kind,groups=list(groups)))
+                           job=dict(job,kind=kind,groups=list(groups),**state))
                 try:
                     answer = await self.child(home,ctx,None)
                     if "error" in answer:
@@ -293,36 +297,62 @@ class PluginAPI3:
                                 eligible.add(g)
             for g in unresolved & eligible:
                 failures.setdefault(g,"补查时无法核实成员")
-            total = sum(map(len,routes.values()))
-            done = 0
-            for uid, groups in routes.items():
-                for start in range(0,len(groups),6):
-                    chunk = groups[start:start+6]
-                    while not self.switch_idle(uid) and self.pond_online(uid):
-                        check()
+            queue = [(uid,g) for uid,groups in routes.items() for g in groups]
+            total = len(queue)
+            pending, saved = {}, []
+
+            def progress(stage, done, count, offset):
+                self.panel_data[name] = v4.panel_ui(self.entries[name],dict(
+                    stats=[dict(label="已识别",value=len(scores)),dict(label="待处理",value=count-done)],
+                    progress=(turn-1)*50+offset+int(25*done/count)))
+                self.pond_status(f"{label} · {stage} {done}/{count} 群，已成功 {len(scores)} 群")
+
+            # Carry in-flight receipts across worker lifetimes and account changes.
+            # Dispatch every group before loading OCR. Only the retry pass may repeat a failed send.
+            index = 0
+            while index < total or pending:
+                check()
+                uid, group = queue[index] if index < total else (None,None)
+                if group and not self.switch_idle(uid) and self.pond_online(uid):
+                    if not pending:
                         await asyncio.sleep(1)
-                    self.panel_data[name] = v4.panel_ui(self.entries[name],dict(
-                        stats=[dict(label="已识别",value=len(scores)),dict(label="待处理",value=total-done)],
-                        progress=(turn-1)*50+int(50*done/max(1,total))))
-                    self.pond_status(f"{label} · {done}/{total} 群，已成功 {len(scores)} 群")
-                    if sent_at:
-                        await asyncio.sleep(max(0,sent_at+4-time.monotonic()))
+                        continue
+                    group = None
+                progress("查询",index,total,0)
+                if group:
                     if not job["manual"] and not last:
                         save(home.parent/"pond-sent.json",encode(job["day"]))
-                    if turn==2:
-                        retried.update(chunk)
-                    answer = await batch(uid,"query",chunk)
-                    sent_at = time.monotonic()
-                    images.update(answer.get("images",()))
-                    for g in chunk:
-                        last[g] = uid
-                        if g in answer.get("scores",{}):
-                            scores[g] = answer["scores"][g]
-                            effects[g] = answer["effects"][g]
-                            failures.pop(g,None)
-                        else:
-                            failures[g] = answer.get("failures",{}).get(g,"账号离线或批次失败")
-                    done += len(chunk)
+                    if turn == 2:
+                        retried.add(group)
+                    last[group] = uid
+                    index += 1
+                else:
+                    uid = next(iter(pending.values()))[0]
+                work = set(pending)
+                if group:
+                    work.add(group)
+                answer = await batch(uid,"collect",[group] if group else (),
+                                     pending=pending, next_send=sent_at)
+                pending = answer.get("pending",{})
+                sent_at = answer.get("next_send",time.monotonic()+4)
+                for g in work - pending.keys():
+                    if g in answer.get("images",()):
+                        images.add(g)
+                        saved.append(g)
+                    else:
+                        failures[g] = answer.get("failures",{}).get(g,"账号离线或收图失败")
+            # Only the CPU/memory-heavy local recognition work is partitioned.
+            for start in range(0,len(saved),6):
+                chunk = saved[start:start+6]
+                progress("识别",start,len(saved),25)
+                answer = await batch(last[chunk[0]],"ocr",chunk)
+                for g in chunk:
+                    if g in answer.get("scores",{}):
+                        scores[g] = answer["scores"][g]
+                        effects[g] = answer["effects"][g]
+                        failures.pop(g,None)
+                    else:
+                        failures[g] = "识别异常"
         check()
         if not owners and missing:
             return dict(retry=True,panel="未取得可用群列表")
@@ -1096,10 +1126,85 @@ POND_UI_SHA = "72589cf169d34ca5e4069d3dcc46029eb30eae4b639eb2787c703a3155a51cd2"
 POND_SHA = "33e506b56180eef01da2488b5be2e283e489e85a4a78eda80c0eb7da4e13693b"
 
 
+def pond_collect_step(task, msg):
+    """One send and overlapping reply polls, or drain the final replies."""
+    uid, job = msg["uid"], msg["job"]
+    groups, pending = job["groups"], job["pending"]
+    require(len(groups) <= 1 and len(pending) <= 4)
+    folder = Path(msg["storage"]) / "reports"
+    folder.mkdir(parents=True, exist_ok=True)
+    day, next_send = job["day"], job["next_send"]
+    clients, failures, images = {}, {}, []
+
+    def client(account):
+        if account not in job["bots"]:
+            raise ValueError("账号离线或已取消授权")
+        if account not in clients:
+            call = task["client"](task["account_port"](dict(msg,uid=account)))
+            if str(call("get_login_info")["user_id"]) != account:
+                raise ValueError("账号变化")
+            clients[account] = call
+        return clients[account]
+
+    while pending or groups:
+        now = time.monotonic()
+        if groups and now >= next_send and len(pending) < 4:
+            g = groups[0]
+            try:
+                call = client(uid)
+                before = call("get_group_msg_history", group_id=int(g), count=1)["messages"]
+                old = str(before[0]["message_id"]) if before else ""
+                if str(call("get_login_info")["user_id"]) != uid:
+                    raise ValueError("账号变化")
+                wall = time.time()
+                if (wall < job["not_before"] or time.strftime("%Y%m%d",time.gmtime(wall+28800)) != day
+                        or (wall+28800)%86400 >= 85500):
+                    raise ValueError("已离开查询窗口")
+                receipt = call("send_group_msg",group_id=int(g),message="查看鱼塘")
+                sent = time.monotonic()
+                pending[g] = [uid,str(receipt["message_id"]),old,sent,sent+3]
+            except Exception as exc:
+                failures[g] = "发送未确认 " + type(exc).__name__
+            next_send = time.monotonic()+4
+            break
+        g = min(pending,key=lambda k:pending[k][4]) if pending else None
+        wake = pending[g][4] if g else next_send
+        if groups and len(pending) < 4:
+            wake = min(wake,next_send)
+        if wake > now:
+            time.sleep(wake-now)
+            continue
+        account, mid, old, sent, _ = pending[g]
+        try:
+            call = client(account)
+            rows = call("get_group_msg_history",group_id=int(g),count=12)["messages"]
+            image = task["find_reply"](rows,mid,account,job["bots"][account],g,old,set(),call)
+            if image is not None:
+                image.thumbnail((1600,1000))
+                image.save(folder / f"pond_{day}_{g}.png")
+                images.append(g)
+                del pending[g]
+                continue
+            reason = "超时，未找到匹配图片"
+        except Exception as exc:
+            reason = "回图读取失败 " + type(exc).__name__
+        now = time.monotonic()
+        if now >= sent+12 or account not in job["bots"]:
+            failures[g] = reason
+            del pending[g]
+        else:
+            pending[g][4] = min(sent+12,now+2)
+    return dict(pending=pending,next_send=next_send,images=images,failures=failures)
+
+
 def pond_query(task, msg):
     """One bounded discovery, verification or OCR batch, using the signed plugin."""
     uid, cfg, job = msg["uid"], msg["settings"], msg["job"]
     day, bot = job["day"], cfg["bot"]
+    if job["kind"] == "collect":
+        return pond_collect_step(task,msg)
+    if job["kind"] == "ocr":
+        return pond_ocr(task,msg)
     call = task["client"](task["account_port"](msg))
     if str(call("get_login_info")["user_id"]) != uid:
         return {}
@@ -1126,21 +1231,16 @@ def pond_query(task, msg):
             except Exception:
                 continue
         return dict(verified=verified)
-    require(job["kind"]=="query" and len(job["groups"])<=6)
+    raise ValueError("未知鱼塘任务")
+
+
+def pond_ocr(task,msg):
+    day, saved = msg["job"]["day"], msg["job"]["groups"]
+    require(0 < len(saved) <= 6)
     folder = Path(msg["storage"]) / "reports"
-    folder.mkdir(parents=True, exist_ok=True)
     mobile = msg["platform"] == "android"
-    def guarded(action, **params):
-        if action == "send_group_msg":
-            now = time.time()
-            if (now < job["not_before"] or time.strftime("%Y%m%d",time.gmtime(now+28800)) != day
-                    or (now+28800)%86400 >= 85500):
-                raise ValueError("已离开查询窗口")
-        return call(action,**params)
-    rows = task["query"](guarded,uid,bot,list(job["groups"]),12,folder,day,time.monotonic()+78)
     scores, effects = {}, {}
-    saved = [g for g,status in rows.items() if status.startswith("已保存")]
-    failures = {g:("识别异常" if g in saved else status) for g,status in rows.items()}
+    failures = {g:"识别异常" for g in saved}
     for key in ("OPENBLAS_NUM_THREADS","OMP_NUM_THREADS","MKL_NUM_THREADS","NUMEXPR_NUM_THREADS"):
         os.environ[key] = "1"
     if saved:
