@@ -177,6 +177,58 @@ class Items(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.h.item_script)
 
     @unittest.skipUnless(ORIGINAL.is_file(), "set ITEMS_ZIP to the reviewed release")
+    async def test_restore_smallest_first(self):
+        await self.install(ORIGINAL.read_bytes(), trusted=False)
+        p = self.p
+        p._item_mode = lambda _: "use"
+        p.conf.update(spirit_cap=1000, karma_cap=1000)
+        p._state.update(items=[], phase="cooldown", values_ts=time.time(), spirit=910, karma=921)
+        store = get_item_policy(p)
+        keep = self.h.legacy.rule(store, A, 63)
+        keep.update(reserve=2)
+        store.set_items(A, {"63":dict(mode="use",better=keep)})
+        self.add(64, 3)
+        self.add(62, 1)
+        small = self.add(63, 4)
+        self.add(49, 5)
+        sent = []
+        async def confirmed(iid):
+            sent.append(iid)
+            if iid == "63":
+                p._state["spirit"] += 10  # 回执已入账
+            return True
+        p.cmd_use = confirmed
+        await p._decide(dict(spirit=910, karma=921), allow_refresh=False)
+        self.assertEqual(sent, ["49", "49", "63", "63", "62", "64"])
+        self.assertEqual(small["held"], 2)
+        self.assertEqual((p._state["spirit"], p._state["karma"]), (1000, 981))
+
+    @unittest.skipUnless(ORIGINAL.is_file(), "set ITEMS_ZIP to the reviewed release")
+    async def test_repeated_restore_receipts(self):
+        await self.install(ORIGINAL.read_bytes(), trusted=False)
+        p = self.p
+        p._item_mode = lambda _: "use"
+        p.conf.update(spirit_cap=1000, karma_cap=1000)
+        for resource, iid, initial, expected in (
+                ("spirit", 63, 940, 6), ("karma", 49, 800, 6)):
+            for fail in (False, True):
+                with self.subTest(resource=resource, fail=fail):
+                    p._state.update(items=[], phase="cooldown", values_ts=time.time(),
+                                    spirit=1000, karma=1000)
+                    p._state[resource] = initial
+                    large = self.add(64, 3)
+                    small = self.add(iid, 10)
+                    p.cmd_use = AsyncMock(side_effect=[True, False]) if fail else AsyncMock(return_value=True)
+                    await p._decide(dict(spirit=p._state["spirit"], karma=p._state["karma"]),
+                                    allow_refresh=False)
+                    self.assertEqual([a.args[0] for a in p.cmd_use.await_args_list],
+                                     [str(iid)] * (2 if fail else expected))
+                    used = 1 if fail else expected
+                    self.assertEqual(small["held"], 10 - used)
+                    self.assertEqual(large["held"], 3)
+                    self.assertEqual(p._state[resource], initial + used * (10 if iid == 63 else 30))
+
+    @unittest.skipUnless(ORIGINAL.is_file(), "set ITEMS_ZIP to the reviewed release")
     async def test_legacy_api_and_twin(self):
         await self.install(ORIGINAL.read_bytes(), trusted=False)
         p = self.p

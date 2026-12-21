@@ -1615,6 +1615,52 @@ class ItemsMixin:
                 rec, allow_refresh=allow_refresh, skip_bait=skip_bait
             )
 
+    async def _use_restore_stack(self, owner, item, key, gain, baseline):
+        """同一账号的道具锁已持有。逐件等待回执，库存及恢复量只记一次。"""
+        iid = str(item["id"])
+        label = "灵视" if key == "spirit" else "业力"
+        plugins = self.plugins
+        for _ in range(int(item.get("held") or 0)):
+            if (not self.enabled or not self.item_use_enabled or self._item_extension() is not owner
+                    or self._state.get("phase") == PHASE_WAIT_BITE or self._find_item(iid) is not item):
+                return False
+            if not self._can_auto_use(item) or self._guard_active(iid):
+                break
+            cap = self.spirit_cap if key == "spirit" else self.karma_cap
+            before = self._state.get(key)
+            current = baseline if before is None else before
+            held = item.get("held") or 0
+            if held <= 0 or gain <= 0 or current + gain > cap:
+                break
+            if "before_item_use" in plugins.subs and not self.dry_run:
+                result = await plugins.dispatch("before_item_use", self._current_uin(), {"item": iid})
+                if result.get("block"):
+                    break
+                if (self._item_extension() is not owner or not self.item_use_enabled
+                        or self._state.get(key) != before or self._find_item(iid) is not item
+                        or not self._can_auto_use(item) or item.get("held") != held):
+                    return False
+            self._log_event(f"[决策] 使用 {iid}：{label} {current}->{current + gain}（上限 {cap}）")
+            self._last_use_failed = False
+            sent = await self.cmd_use(iid)
+            if self.dry_run:
+                break
+            if not sent or self._last_use_failed:
+                self._log_event(f"[决策] {iid} 未确认成功，停止本轮用药")
+                return False
+            if self._find_item(iid) is not item:
+                return False  # 等待时背包已被替换，不覆盖新数据
+            if item.get("held") == held:
+                item["held"] = held - 1
+            # 消息处理有时已根据回执写入真实增量，不能再累加一次。
+            if self._state.get(key) == before:
+                self._state[key] = current + gain
+            self._state["values_ts"] = time.time()
+            self._save_state()
+            if (self._state.get(key) or 0) <= current or item.get("held") != held - 1:
+                return False
+        return True
+
     async def _decide_locked(self, rec: dict, allow_refresh: bool = True,
                              skip_bait: bool = False) -> bool:
         """按当前数值决定用哪些道具。只做保守操作，拿不准就记录不动手。"""
@@ -1690,6 +1736,10 @@ class ItemsMixin:
                 await self.cmd_bag()
             return False
 
+        # 只在「更好的道具」实际接管本账号时启用，保留其他插件和内置策略。
+        owner = self._item_extension()
+        ordered_restore = getattr(owner, "NAME", None) == "better_items"
+        restores = {}
         plans: list[tuple[int, str]] = []
         free_planned = False
         force_free = bool(self._state.get("free_cast_force"))
@@ -1824,6 +1874,8 @@ class ItemsMixin:
                     continue
                 gain = int(values.get("spirit") or 0)
                 if spirit + gain <= spirit_cap:
+                    if ordered_restore:
+                        restores[item_id] = ("spirit", gain, spirit)
                     plans.append((item_id, f"灵视 {spirit}->{spirit + gain}（上限 {spirit_cap}）"))
                 continue
 
@@ -1832,6 +1884,8 @@ class ItemsMixin:
                     continue
                 gain = int(values.get("karma") or 0)
                 if karma + gain <= karma_cap:
+                    if ordered_restore:
+                        restores[item_id] = ("karma", gain, karma)
                     plans.append((item_id, f"业力 {karma}->{karma + gain}（上限 {karma_cap}）"))
                 continue
 
@@ -1873,7 +1927,20 @@ class ItemsMixin:
                 decision = await plugins.dispatch("before_item_plan", self._current_uin(), {"items":list(lookup)})
                 if "items" in decision:
                     plans = [lookup[i] for i in decision["items"]]
+        # 计划过滤完再按恢复量排序。灵视、业力各自排序，其他道具的位置不变。
+        if restores:
+            for key in ("spirit", "karma"):
+                slots = [n for n, (iid, _) in enumerate(plans)
+                         if iid in restores and restores[iid][0] == key]
+                ranked = sorted((plans[n] for n in slots),
+                                key=lambda row: (restores[row[0]][1], int(row[0])))
+                for n, row in zip(slots, ranked):
+                    plans[n] = row
         for item_id, reason in plans:
+            if item_id in restores:
+                if not await self._use_restore_stack(owner, items[item_id], *restores[item_id]):
+                    break
+                continue
             if plugins and "before_item_use" in plugins.subs and str(item_id) != "104" and not self.dry_run:
                 if (await plugins.dispatch("before_item_use", self._current_uin(), {"item":str(item_id)})).get("block"):
                     continue
