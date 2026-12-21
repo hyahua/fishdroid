@@ -855,7 +855,7 @@ class RuntimeMixin:
                          image_bytes=sum(len(f) for batches in self._rare_cache.values()
                                          for b in batches for f in b["files"]))
         return web.json_response(dict(discard_batch_max=self._get("item_discard_batch_max",20), defaults=DEFAULTS, accounts=current, totals=totals, resources=resources, reports=reports,
-                                      managed_items=[u for u in accounts if self.plugins.legacy_active(u)],
+                                      managed_items=[u for u in accounts if self.plugins.managed_source(u)],
                                       catalog={str(i): row[0] for i, row in item_catalog.CATALOG.items()},
                                       rules={k:v for k,v in rules.items() if k in accounts or k=="*"},
                                       events=sorted(self._events, key=lambda e: e["ts"])), headers={"Cache-Control":"no-store"})

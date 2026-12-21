@@ -273,8 +273,9 @@ class ItemPolicyStore:
                 continue
             if "better" in change:
                 host = getattr(self.plugin, "plugins", None)
-                if host and host.legacy_active("*" if scope == "default" else str(uin)):
-                    host.legacy.validate_rows({key: change})
+                source = host.managed_source("*" if scope == "default" else str(uin)) if host else None
+                if source:
+                    source.validate_rows({key: change})
                     current = target.setdefault(key, {})
                     if current.get("better") != change["better"]:
                         current["better"] = change["better"]

@@ -166,6 +166,8 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         "app/auto_shop.py",
         "app/fast_events.py",
         "app/item_extensions.py",
+        "app/managed_items.py",
+        "web/assets/managed-items.js",
         "app/reel_words.py",
         "app/send_text.py",
         "app/snapshots.py",

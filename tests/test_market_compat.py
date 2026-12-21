@@ -44,6 +44,64 @@ class Registrations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.status("sample")["takeover"], [B])
         self.h.child.assert_not_called()
 
+    def native(self, **kw):
+        opts = dict(api_version=5, min_core_version="7.0.1",
+                    permissions=["panel","read_bag","use_item","control_bait","control_cast","control_stamina"],
+                    requires_capabilities={"host_bindings":1,"item_rules":2,"plugin_ui":1},
+                    host_bindings={"item_rules":2,"event.on_panel":1}, schema={},
+                    item_rules=dict(version=2, source="item_policy", restore="smallest_first",
+                                    followups=["guiyuan_twin","wangji_weave_twin"]))
+        return self.raw(**(opts | kw))
+
+    async def test_native_rules_without_package_identity(self):
+        from app import managed_items
+        for invalid in [dict(permissions=["panel","read_bag","use_item"]),
+                        dict(mode="enhance"), dict(host_bindings=[]),
+                        dict(item_rules={"version":2,"source":"custom"})]:
+            with self.assertRaises(ValueError):
+                self.h.inspect(self.native(**invalid))
+        await self.install(self.native(), [A,B])
+        self.assertIs(self.h.item_source(A),managed_items)
+        self.assertIsNone(self.h.legacy)
+        v2 = self.native(version="1.0.1")
+        # The fixture is locally trusted, not signed. Each new hash requires consent.
+        await self.install(v2,[A,B])
+        self.assertEqual(self.status("sample")["takeover"],[A,B])
+        await self.install(self.raw("collision"),[A])
+        self.assertIsNone(self.h.item_source(A))
+        self.assertIs(self.h.item_source(B),managed_items)
+        await self.restart()
+        self.assertEqual(self.status("sample")["takeover"],[B])
+        self.h.child.assert_not_called()
+
+    @unittest.skipUnless(fixture.ORIGINAL.is_file() and os.getenv("ITEMS_V2_ZIP"), "signed upgrade pair")
+    async def test_signed_rules_upgrade(self):
+        from app.item_policy import get_item_policy
+        from app import managed_items
+        name="better_items"
+        m=await self.install(fixture.ORIGINAL.read_bytes(), [A,B], trusted=False)
+        store=get_item_policy(self.p)
+        rule=self.h.legacy.rule(store,A,2)
+        rule.update(reserve=8)
+        store.set_items(A,{"2":dict(better=rule)})
+        await self.h.change(dict(action="save",id=name,confirm=m["sha256"],config=dict(
+            settings={"restore_patch":True,"watch":"2,20"},overrides={A:{"show_stock":False}})))
+        raw=Path(os.environ["ITEMS_V2_ZIP"]).read_bytes()
+        sha=hashlib.sha256(raw).hexdigest()
+        await self.h.change(dict(action="install",zip=base64.b64encode(raw).decode(),confirm=sha))
+        row=self.h.config[name]
+        self.assertFalse(row["enabled"])
+        self.assertEqual(row["settings"],{"paused":True,"watch":"2,20"})
+        self.assertEqual(row["overrides"],{A:{"show_stock":False}})
+        await self.h.change(dict(action="save",id=name,confirm=sha,config=dict(enabled=True)))
+        self.assertFalse(self.h.item_source(A))
+        await self.h.change(dict(action="save",id=name,confirm=sha,config=dict(settings={"paused":False})))
+        self.assertEqual(self.status(name)["takeover"],[A,B])
+        self.assertIs(self.h.item_source(A),managed_items)
+        self.assertEqual(managed_items.rule(store,A,2)["reserve"],8)
+        self.assertIsNone(self.h.legacy)
+        self.h.child.assert_not_called()
+
     async def test_invalid_bindings(self):
         for value in ({"item_rules":True},{"provider.reel":1},{"item_rules":2},{"event.on_image":1},{}):
             with self.assertRaises(ValueError):
@@ -143,7 +201,7 @@ class SignedMarket(unittest.IsolatedAsyncioTestCase):
                 start.assert_called_once_with(manual=True)
             return
         if name == "better_items":
-            self.assertTrue(h.legacy_active(A) and not h.legacy_active(B))
+            self.assertTrue(h.managed_source(A) and not h.managed_source(B))
             self.assertEqual(self.status(name)["takeover"],[A])
         if name == "strategy_demo":
             if not h.routes:

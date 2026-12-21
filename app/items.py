@@ -1738,7 +1738,7 @@ class ItemsMixin:
 
         # 只在「更好的道具」实际接管本账号时启用，保留其他插件和内置策略。
         owner = self._item_extension()
-        ordered_restore = getattr(owner, "NAME", None) == "better_items"
+        ordered_restore = owner is not None and self.plugins.managed_source(self._current_uin()) is owner
         restores = {}
         plans: list[tuple[int, str]] = []
         free_planned = False

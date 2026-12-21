@@ -1680,7 +1680,7 @@ body.lake-ui{flex-direction:column}
         select.hidden=activeIds.length<=1;return select;
       };
       if(item_status)el(card,"p",item_status);
-      if(m.memory_binding&&active&&activeIds.length){
+      if((m.bindings?.item_rules===2||m.memory_binding)&&active&&activeIds.length){
         const showItems=()=>{if(!openCard(id))return;panelBox.hidden=false};
         button(quick,"道具管理",showItems);
         const line=row(panelBox),sel=accountPicker(line);

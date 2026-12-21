@@ -2516,6 +2516,13 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     row["mode"]=prev["mode"]
                 for k in ("accounts", "priority", "settings", "overrides"):
                     row[k] = prev[k]
+                # 旧版接管的开关仅迁移设置，不继承新增权限或自动启用。
+                if entries[name].get("memory_binding") and m["bindings"].get("item_rules") == 2:
+                    settings = row["settings"] = dict(prev["settings"])
+                    active = settings.pop("install_patch", True)
+                    paused = settings.pop("restore_patch", False)
+                    if "paused" in m["schema"]:
+                        settings["paused"] = bool(paused or not active)
                 try:
                     self.validate(m, row, False)
                 except (KeyError, TypeError, ValueError):

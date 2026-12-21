@@ -12,7 +12,7 @@ import time
 from types import ModuleType
 import zipfile
 
-from . import item_catalog
+from . import item_catalog, managed_items
 
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY = "better_items"
@@ -42,9 +42,9 @@ def isolate_retired_imports():
     stub.twin_reply = stub.twin_bag = lambda *args, **kwargs: False
     def enabled(p, uid=None):
         host = getattr(p, "plugins", None)
-        return bool(host and hasattr(host, "legacy_active") and host.legacy_active(uid or p._current_uin()))
+        return bool(host and hasattr(host, "managed_source") and host.managed_source(uid or p._current_uin()))
     stub.enabled = enabled
-    stub.rule = lambda store, *args: store.plugin.plugins.legacy.rule(store, *args)
+    stub.rule = lambda store, *args: store.plugin.plugins.managed_source(args[0]).rule(store, *args)
     def validate_rows(items):
         validator = _VALIDATOR.get()
         if validator is None:
@@ -132,6 +132,10 @@ def bind_legacy(host, m):
     return rules, script
 
 
+def managed(m):
+    return m.get("bindings", {}).get("item_rules") == 2
+
+
 class ItemBindings:
     def __init__(self, *args, **kwargs):
         self.item_sources = {}
@@ -150,7 +154,7 @@ class ItemBindings:
             m["install_patch"] = False
             m["schema"]["install_patch"]["label"] = "自动接入道具规则（无需改写文件）"
             m["schema"]["restore_patch"]["label"] = "暂停接管并恢复内置策略"
-        if "item_rules" in m:
+        if "item_rules" in m and not managed(m):
             if m.get("compat_error"):
                 raise ValueError(m["compat_error"])
             resolve_rules(m, {k:v["default"] for k,v in m["schema"].items()})
@@ -158,7 +162,7 @@ class ItemBindings:
 
     def validate(self, m, row, editing=True):
         super().validate(m, row, editing)
-        if "item_rules" in m:
+        if "item_rules" in m and not managed(m):
             base = {k:v["default"] for k,v in m["schema"].items()}
             base.update(row["settings"])
             for overrides in [{}, *row["overrides"].values()]:
@@ -184,6 +188,9 @@ class ItemBindings:
             if name not in active or row["mode"] != "takeover":
                 self.item_status[name] = "未接管，使用内置规则"
                 continue
+            if managed(m) and row["settings"].get("paused"):
+                self.item_status[name] = "已暂停，使用内置规则"
+                continue
             if legacy and (row["settings"].get("restore_patch") or not row["settings"].get("install_patch", True)):
                 self.item_status[name] = "已暂停，使用内置规则"
                 continue
@@ -195,7 +202,10 @@ class ItemBindings:
                 if legacy:
                     self.legacy, self.item_script = bind_legacy(self, m)
                 for uid in accounts:
-                    rules = None if legacy else resolve_rules(m, self.options(name, uid))
+                    if managed(m):
+                        rules = managed_items
+                    else:
+                        rules = None if legacy else resolve_rules(m, self.options(name, uid))
                     candidates.setdefault(uid, []).append((name, rules))
                 self.item_status[name] = "已接入本体道具接口"
             except Exception as exc:
@@ -221,6 +231,15 @@ class ItemBindings:
             return self.legacy if rules is None else rules
         return None
 
+    def managed_source(self, uid):
+        if uid == "*":
+            sources = [self.item_source(u) for u in self.item_sources]
+            if managed_items in sources:
+                return managed_items
+            return next((src for src in sources if isinstance(src, ModuleType)), None)
+        src = self.item_source(uid)
+        return src if isinstance(src, ModuleType) else None
+
     def legacy_active(self, uid):
         if uid == "*":
             return any(self.legacy_active(u) for u in self.item_sources)
@@ -232,12 +251,14 @@ class ItemBindings:
             name = row["manifest"]["id"]
             if name in self.item_status:
                 row["item_status"] = self.item_status[name]
-        result["item_api"] = {"version": 1, "fields": [*BOUNDS, "only", "overflow"]}
+        result["item_api"] = {"version": 2, "fields": [*BOUNDS, "only", "overflow"]}
         result["capabilities"] = dict(CAPABILITIES)
         return result
 
     async def invoke(self, name, event, uid, payload, limit, media=None, **kwargs):
         manifest = self.entries[name]
+        if managed(manifest) and event == "on_panel":
+            payload = managed_items.panel(self.p, uid) if self.item_sources.get(uid, ("",))[0] == name else {}
         if manifest.get("memory_binding"):
             if event == "on_start" or not self.legacy_active(uid):
                 self.cards[name] = self.item_status.get(name, "未接管")
@@ -276,6 +297,10 @@ class ItemBindings:
 
         @web.middleware
         async def item_ui(request, handler):
+            if (request.path == "/assets/item-list.js" and request.method in ("GET", "HEAD")
+                    and self.managed_source("*") is managed_items):
+                return web.FileResponse(ROOT / "web/assets/managed-items.js",
+                                        headers={"Cache-Control": "no-store"})
             if request.path == "/assets/item-list.js" and request.method in ("GET", "HEAD") and self.item_script and self.legacy_active("*"):
                 return web.Response(text=self.item_script, content_type="application/javascript",
                                     headers={"Cache-Control":"no-store"})
@@ -290,13 +315,15 @@ class ItemBindings:
                     items = body["items"]
                     if any(isinstance(v, dict) and "better" in v for v in items.values()):
                         uid = "*" if body.get("scope") == "default" else str(body.get("uin") or self.p._default_uin or "")
-                        if not self.legacy_active(uid) or (uid == "*" and body.get("scope") != "default"):
+                        source = self.managed_source(uid)
+                        if not source or (uid == "*" and body.get("scope") != "default"):
                             return web.json_response(dict(ok=False, error="此账号未接管，请刷新页面"), status=409)
                         try:
-                            self.legacy.validate_rows(items)
+                            source.validate_rows(items)
                         except (ValueError, TypeError, KeyError):
                             return web.json_response(dict(ok=False, error="道具规则无效"), status=400)
-            marker = _VALIDATOR.set(self.legacy.validate_rows if self.legacy else None)
+            source = self.managed_source("*")
+            marker = _VALIDATOR.set(source.validate_rows if source else None)
             try:
                 response = await handler(request)
             finally:
@@ -304,11 +331,12 @@ class ItemBindings:
             if request.method == "GET" and response.status == 200:
                 data = json.loads(response.body)
                 uid = "*" if data["scope"] == "default" else data["uin"]
-                if self.legacy_active(uid):
+                source = self.managed_source(uid)
+                if source:
                     store = get_item_policy(self.p)
                     for row in data["items"]:
                         key = str(row["id"])
-                        row.update(better=self.legacy.rule(store, uid, key), baseBetter=self.legacy.rule(store, "*", key),
+                        row.update(better=source.rule(store, uid, key), baseBetter=source.rule(store, "*", key),
                                    ownBetter=uid != "*" and "better" in store._account_items(uid).get(key, {}))
                     data["better_active"] = True
                     response.text = json.dumps(data, ensure_ascii=False)

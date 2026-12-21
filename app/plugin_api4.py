@@ -162,7 +162,7 @@ def custom_results(host, name, event, uid, data, settings, imports=None):
 
 
 # Scalar definitions operate only on already-authorized event snapshots.
-CAPABILITIES = {"host_bindings":1, "query_identity":1,"item_rules":1, "item_context":1, "custom_api":1, "api_sharing":1,
+CAPABILITIES = {"host_bindings":1, "query_identity":1,"item_rules":2, "item_context":1, "custom_api":1, "api_sharing":1,
                 "image_filter":1, "threshold_fallback":1, "group_reply_v2":2,
                 "report_targets_v3":3, "encounters":1, "group_switch":1, "shop_plan":1,
                 "api_definitions":1, "api_providers":1, "plugin_ui":1}
@@ -348,7 +348,25 @@ def register_bindings(m):
     native = {}
     if m.get("api_version",0) >= 4:
         if "item_rules" in m:
-            native["item_rules"] = 1
+            rule = m["item_rules"]
+            rev = m.get("requires_capabilities", {}).get("item_rules", 1)
+            if isinstance(rule, dict) and "version" in rule:
+                expected = {"version": 2, "source": "item_policy", "restore": "smallest_first",
+                            "followups": ["guiyuan_twin", "wangji_weave_twin"]}
+                check(m["api_version"] == 5 and rev == 2 and type(rule["version"]) is int
+                      and rule == expected and isinstance(m.get("host_bindings"), dict)
+                      and m["host_bindings"].get("item_rules") == 2
+                      and m["scope"] == "account" and m["mode"] == "takeover"
+                      and not m.get("install_patch") and "on_panel" in m["events"]
+                      and {"panel", "read_bag", "use_item", "control_bait",
+                           "control_stamina", "control_cast"} <= set(m["permissions"]),
+                      "道具管理需要完整的 item_rules v2 声明及接管权限")
+                pause = m["schema"].get("paused")
+                check(not pause or (pause["type"] == "boolean" and pause.get("scope") == "global"))
+                native["item_rules"] = 2
+            else:
+                check(rev == 1, "道具规则版本与声明不符")
+                native["item_rules"] = 1
         for spec in m.get("providers", {}).values():
             native["provider." + spec["feature"]] = 1
         for event in m["events"]:

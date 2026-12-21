@@ -6,7 +6,8 @@ PC 和安卓共用 WebUI API。自定义 UI 是通过控制台同源访问的静
 
 - 通过 `GET /api/plugins` 读取 `capabilities.item_rules`、`capabilities.item_context` 和 `item_api.fields`。数值 1 表示支持第一版接口。旧控制台缺少这些字段时隐藏对应入口。
 - 插件行的 `item_status` 是本体生成的接管、暂停、冲突或回退提示，用文本节点显示。`active` 只表示插件已运行。对于 `manifest.memory_binding` 为真的安装包，不调用旧安装任务，授权后刷新页面即可。
-- `/api/automation` 的 `managed_items` 列出使用旧版道具扩展页的账号。请求 `GET /api/items?uin=账号` 或 `?scope=default`，仅在 `better_active` 为真时显示旧版扩展字段。每行的 `better`、`baseBetter`、`ownBetter` 分别为生效规则、默认规则和是否有单号覆盖。
+- 从 `/api/plugins` 读取 `manifest.bindings.item_rules === 2` 和 `registration.takeover`。按已接管账号展示「道具管理」，暂停或撤销后刷新。不要依赖包名、摘要或旧的 `memory_binding` 标记判断新版接管。
+- `/api/automation` 的 `managed_items` 列出已接管完整道具表的账号（包括 7.0.1 的 item_rules v2 和兼容旧包）。请求 `GET /api/items?uin=账号` 或 `?scope=default`，仅在 `better_active` 为真时显示扩展字段。每行的 `better`、`baseBetter`、`ownBetter` 分别为生效规则、默认规则和是否有单号覆盖。
 - 保存到 `POST /api/items` 时按 ID 提交完整的 `better` 对象，保留未显示的字段。HTTP 409 表示授权或接管状态已变化，重新读取后再编辑。普通声明式插件使用现有插件配置表单即可，无需写入这些兼容字段。
 
 ## 制作和导入
