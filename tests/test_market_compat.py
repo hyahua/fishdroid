@@ -53,6 +53,101 @@ class Registrations(unittest.IsolatedAsyncioTestCase):
                                     followups=["guiyuan_twin","wangji_weave_twin"]))
         return self.raw(**(opts | kw))
 
+    async def test_batch_potion_stops_at_five(self):
+        import time
+        from app import managed_items
+        from app.item_policy import get_item_policy
+        from unittest.mock import AsyncMock
+        await self.install(self.native(),[A])
+        p = self.p
+        p.conf.update(item_use_enabled=True)
+        p._item_mode = lambda _: "use"
+        p._estimated_stamina = lambda: 9
+        p._effective_stamina_max = lambda: 161
+        p._cast_cost = lambda: 10
+        p._state.update(items=[],phase="cooldown",last_bag_ts=time.time())
+        store = get_item_policy(p)
+        row = fixture.Items.add(self,15,6)
+        rule = dict(managed_items.rule(store,A,15),reserve=5)
+        store.set_items(A,{"15":dict(better=rule)})
+        p.cmd_use = AsyncMock(return_value=True)
+        self.assertTrue(await p._decide(dict(stamina=9, stamina_max=161),allow_refresh=False))
+        self.assertEqual(row["held"],5)
+        p._state.update(stamina_shortage_ts=time.time(), last_cast_ts=time.time())
+        self.assertFalse(await p._decide(dict(stamina=9, stamina_max=161),allow_refresh=False))
+        p.cmd_use.assert_awaited_once_with("15")
+
+    async def test_potion_refresh_during_receipt(self):
+        import time
+        from app import managed_items
+        from app.item_policy import get_item_policy
+        await self.install(self.native(), [A])
+        p = self.p
+        p.conf.update(item_use_enabled=True)
+        p._item_mode = lambda _: "use"
+        p._estimated_stamina = lambda: 3
+        p._effective_stamina_max = lambda: 118
+        p._cast_cost = lambda: 10
+        p._bag_is_stale = lambda: False
+        p._state.update(items=[],phase="cooldown",last_bag_ts=time.time())
+        store = get_item_policy(p)
+        row = fixture.Items.add(self,14,6)
+        rule = dict(managed_items.rule(store,A,14),reserve=5)
+        store.set_items(A,{"14":dict(better=rule)})
+        async def refresh(iid):
+            self.assertEqual(iid,"14")
+            p._state["items"] = [dict(row,held=4)]
+            return True
+        p.cmd_use = refresh
+        self.assertTrue(await p._try_stamina_potion())
+        self.assertEqual(p._find_item("14")["held"],4)
+        self.assertFalse(p._item_allowed("14"))
+
+    async def test_managed_potion_reserve_and_duplicate(self):
+        import asyncio
+        import time
+        from app import managed_items
+        from app.item_policy import get_item_policy
+        await self.install(self.native(), [A,B])
+        p = self.p
+        p._item_mode = lambda _: "use"
+        p._is_active_now = lambda _: False
+        store = get_item_policy(p)
+        items = p._state["items"] = []
+        for iid in (1,6,13,14,15,16):
+            item = fixture.Items.add(self, iid, 5)
+            item["total"] = 10
+            rule = managed_items.rule(store, A, iid)
+            store.set_items("*", {str(iid):dict(better=dict(rule,reserve=5))},scope="default")
+            for held in (0,1,4,5,6,10,11,None):
+                item["held"] = held
+                self.assertEqual(p._item_allowed(iid), held in (6,10))
+                self.assertEqual(bool(p._best_stamina_item([item],3,300,10)), held in (6,10))
+            item["held"] = 5
+        self.assertFalse(await p.cmd_use("15"))
+        self.hub.send_group_msg.assert_not_awaited()
+        items[-2]["held"] = 6
+        p._state["last_cast_ts"] = time.time()-10
+        task = asyncio.create_task(p.cmd_use("15"))
+        for _ in range(80):
+            if A in p._receipts:
+                break
+            await asyncio.sleep(.01)
+        self.assertIn(A,p._receipts)
+        p._receive_item(fixture.t.event("使用了「沉眠盐」，恢复了 120 点体力。"))
+        self.assertTrue(await asyncio.wait_for(task,1))
+        self.assertTrue(p._state["potion_receipt_ts"])
+        items[-3]["held"] = 7
+        self.assertFalse(await p.cmd_use("15"))
+        self.assertFalse(await p.cmd_use("14"))
+        self.hub.send_group_msg.assert_awaited_once()
+        p._state["last_cast_ts"] = time.time()
+        items[-2]["held"] = 5
+        self.assertFalse(p._item_allowed(15))
+        self.assertTrue(p._item_allowed(14))
+        items.append(dict(items[-3]))
+        self.assertFalse(p._item_allowed(14))
+
     async def test_native_rules_without_package_identity(self):
         from app import managed_items
         for invalid in [dict(permissions=["panel","read_bag","use_item"]),

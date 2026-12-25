@@ -286,6 +286,10 @@ class RecordsMixin:
                 self._record_ocr(img_path, text, items)
             # 旧图 OCR 可能晚于新背包或 104 回执完成，不能把已扣库存覆盖回去。
             bag_ts = self._rare_time(event) if event else 0
+            # 消息时间精度为秒。同秒的背包无法证明拍摄于用药后。
+            if bag_ts and bag_ts <= self._state.get("potion_receipt_ts", 0):
+                self._log_event("[背包] 忽略体力药确认前或同秒的库存快照")
+                return
             if bag_ts and bag_ts < self._state.get("inventory_event_ts", 0):
                 self._log_event("[背包] 忽略迟到的旧库存快照")
                 return

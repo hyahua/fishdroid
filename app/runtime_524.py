@@ -277,6 +277,31 @@ class RuntimeMixin:
                 self._background(self._private_text(f"账号 {uid} 连续异常，已暂停，请检查运行日志"))
         return bool(reason and s.get("phase") != PHASE_WAIT_BITE)
 
+    def _potion_stock(self, iid):
+        """Return (held, reserve) for a managed stamina potion, or None for other policies."""
+        if item_catalog.action(iid) != "restore_stamina":
+            return None
+        uid = self._current_uin()
+        host = getattr(self, "plugins", None)
+        source = host.managed_source(uid) if host and hasattr(host, "managed_source") else None
+        if not source:
+            return None
+        from .item_policy import get_item_policy
+        rows = [i for i in self._state.get("items") or [] if str(i.get("id")) == str(iid)]
+        if len(rows) != 1:
+            return (0, 0)
+        row = rows[0]
+        held, total = row.get("held"), row.get("total")
+        if type(held) is not int or (total is not None and (type(total) is not int or held > total)):
+            return (0, 0)
+        try:
+            reserve = source.rule(get_item_policy(self), uid, iid)["reserve"]
+        except (TypeError, KeyError, ValueError, AttributeError):
+            return (0, 0)
+        if type(reserve) is not int or reserve < 0:
+            return (0, 0)
+        return held, reserve
+
     def _item_allowed(self, iid):
         s = self._state
         rule = self._policy()["items"].get(str(iid))
@@ -284,7 +309,17 @@ class RuntimeMixin:
         now = time.time()
         if now < usage.get("blocked_until", 0):
             return False
+        stock = self._potion_stock(iid)
+        if stock is not None:
+            held, reserve = stock
+            if held <= reserve:
+                return False
+            # 直接补药与背包决策共用同一竿的发送记录，换一种药也不能重复补。
+            if s.get("potion_sent_cast") == (s.get("last_cast_ts") or 0):
+                return False
         decision = self._extension_allowed(iid, usage, now)
+        if stock is not None and decision is None:
+            return False
         if decision is not None:
             return decision
         if rule is None:
@@ -447,6 +482,9 @@ class RuntimeMixin:
                 iid = text.split()[-1]
                 if self.group_a != group_id or not self._item_allowed(iid):
                     return False
+                stock = self._potion_stock(iid)
+                if stock is not None:
+                    self._log_event(f"[体力药] 发送前 ID{iid} 库存 {stock[0]}，保留 {stock[1]}")
                 self._receipts[uid] = (iid, group_id, self.game_bot, time.time(),
                                        asyncio.get_running_loop().create_future())
             self._local_block.set(False)
@@ -478,6 +516,8 @@ class RuntimeMixin:
             self._receipt_ids.append(key)
         self._receipt_delay(start)
         self._event("error" if failed else "run", "道具被拒绝" if failed else "道具已确认", item=int(iid))
+        if not failed and item_catalog.action(iid) == "restore_stamina":
+            self._state["potion_receipt_ts"] = max(stamp, self._state.get("potion_receipt_ts", 0))
         future.set_result(not failed)
 
     async def cmd_use(self, item_id):
@@ -493,6 +533,10 @@ class RuntimeMixin:
             pending = self._receipts.get(uid)
             if self.dry_run or not pending:
                 return self.dry_run
+            if self._potion_stock(item_id) is not None:
+                # 指令已发，回执迟到或超时时也不能在同一竿补发另一瓶。
+                self._state["potion_sent_cast"] = self._state.get("last_cast_ts") or 0
+                self._save_state()
             release = RELEASE.get()
             if release:
                 release.set()

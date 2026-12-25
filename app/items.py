@@ -1315,10 +1315,9 @@ class ItemsMixin:
             self._log_event("[体力药] 使用失败，先不用了")
             return False
 
-        for it in items:
-            if it["id"] == item["id"] and isinstance(it.get("held"), int) and it["held"] > 0:
-                it["held"] -= 1
-        self._state["items"] = items
+        # 消息等待期间可能已经换了新背包，不用决策时的整份旧库存回写。
+        if self._find_item(item["id"]) is item and (item.get("held") or 0) > 0:
+            item["held"] -= 1
         overflow = int(stamina) + gain - int(stamina_max)
         if overflow > 0:
             self._state["stamina_overflow_used"] = True
@@ -1997,8 +1996,10 @@ class ItemsMixin:
                 if "karma" in tg:
                     karma_gain += int(vals.get("karma") or 0)
 
-            self._state["items"] = list(items.values())
+            # items 引用原行。回执等待期间若已收到新背包，不能覆盖或继续旧计划。
             self._save_state()
+            if self._find_item(item_id) is not items[item_id]:
+                break
 
         # 把本批道具的收益落到状态里
         if stamina_gain and stamina is not None and stamina_max:
