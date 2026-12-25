@@ -1533,6 +1533,21 @@ body.lake-ui{flex-direction:column}
         return;
       }
 
+      function pondExclusions(saveList){
+        const label=el(card,"label","鱼塘群黑名单");
+        label.style.display="block";
+        const box=el(label,"textarea");
+        box.rows=3;box.maxLength=4096;
+        box.style.cssText="display:block;width:100%;box-sizing:border-box;resize:vertical;margin:6px 0";
+        box.placeholder="每行一个群号，也可用空格或逗号分隔";
+        box.value=config.settings.pond_blacklist||"";
+        const original=box.value;
+        el(card,"small","定时、主动和补查均跳过这些群。留空并保存即可清除。");
+        const saveListButton=button(row(card),"保存黑名单",saveList);
+        const changed=()=>box.value!==original;
+        box.oninput=()=>{if(changed())dirty.add(id);else dirty.delete(id)};
+        return {box,changed,lock:on=>{box.disabled=saveListButton.disabled=on}};
+      }
       if(m.pond_ui && m.pond_bridge){
         const key="pond_query", spec=m.actions[key], request={id,confirm:m.sha256};
         const targets=config.accounts.filter(u=>data.accounts.includes(u));
@@ -1542,6 +1557,7 @@ body.lake-ui{flex-direction:column}
         const clock=el(label,"input");clock.type="time";clock.max="23:44";clock.min="00:00";
         const saved=config.settings.pond_time||"00:00";clock.value=saved;
         el(card,"small",m.ui.fields.pond_time.hint);
+        const exclusions=pondExclusions(()=>save(enabled));
         const report=el(card,"p");report.style.whiteSpace="pre-wrap";report.setAttribute("role","status");
         const cells=part(card,"stats640");
         const compact=el(task,"small");compact.setAttribute("aria-live","polite");
@@ -1553,6 +1569,7 @@ body.lake-ui{flex-direction:column}
         function lock(){
           run.disabled=!ready||sending||running;
           clock.disabled=running||sending;
+          exclusions.lock(running||sending);
           stop.disabled=sending;
           stop.hidden=!stoppable;
           switcher.disabled=sending;
@@ -1596,7 +1613,7 @@ body.lake-ui{flex-direction:column}
         run.onclick=()=>act("action_start");
         stop.onclick=()=>act("action_stop");
         async function save(next){
-          if(dirty.size)throw Error("请先保存其他设置");
+          if([...dirty].some(k=>k!==id))throw Error("请先保存其他设置");
           if(!clock.value||!clock.checkValidity())throw Error("时间范围为 00:00 至 23:44");
           const accounts=enabled?targets:data.accounts;
           if(next&&!enabled){
@@ -1605,7 +1622,11 @@ body.lake-ui{flex-direction:column}
           }
           if(!next&&running&&!confirm("停用并中断当前任务？已经发出的消息无法撤回。"))return;
           sending=true;lock();
-          try{render(await api({...request,action:"pond_save",time:clock.value,enabled:next,accounts}),id)}
+          try{
+            const editing=dlg.classList.contains("editing");
+            render(await api({...request,action:"pond_save",time:clock.value,enabled:next,accounts,pond_blacklist:exclusions.box.value}),id);
+            if(editing)dlg.classList.add("editing");
+          }
           finally{sending=false;lock()}
         }
         togglePond=()=>save(!enabled);
@@ -1626,13 +1647,16 @@ body.lake-ui{flex-direction:column}
         const clockLabel=el(line,"label","查询时间（北京时间） ");
         const clock=el(clockLabel,"input");clock.type="time";clock.value=config.settings.pond_time||"00:00";
         const status=el(card,"p",panel||"");status.style.whiteSpace="pre-wrap";
-        el(card,"small","23:45 起继承全局 B 群的账号收竿后暂停，查完后恢复。默认零点过 5 秒查询。合并授权在线账号的群，漏查或识别异常补查一次。主动查询换群后会按各账号的升塘金额重新升级。");
+        el(card,"small","23:45 起继承全局 B 群的账号收竿后暂停，查完后恢复。默认零点过 5 秒查询。跳过黑名单群，收齐后逐张识别，缺图或同图两次识别失败时补查一次。主动查询换群后会按各账号的升塘金额重新升级。");
         const request={id,confirm:m.sha256};
         let saved=clock.value, enabled=toggle.checked, confirmed=ready;
+        const exclusions=pondExclusions(save);
+        exclusions.lock(busy);
         const run=el(row(card),"button","主动查鱼塘","primary");run.type="button";
         run.onclick=async()=>{
           run.disabled=true;
           try{
+          if(exclusions.changed())throw Error("请先保存黑名单");
           const data=await api({...request,action:"pond_manual"});
           show(data);
           }catch(e){alert(e.message);run.disabled=false}
@@ -1642,15 +1666,16 @@ body.lake-ui{flex-direction:column}
           const item=data.plugins.find(x=>x.manifest.id===id);
           if(!item||!card.isConnected)return;
           status.textContent=item.panel||(item.busy?"正在等待收竿":"已保存");
+          exclusions.lock(item.busy);
           run.disabled=!item.active||item.busy;
           if(item.busy)setTimeout(async()=>{if(card.isConnected&&dlg.open)try{show(await api())}catch(e){status.textContent=e.message}},2500);
         }
         async function save(){
           toggle.disabled=clock.disabled=run.disabled=true;
           try{
-            if(dirty.size)throw Error("请先保存设置");if(!clock.value)throw Error("请选择查询时间");
+            if([...dirty].some(k=>k!==id))throw Error("请先保存设置");if(!clock.value)throw Error("请选择查询时间");
             if(toggle.checked&&(!confirmed||!enabled)&&!confirm("允许合并本机已配置、启用且非干跑的在线账号群列表，向含钓鱼机器人的群去重发送「查看鱼塘」，漏查或识别异常时补查一次，修改全局 B 群，并由非管理员账号私信管理员排行？主动查询换群会按账号升塘金额执行升级，即使日常升塘关闭。"))return;
-            const next=await api({...request,action:"pond_save",enabled:toggle.checked,time:clock.value});
+            const next=await api({...request,action:"pond_save",enabled:toggle.checked,time:clock.value,pond_blacklist:exclusions.box.value});
             saved=clock.value;enabled=toggle.checked;confirmed=true;
             title.textContent=m.name+" · "+(enabled?"已启用":"已停用");
             render(next,id);

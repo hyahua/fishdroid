@@ -86,6 +86,14 @@ def field(spec, value):
     return value
 
 
+def pond_blacklist(value):
+    require(isinstance(value,str) and len(value)<=4096,"鱼塘黑名单最多 4096 个字符")
+    groups = [g for g in re.split(r"[\s,，、;；]+",value) if g]
+    require(all(re.fullmatch(r"[1-9][0-9]{4,11}",g) for g in groups),
+            "黑名单请填写 5 至 12 位群号，用空格、逗号或换行分隔")
+    return list(dict.fromkeys(groups))
+
+
 def version(v):
     require(isinstance(v, str) and re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", v), "版本号格式应为 1.0.0")
     return tuple(map(int, v.split(".")))
@@ -241,6 +249,9 @@ class PluginAPI3:
         owners, scores, effects, failures, last = {}, {}, {}, {}, {}
         missing, eligible, retried, images = set(sources), set(), set(), set()
         extras = set(re.findall(r"(?<!\d)[1-9][0-9]{4,11}(?!\d)",msg["settings"]["extra_groups"]))
+        blocked = set(pond_blacklist(msg["settings"].get("pond_blacklist","")))
+        skipped = set()
+        reread = recovered = 0
         sent_at = 0
 
         def check():
@@ -278,6 +289,9 @@ class PluginAPI3:
                 if "groups" in answer:
                     missing.discard(uid)
                 for group in set(answer.get("groups",())) | extras:
+                    if group in blocked:
+                        skipped.add(group)
+                        continue
                     owners.setdefault(group,set()).add(uid)
             unresolved = set(owners) - scores.keys()
             routes = {}
@@ -341,23 +355,27 @@ class PluginAPI3:
                         saved.append(g)
                     else:
                         failures[g] = answer.get("failures",{}).get(g,"账号离线或收图失败")
-            # Only the CPU/memory-heavy local recognition work is partitioned.
-            for start in range(0,len(saved),6):
-                chunk = saved[start:start+6]
-                progress("识别",start,len(saved),25)
-                answer = await batch(last[chunk[0]],"ocr",chunk)
-                for g in chunk:
-                    if g in answer.get("scores",{}):
+            # No OCR until all outstanding requests in this pass have drained.
+            for index,g in enumerate(saved):
+                for attempt in (1,2):
+                    if attempt == 2:
+                        reread += 1
+                    progress("逐张识别" if attempt == 1 else "原图复识",index,len(saved),25)
+                    answer = await batch(last[g],"ocr",[g],attempt=attempt)
+                    if g in answer.get("scores",{}) and g in answer.get("effects",{}):
                         scores[g] = answer["scores"][g]
                         effects[g] = answer["effects"][g]
                         failures.pop(g,None)
-                    else:
-                        failures[g] = "识别异常"
+                        recovered += int(attempt == 2)
+                        break
+                else:
+                    failures[g] = "同一张图两次识别失败"
         check()
-        if not owners and missing:
+        if not owners and missing and not skipped:
             return dict(retry=True,panel="未取得可用群列表")
         stats = (f"查询账号 {len(sources)} 个，未取到群列表 {len(missing)} 个\n"
                  f"去重群聊 {len(owners)} 个，含机器人 {len(eligible)} 个，未核实 {len(owners)-len(eligible)} 个\n"
+                 f"黑名单跳过 {len(skipped)} 群，原图复识 {reread} 张，复识成功 {recovered} 张\n"
                  f"收到回图 {len(images)} 群，补查 {len(retried)} 群，成功 {len(scores)} 群，失败 {len(failures)} 群")
         details = [f"失败群 {g}（{failures[g]}）" for g in sorted(failures,key=int)]
         self.panel_data[name] = v4.panel_ui(self.entries[name],dict(progress=100,
@@ -435,7 +453,8 @@ class PluginAPI3:
                        manual=manual,not_before=0 if manual else time.time()-sec+self.pond_time())
             msg = dict(path=str(self.path(row)),sha256=row["sha256"],storage=str((self.data/name/"files").resolve()),
                        uid=next(iter(source)),event="pond_query",job=job,data={},time=time.time(),
-                       settings=dict(extra_groups=row["settings"].get("extra_groups","")),
+                       settings=dict(extra_groups=row["settings"].get("extra_groups",""),
+                                     pond_blacklist=row["settings"].get("pond_blacklist","")),
                        platform=self.platform,limits=self.entries[name].get("limits",{}))
             answer = await self.pond_collect(generation,msg)
             if not self.live(name,generation):
@@ -1236,7 +1255,7 @@ def pond_query(task, msg):
 
 def pond_ocr(task,msg):
     day, saved = msg["job"]["day"], msg["job"]["groups"]
-    require(0 < len(saved) <= 6)
+    require(len(saved)==1 and msg["job"]["attempt"] in (1,2))
     folder = Path(msg["storage"]) / "reports"
     mobile = msg["platform"] == "android"
     scores, effects = {}, {}
@@ -1254,6 +1273,11 @@ def pond_ocr(task,msg):
                 with Image.open(folder / f"pond_{day}_{group}.png") as im:
                     im = im.convert("RGB").resize((1200, round(1200*im.height/im.width)))
                     area = im.crop((38,310,410,im.height-130))
+                    if msg["job"]["attempt"] == 2:
+                        # Different resolution and contrast for small, faint effect text.
+                        from PIL import ImageOps
+                        area = ImageOps.autocontrast(area.convert("L"),cutoff=1).convert("RGB")
+                        area = area.resize((area.width*2,area.height*2),Image.Resampling.LANCZOS)
                     lines = engine(np.array(area)[:,:,::-1].copy())[0] or []
                 text = "".join(x[1] for x in lines if x[2]>=.7)
                 text = re.sub(r"\s+","",text).replace("％","%").replace("＋","+").replace("−","-")
@@ -1950,6 +1974,13 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             m["schema"]["install_patch"]["label"]="允许本体协调午夜切群"
             m["schema"]["restore_patch"]["label"]="停用切群接管"
         if m["pond_bridge"]:
+            m["schema"]["pond_blacklist"] = dict(type="string",scope="global",default="",label="鱼塘群黑名单")
+            if m["pond_ui"]:
+                m["actions"]["pond_query"]["hint"] = (
+                    "等待收竿，跳过黑名单群，全部收图后逐张识别。缺图或同图两次识别失败时补查一次。"
+                    "修改全局 B 群，换群时按配置花费金币升级鱼塘，私信管理员排行。")
+                m["ui"]["fields"]["pond_blacklist"] = dict(label="鱼塘群黑名单",hint="群号用逗号、空格或换行分隔")
+                m["ui"]["groups"][0]["fields"].append("pond_blacklist")
             m["bindings"]["group_switch"] = 1
             m["install_patch"] = False
         if m.get("install_patch"):
@@ -2002,6 +2033,9 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             for k, v in values.items():
                 spec = m["schema"][k]
                 require(not uid or spec.get("scope") != "global")
+                if m.get("pond_bridge") and k=="pond_blacklist":
+                    pond_blacklist(v)
+                    continue
                 field(spec, v)
                 if m.get("pond_bridge") and k=="pond_time":
                     require(re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v),"请输入北京时间 HH:MM")
@@ -2426,11 +2460,11 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         view_config = self.config.copy()
         if view_entries.get("auto_pond",{}).get("pond_ui"):
             m, cfg = view_entries["auto_pond"], view_config["auto_pond"]
-            # Only the installer consumes legacy fields. Custom UIs get the same
-            # single clock control as the built-in card.
-            view_entries["auto_pond"] = dict(m,schema={"pond_time":m["schema"]["pond_time"]},
+            visible = ("pond_time","pond_blacklist")
+            view_entries["auto_pond"] = dict(m,schema={k:m["schema"][k] for k in visible},
                 ui=dict(m["ui"],groups=m["ui"]["groups"][:1]))
-            view_config["auto_pond"] = dict(cfg,overrides={},settings={"pond_time":cfg["settings"].get("pond_time","00:00")})
+            view_config["auto_pond"] = dict(cfg,overrides={},settings={
+                k:cfg["settings"].get(k,m["schema"][k]["default"]) for k in visible})
         return dict(execution=self.engine.report(),features=v4.FEATURES,providers=self.choices(),routes=self.routes,accounts=accounts,
                     nicknames=nicknames,items={str(k):v[0] for k,v in CATALOG.items()},
                     groups={u:sorted(self.groups(u)) for u in self.p._all_uins() if u.isdigit()},
@@ -2483,6 +2517,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 require(not self.pond_running,"查询中，请完成后再调整时间")
             if self.entries[name].get("pond_ui"):
                 del settings["bot"]
+            settings["pond_blacklist"] = "\n".join(pond_blacklist(
+                body.get("pond_blacklist",row["settings"].get("pond_blacklist",""))))
             body = dict(body,config=dict(enabled=enabled,mode="enhance",accounts=accounts,settings=settings,overrides={},groups={}))
             action = "save"
             self.pond_retry = 0
@@ -2570,6 +2606,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                         require(options.get("mode",row["mode"])=="enhance" and not options.get("groups",row.get("groups")),
                                 "查询只支持增强模式与完整授权群范围")
                         values = {k:v for k,v in options.get("settings",row["settings"]).items() if k=="pond_time"}
+                        values["pond_blacklist"] = options.get("settings",{}).get(
+                            "pond_blacklist",row["settings"].get("pond_blacklist",""))
                         values.setdefault("pond_time","00:00")
                         values["pond_from"] = row["settings"].get("pond_from","") if row["enabled"] else v4.switch_clock()[0]
                         options["settings"] = values
