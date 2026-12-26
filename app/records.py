@@ -166,8 +166,17 @@ class RecordsMixin:
             self._save_state()
         self._log_event("[CD校准] 背包芯片：" + "，".join(changed))
 
+    @staticmethod
+    def _accept_counts(state, stamp):
+        counts = state.pop("record_counts", None)
+        for i, key in enumerate(("casts_since_refresh","rotate_harvests_since_record"), 1):
+            old = int(state.get(key) or 0)
+            used = counts[i] if counts and counts[0] == stamp else old
+            state[key] = max(0, old - used)
+
     async def _handle_image(self, comp: Image, expect: str | None = None,
                             event=None) -> None:
+        started_image = time.monotonic()
         snapshot_ts = self._rare_time(event) or time.time()
         record_request_ts = float(self._state.get("record_ask_ts") or 0)
         candidates = [comp.url, comp.file, comp.path]
@@ -200,6 +209,7 @@ class RecordsMixin:
             self._log_event(f"[图片] 获取失败: {last_error or '无可用地址'}")
             return
 
+        downloaded = time.monotonic()
         await ocr.ensure_available(
             (str(self._get("ocr_pip_index", "") or "").strip() or None),
             bool(self._get("auto_install_ocr", True)),
@@ -210,7 +220,7 @@ class RecordsMixin:
 
                 free_mb = available_mb()
                 limit = max(32, int(self._get("cloud_min_free_mb", 120) or 120))
-                if free_mb < limit:
+                if free_mb < limit and not ocr.memory_gate.get():
                     self._log_event(
                         f"[云内存] 可用 {free_mb}MB < {limit}MB，暂停本轮图片识别",
                         evt="cloud.memory_low",
@@ -221,6 +231,9 @@ class RecordsMixin:
         except Exception:  # noqa: BLE001
             pass
         text, boxes = await ocr.recognize(img_path)
+        self._log_event("[识别] 图片耗时", evt="ocr.timing", kind=expect or "auto",
+                        download_ms=round((downloaded-started_image)*1000),
+                        process_ms=round((time.monotonic()-downloaded)*1000))
         if not text:
             self._log_event(f"[图片] OCR 无结果（{ocr.last_error() or '空文本'}）")
             return
@@ -287,6 +300,9 @@ class RecordsMixin:
             # 旧图 OCR 可能晚于新背包或 104 回执完成，不能把已扣库存覆盖回去。
             bag_ts = self._rare_time(event) if event else 0
             # 消息时间精度为秒。同秒的背包无法证明拍摄于用药后。
+            if bag_ts and bag_ts + 1 < float(self._state.get("bag_asked_ts") or 0):
+                self._log_event("[背包] 忽略请求前的旧图")
+                return
             if bag_ts and bag_ts <= self._state.get("potion_receipt_ts", 0):
                 self._log_event("[背包] 忽略体力药确认前或同秒的库存快照")
                 return
@@ -298,6 +314,7 @@ class RecordsMixin:
             self._items = items
             self._state["items"] = items
             self._state["last_bag_ts"] = time.time()
+            self._state["bag_retry_at"] = 0
             shop = getattr(self,"_shop",None)
             if shop and boxes and event and expect == "bag":
                 try:
@@ -479,6 +496,12 @@ class RecordsMixin:
             self._abort_refresh_chain("记录 @ 其他自有账号", self._state)
             return
 
+        if (mentioned and my_uin and set(mentioned) != {my_uin}
+                or record_request_ts and snapshot_ts + 1 < record_request_ts
+                or snapshot_ts <= float(self._state.get("accepted_record_ts") or 0)):
+            self._log_event("[记录] 旧图或归属不唯一，忽略", evt="record.stale")
+            return
+
         # 记录页是体力上限的权威来源：上限会随羔羊 -60%、水囊 +30 等大幅变化。
         # 只要记录自洽（当前体力 <= 上限、上限 >=10），就采纳并锁定；
         # 只有“当前体力 > 上限”这种自相矛盾才丢弃，防 OCR 串行。
@@ -516,7 +539,7 @@ class RecordsMixin:
         state = self._state
         # 图片回执可能晚于渎神发送，仍应按请求时的余额处理。
         balance_ts = snapshot_ts
-        if record_request_ts and abs(snapshot_ts - record_request_ts) <= 180:
+        if self._state.get("record_counts") and record_request_ts and abs(snapshot_ts - record_request_ts) <= 300:
             balance_ts = min(snapshot_ts, record_request_ts)
         if balance_ts > state.get("karma_changed_ts", 0):
             state["karma"] = rec["karma"]  # 缺字段时余额未知，自动渎神暂不使用
@@ -532,9 +555,16 @@ class RecordsMixin:
         }.items():
             if value is not None:
                 self._state[key] = value
+        state["record_retry_at"] = 0
+        state["accepted_record_ts"] = snapshot_ts
+        self._accept_counts(state, record_request_ts)
         self._state["last_record_ts"] = now_ts
         self._state["values_ts"] = now_ts
-        self._mark_stamina(rec["stamina"], rec["stamina_max"], source="record")
+        if (float(state.get("last_cast_ts") or 0) <= balance_ts
+                and float(state.get("stamina_ts") or 0) <= balance_ts):
+            self._mark_stamina(rec["stamina"], rec["stamina_max"], source="record")
+        else:
+            rec["stamina"] = state.get("stamina")
         snapshots.save_snapshot(self, "record", img_path, text, rec)
         uin = str(self._UIN.get() or self._default_uin or "")
         try:

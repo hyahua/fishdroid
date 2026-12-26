@@ -2181,7 +2181,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 require(isinstance(exports,dict) and set(exports)<=m["api_exports"].keys()
                         and len(encode(exports))<=4096 and uid and payload.get("group")
                         and self.permitted(name,uid,payload["group"]),"共享结果无效或未授权")
-            if m["api_version"]==5 and uid and ("steps" in result or "resources" in result):
+            if m["api_version"]==5 and uid and ("steps" in result or "resources" in result or "request_snapshot" in result):
                 require(event not in ("on_stop","on_transaction","on_service","on_decide","on_flow"))
                 self.engine.submit(name,uid,payload,result)
             if m["api_version"]>=3:self.returned(name,uid,event,payload,result)

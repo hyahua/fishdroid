@@ -48,26 +48,39 @@ class CastingMixin:
 
 
 
+    async def _snapshot_query(self, kind, reason):
+        state = self._state
+        field = "record_ask_ts" if kind == "record" else "bag_asked_ts"
+        now = time.time()
+        uid = self._current_uin()
+        jobs = self.__dict__.setdefault("_snapshot_jobs", {})
+        if uid in jobs or uid in getattr(self, "_processing_images", ()):
+            return False
+        if self._expect in ("record", "bag", "auto"):
+            active = "bag_asked_ts" if self._expect == "bag" else "record_ask_ts"
+            if now - float(state.get(active) or 0) < 300:
+                state["queries_joined"] = int(state.get("queries_joined") or 0)+1
+                return self._expect == kind
+        jobs[uid] = kind
+        counts = [int(state.get(k) or 0) for k in ("casts_since_refresh","rotate_harvests_since_record")]
+        try:
+            msg = "钓鱼记录" if kind == "record" else "背包"
+            ok = await self._send(self.group_a, msg, with_at=True, reason=reason)
+            if ok or (self.enabled and self.dry_run):
+                state[field] = now
+                if kind == "record":
+                    state["record_counts"] = [now, *counts]
+                self._expect = kind
+                self._save_state()
+            return ok
+        finally:
+            jobs.pop(uid, None)
+
     async def cmd_bag(self, reason: str = "query.bag") -> bool:
-        # 先记下「已请求」，避免等回执期间并发的决策又发一次。
-        # 注意：last_bag_ts 只在背包图片真正解析完成后更新，请求时间不算快照时间。
-        self._state["bag_asked_ts"] = time.time()
-        self._save_state()
-        ok = await self._send(self.group_a, "背包", with_at=True, reason=reason)
-        if ok or (self.enabled and self.dry_run):
-            self._expect = "bag"
-        return ok
-
-
+        return await self._snapshot_query("bag", reason)
 
     async def cmd_record(self, reason: str = "query.record") -> bool:
-        self._state["record_ask_ts"] = time.time()
-        ok = await self._send(self.group_a, "钓鱼记录", with_at=True, reason=reason)
-        if ok or (self.enabled and self.dry_run):
-            self._expect = "record"
-        return ok
-
-
+        return await self._snapshot_query("record", reason)
 
     async def cmd_signin(self, reason: str = "signin") -> bool:
         return await self._send(self.group_b, "签到", with_at=False, reason=reason)
@@ -326,9 +339,8 @@ class CastingMixin:
             self._state["harvest_ready_until"] = ready
             self._state["phase"] = PHASE_COOLDOWN
             self._state["next_cast_at"] = ready
-            # 每次丰收后自动查背包，回执到达后由 records 触发道具决策
-            self._state["harvest_bag_pending"] = True
-            self._state["harvest_bag_ts"] = now
+            # 轮转只按指定次数刷新，0 使用普通周期。
+            self._state["harvest_bag_pending"] = False
             self._save_state()
         self._item_hook("twin_sent", followup, ok)
         return ok

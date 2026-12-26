@@ -216,7 +216,7 @@ class LoopMixin:
 
         刷新链激活时由链自己的阶段机重试，避免同一 tick 两条查询互踩。
         """
-        if self._state.get("refresh_stage"):
+        if self._state.get("refresh_stage") or self._expect:
             return
         for key, sender in (("bag_retry_at", self.cmd_bag),
                             ("record_retry_at", self.cmd_record)):
@@ -276,6 +276,12 @@ class LoopMixin:
         for uid, job in list(self._tick_jobs.items()):
             if job.done():
                 del self._tick_jobs[uid]
+        # 只推进正在等待发送的查询，不提前执行窗口外账号的普通决策。
+        for uid in uins:
+            st = self._accounts.get(uid) or {}
+            if (uid not in window and uid not in urgent and uid not in self._tick_jobs
+                    and st.get("refresh_stage") and not st.get("expect")):
+                self._tick_jobs[uid] = self._background(self._account_tick(uid, refresh_only=True))
         for uid in urgent + window:
             if uid not in self._tick_jobs:
                 self._tick_jobs[uid] = self._background(self._account_tick(uid))
@@ -539,8 +545,10 @@ class LoopMixin:
             return
 
         # 3.5) 阻塞刷新链：钓鱼记录 → 背包 → 道具
-        # 轮转/编织丰收后由 cmd_cast 置 harvest_bag_pending；这里在 CD 等待/
-        # 等咬钩之前先启动链，保证“丰收后一定查记录+背包”。
+        # 保留编织的特殊确认，清除旧版本轮转遗留的单次刷新。
+        if self._state.get("harvest_bag_pending") and self.rotate_like() and self.fishing_mode() != "weave":
+            self._state["harvest_bag_pending"] = False
+            self._save_state()
         if self._state.get("harvest_bag_pending") and not self._state.get("refresh_stage"):
             if self.dry_run or not self.enabled:
                 self._state["harvest_bag_pending"] = False
@@ -592,8 +600,7 @@ class LoopMixin:
         ):
             since_rotate = int(self._state.get("rotate_harvests_since_record") or 0)
             if since_rotate >= rotate_every:
-                if await self.cmd_record(reason="auto.rotate.record_every"):
-                    self._state["rotate_harvests_since_record"] = 0
+                if self._start_refresh_chain("rotate_cycle", key="rotate:"+str(self._state.get("last_harvest_send_ts"))):
                     self._save_state()
                     self._log_event(
                         f"[轮转] 已丰收 {since_rotate} 杆，按配置查一次记录",
@@ -605,7 +612,7 @@ class LoopMixin:
                     return
 
         # 5) 每 N 杆强制走一次完整刷新链（记录 → 背包 → 道具）。
-        # 只在不在等咬钩时触发；链启动成功才计数归零。
+        # 只在不在等咬钩时触发；有效快照入库才扣除请求前的计数。
         # 轮转已单独配置查记录频率时，不再叠加重启全链的计数。
         every = (
             0
@@ -616,7 +623,6 @@ class LoopMixin:
         if every > 0 and since >= every and not self._state.get("refresh_stage"):
             key = f"cast_cycle:{since}:{int(float(self._state.get('last_cast_ts') or 0))}"
             if self._start_refresh_chain("cast_cycle", key=key):
-                self._state["casts_since_refresh"] = 0
                 self._save_state()
                 self._log_event(
                     f"[刷新链] 已抛 {since} 杆，强制刷新：记录 → 背包 → 道具",
@@ -646,7 +652,7 @@ class LoopMixin:
         if self._item_hook("twin_wait"):
             return
         # 6) 周期检查道具：buff 到期、灵视/业力可恢复时自动补
-        if await self._maybe_decide_items():
+        if not (self.rotate_like() and self._bag_is_stale()) and await self._maybe_decide_items():
             return
 
         # 7) 饵仓空着先装饵，装完这轮不抛
@@ -808,17 +814,6 @@ class LoopMixin:
                 if time.time() >= float(self._state.get("next_cast_at") or 0):
                     self._state["next_cast_at"] = ready_at
                     self._save_state()
-                # 等待期按 bag_refresh_seconds 节流查一次背包——右上角芯片带着
-                # 真实剩余 CD，背包解析会自动校准 harvest_ready_until（矫正源）。
-                if (
-                    self.enabled
-                    and not self.dry_run
-                    and self._bag_is_stale()
-                    and time.time() - float(self._state.get("bag_asked_ts") or 0)
-                    >= self.bag_refresh_seconds
-                ):
-                    self._log_event("[轮转] CD 等待期查背包校准剩余 CD")
-                    await self.cmd_bag(reason="auto.bag")
                 return
 
         # 星孔轮转阶段：体力达到阈值先切回倒转并发送护符，本轮不再继续抛竿
@@ -977,7 +972,7 @@ class LoopMixin:
                 if not self.enabled or self._pause_reason():
                     continue
                 items = self._state.get("items") or []
-                need_bag = (not items) or any(i.get("section") is None for i in items)
+                need_bag = (not items and self._bag_is_stale()) or any(i.get("section") is None for i in items)
                 if need_bag and not await self.cmd_bag(reason="auto.bag"):
                     # 发送失败：置重试键，调度 tick 60s 后重试
                     self._state["bag_retry_at"] = time.time() + 60
@@ -985,6 +980,10 @@ class LoopMixin:
                     self._log_event("[启动] 背包查询发送失败，60s 后重试")
                     await asyncio.sleep(3)
                 if self._state.get("stamina") is None:
+                    if self._expect == "bag":
+                        self._state["record_retry_at"] = time.time()+5
+                        self._save_state()
+                        continue
                     if not await self.cmd_record(reason="auto.record"):
                         self._state["record_retry_at"] = time.time() + 60
                         self._save_state()

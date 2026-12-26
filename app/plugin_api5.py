@@ -431,7 +431,11 @@ class Runtime:
 
     def snapshot(self,n,u):
         state=self.h.p._accounts.get(u,{})
-        keys=("phase","cycle","stamina","karma","last_bag_ts","last_cast_ts","last_reel_ts","rare_effect_layers")
+        keys=("phase","cycle","stamina","stamina_max","karma","last_bag_ts","last_cast_ts","last_reel_ts",
+              "rare_effect_layers","last_record_ts","refresh_stage","casts_since_refresh",
+              "rotate_harvests_since_record","expect","values_ts")
+        if "read_bag" in self.h.entries[n]["permissions"]:
+            keys+=("items",)
         return dict(**{k:state.get(k) for k in keys},domain=self.domain(u),
                     custom=self.doc["resources"].get(n,{}).get(u,{}),locked=self.locked(u))
 
@@ -544,8 +548,37 @@ class Runtime:
         self.save()
         return key
 
+    async def dispatch_snapshot(self,u):
+        p=self.h.p
+        state=p._accounts[u]
+        now=time.time()
+        q=self.__dict__.get("snapshots",{})
+        for key,(group,gen,expiry) in list(q.items()):
+            uid,kind,name=key
+            if uid!=u:
+                continue
+            if (expiry<now or not self.authorized(name,u,group,gen)
+                    or group!=str(p.group_a) or now-float(state.get("last_"+kind+"_ts") or 0)<60):
+                q.pop(key,None)
+                continue
+            if state.get("refresh_stage") or state.get("expect") or p._pause_reason() or p.dry_run:
+                continue
+            field="bag_asked_ts" if kind=="bag" else "record_ask_ts"
+            if now-float(state.get(field) or 0)<60:
+                continue
+            q.pop(key,None)
+            return await getattr(p,"cmd_"+kind)(reason="plugin.snapshot."+kind)
+        return False
+
     def submit(self,n,u,payload,result):
         g=payload.get("group") or str(self.h.p._acc_get_for(u,"group_a",""))
+        if "request_snapshot" in result:
+            kind=result["request_snapshot"]
+            need(kind in ("record","bag") and "query_"+kind in self.h.entries[n]["permissions"])
+            g1=str(self.h.p._acc_get_for(u,"group_a",""))
+            need(self.authorized(n,u,g1))
+            q=self.__dict__.setdefault("snapshots",{})
+            q.setdefault((u,kind,n),(g1,self.h.generation,time.time()+120))
         if "steps" in result:
             self.schedule(n,u,g,result["steps"],self.h.generation)
         if "resources" in result:

@@ -36,7 +36,7 @@ from .auto_shop import ShopMixin
 from .plugin_api5 import Pipeline
 from .fast_events import Hubs
 
-VERSION = "7.0.6"
+VERSION = "7.1.0"
 
 
 _qr_middleware = _qr_console = None

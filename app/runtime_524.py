@@ -628,6 +628,7 @@ class RuntimeMixin:
                     waited = True
                 await asyncio.sleep(3)
 
+        gate.priority = 1 if state.get("refresh_reason") in ("shortage","starhole_items","stamina_item") else 2 if expect == "bag" else 3
         gate.validate = validate
         gate.started = False
         gate.owner = asyncio.current_task()
@@ -640,6 +641,22 @@ class RuntimeMixin:
             ocr.memory_gate.reset(token)
             self._processing_images.discard(uid)
 
+    def _start_refresh_chain(self, reason, key=""):
+        if self.rotate_like() and reason in ("harvest_cd","items","bait"):
+            # 周期补充不能抢在已配置的丰收周期之前。
+            return False
+        ok = super()._start_refresh_chain(reason, key)
+        if ok and reason in ("items", "stamina_item", "bait"):
+            s = self._state
+            age = time.time()-float(s.get("last_record_ts") or 0)
+            if (0 <= age <= 90 and s.get("stamina") is not None and
+                    float(s.get("last_cast_ts") or 0) < float(s.get("accepted_record_ts") or 0)
+                    and not self._expect):
+                s["refresh_stage"] = "bag"
+                self._save_state()
+                self._log_event("[刷新链] 复用近期记录，只查背包", evt="refresh.reuse")
+        return ok
+
     def _claim_event(self, key, ttl=5.0, self_id="", mid=""):
         event = INCOMING.get()
         if event and key.startswith(("msg:", "bite:", "broadcast_bite:")):
@@ -651,7 +668,23 @@ class RuntimeMixin:
                     return False
                 if not key.startswith("broadcast_bite:"):
                     key += f":cycle={self._state.get('cycle',0)}"
-        return super()._claim_event(key,ttl=ttl,self_id=self_id,mid=mid)
+        accepted = super()._claim_event(key,ttl=ttl,self_id=self_id,mid=mid)
+        if accepted and event and key.startswith("msg:") and str(event.get_sender_id()) == self.game_bot:
+            from . import parser
+            text = event.message_str or ""
+            if (parser.is_cast_notice(text) and str(event.get_group_id()) in (self.group_a,self.group_b)
+                    and set(self._all_mentioned(event)) == {self._current_uin()}
+                    and self._state.get("phase") == PHASE_WAIT_BITE
+                    and self._rare_time(event)+1 >= float(self._state.get("last_cast_ts") or 0)):
+                import re
+                pair = re.search(r"(?:当前|剩余)?体力[^0-9]{0,6}([0-9]+)\s*[/／]\s*([0-9]+)", text)
+                cap = re.search(r"(?:体力上限|最大体力)\s*[:：]?\s*([0-9]+)", text)
+                if pair and (self._expect == "bag" or "／" in pair[0]):
+                    self._mark_stamina(int(pair[1]), int(pair[2]), source="chat")
+                elif not pair and cap and 10 <= int(cap[1]) <= 999:
+                    self._state["stamina_max"] = int(cap[1])
+                    self._save_state()
+        return accepted
 
     async def on_group_message(self, event):
         token = self._UIN.set(str(event.get_self_id() or ""))
@@ -731,7 +764,7 @@ class RuntimeMixin:
         self._save_state(force=True)
         return True
 
-    async def _account_tick(self, uid):
+    async def _account_tick(self, uid, refresh_only=False):
         token = self._UIN.set(uid)
         try:
             hub = self.hubs.get(uid)
@@ -755,11 +788,25 @@ class RuntimeMixin:
                 return
             if not self.enabled or self._managed_pause() or (uid in self._using and self._state.get("phase") != PHASE_WAIT_BITE):
                 return
+            if refresh_only:
+                updater = getattr(self, "cloud_updater", None)
+                if (updater and updater.draining) or uid in self._receipts:
+                    return
+                if (self._state.get("refresh_stage") and not self._expect and not self.dry_run
+                        and self._state.get("phase") != PHASE_WAIT_BITE and not self._pause_reason()
+                        and not self._state.get("giant_wave_cleanse_inflight")
+                        and not self._shade_hold_active(group_id=self.group_a)):
+                    await self._process_refresh_chain()
+                return
             if self._state.get("giant_wave_cleanse_inflight") and self._state.get("phase") != PHASE_WAIT_BITE:
                 await self._send_rare_effect_cleanse()
                 return
             if self._state.get("phase") != PHASE_WAIT_BITE:
                 await self._retry_pending_queries()
+                engine = getattr(getattr(self, "plugins", None), "engine", None)
+                if (engine and getattr(engine, "snapshots", None) and not self._shade_hold_active(group_id=self.group_a)
+                        and await engine.dispatch_snapshot(uid)):
+                    return
             await self._tick_one()
             if self._tick_errors.pop(uid, None):
                 self._event("run", "账号调度恢复")
@@ -810,7 +857,16 @@ class RuntimeMixin:
             s = self._accounts.get(uid, {})
             lane = self._lanes.get(uid)
             bucket = get_daily_stats().today(uid)
-            result[uid] = dict(receiver=self._router.status(uid), paused=s.get("pause_reason", ""), errors=s.get("fault_streak", 0),
+            token = self._UIN.set(uid)
+            try:
+                rotation = self.rotate_like() and self.rotate_record_every > 0
+                every = self.rotate_record_every if rotation else self.refresh_every_casts
+                count = int(s.get("rotate_harvests_since_record" if rotation else "casts_since_refresh") or 0)
+            finally:
+                self._UIN.reset(token)
+            result[uid] = dict(refresh=dict(unit="丰收" if rotation else "竿", count=count, every=every,
+                                             reason=s.get("refresh_reason"), stage=s.get("refresh_stage")),
+                               receiver=self._router.status(uid), paused=s.get("pause_reason", ""), errors=s.get("fault_streak", 0),
                                queue=len(lane.waiting) if lane else 0,
                                waiting=("104" if s.get("giant_wave_cleanse_inflight") else
                                         self._receipts[uid][0] if uid in self._receipts else
@@ -895,7 +951,7 @@ class RuntimeMixin:
         totals = {key: sum(row[key] or 0 for row in current.values())
                   for key in ("casts", "income", "rare", "pending_admins")}
         totals["measured"] = sum(row["income"] is not None for row in current.values())
-        resources = dict(image_handlers=len(self._processing_images), jobs=len(self._jobs), ocr_tasks=len(ocr._INFLIGHT), ocr_cache=len(ocr._CACHE),
+        resources = dict(ocr_stats=dict(ocr.metrics), joined=sum(int(v.get("queries_joined") or 0) for v in self._accounts.values()), image_handlers=len(self._processing_images), jobs=len(self._jobs), ocr_tasks=len(ocr._INFLIGHT), ocr_cache=len(ocr._CACHE),
                          image_bytes=sum(len(f) for batches in self._rare_cache.values()
                                          for b in batches for f in b["files"]))
         return web.json_response(dict(discard_batch_max=self._get("item_discard_batch_max",20), defaults=DEFAULTS, accounts=current, totals=totals, resources=resources, reports=reports,

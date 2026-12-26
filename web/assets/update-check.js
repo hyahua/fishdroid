@@ -451,9 +451,15 @@
       }
       root.append(total);
       one("summary",diag).textContent="运行诊断 · 后台任务 "+r.jobs+" · OCR 在途 "+r.ocr_tasks+" / 缓存 "+r.ocr_cache+" · 图片 "+(r.image_bytes/1048576).toFixed(1)+" MB";
+      if(r.ocr_stats){
+        const m=r.ocr_stats;
+        one("p",diag).textContent="本次运行 · 推理 "+m.runs+" 次 · 缓存命中 "+m.cache+" · 合并识别 "+m.joined+" · 合并查询 "+r.joined+" · 过期 "+m.expired+" · 累计排队 "+(m.queue_ms/1000).toFixed(1)+"s · 加载 "+(m.load_ms/1000).toFixed(1)+"s · 推理 "+(m.infer_ms/1000).toFixed(1)+"s";
+      }
       for(const [uid,a] of Object.entries(data.accounts)){
         const row=document.createElement("div"), value=document.createElement("span");row.className="li";value.className="v";
         row.textContent=uid;value.textContent="抛竿 "+(a.casts??"—")+" · 收益 "+(a.income??"—")+" · 巨浪 "+(a.wave??"—")+" · 出红通知 "+a.rare+" · 回执 "+(a.reply_ms?a.reply_ms+" ms":"—")+" · 排队 "+a.queue+(a.waiting?" · 等待 "+a.waiting:"")+(a.paused?" · "+a.paused:"");
+        if(a.refresh?.every)value.textContent+=" · "+a.refresh.unit+" "+a.refresh.count+"/"+a.refresh.every+" · 还差 "+Math.max(0,a.refresh.every-a.refresh.count);
+        if(a.refresh?.stage)value.textContent+=" · "+(a.refresh.stage==="bag"?"查背包":"查记录")+" ("+a.refresh.reason+")";
         if(a.retry_seconds)value.textContent+=" · 调度重试 "+a.retry_seconds+" 秒";
         const report=data.reports[uid];
         if(report){

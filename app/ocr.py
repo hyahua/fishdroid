@@ -12,6 +12,7 @@ OCR 封装：懒加载 RapidOCR，跑在独立线程里，避免阻塞事件循�
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import contextvars
 import hashlib
 import os
@@ -32,7 +33,42 @@ _INIT_ERROR: str | None = None
 _OCR_THREADS = 2
 # OCR 同时推理数（低配云服务器设 1）
 _OCR_PARALLEL = 2
-_OCR_SEM = asyncio.Semaphore(_OCR_PARALLEL)
+metrics = dict(cache=0, joined=0, expired=0, runs=0, queue_ms=0, infer_ms=0, load_ms=0)
+_waiters = []
+_busy = 0
+
+
+@asynccontextmanager
+async def _slot():
+    """FIFO within a priority, aging after 15s. A running inference is never interrupted."""
+    global _busy
+    start = time.monotonic()
+    gate = memory_gate.get()
+    future = asyncio.get_running_loop().create_future()
+    entry = (start + 15 * getattr(gate, "priority", 4), future)
+    _waiters.append(entry)
+
+    def wake():
+        global _busy
+        while _waiters and _busy < _OCR_PARALLEL:
+            row = min(_waiters, key=lambda item: item[0])
+            _waiters.remove(row)
+            if not row[1].done():
+                _busy += 1
+                row[1].set_result(None)
+    wake()
+    try:
+        await future
+        metrics["queue_ms"] += round((time.monotonic()-start)*1000)
+        yield
+    finally:
+        if entry in _waiters:
+            _waiters.remove(entry)
+        elif not future.cancelled():
+            _busy -= 1
+        wake()
+
+
 _INFLIGHT: dict[tuple[asyncio.AbstractEventLoop, str], asyncio.Task] = {}
 # 按完整内容缓存。
 _CACHE: OrderedDict[str, tuple[str, list[dict[str, Any]]]] = OrderedDict()
@@ -62,7 +98,17 @@ def commit_free_mb():
 def release_idle():
     """Drop idle model references only. Retain the existing recognition cache."""
     global _ENGINE
-    if _ENGINE is None or _INFLIGHT or not _LAST_USE or time.monotonic() - _LAST_USE < 900:
+    if _ENGINE is None or _INFLIGHT or _busy or not _LAST_USE:
+        return
+    age = time.monotonic()-_LAST_USE
+    if age < 180:
+        return
+    try:
+        from .cloud_guard import available_mb
+        low = 0 < available_mb() < 180
+    except Exception:
+        low = False
+    if not low and age < 1800:
         return
     if _LOCK.acquire(blocking=False):
         try:
@@ -83,15 +129,11 @@ def set_threads(n: int) -> None:
 
 def set_parallel(n: int) -> None:
     """设置同时进行的 OCR 推理数（低配云服务器设 1）。"""
-    global _OCR_PARALLEL, _OCR_SEM
+    global _OCR_PARALLEL
     try:
         _OCR_PARALLEL = max(1, int(n))
     except (TypeError, ValueError):
         _OCR_PARALLEL = 2
-    if _INFLIGHT:
-        # Existing tasks keep their semaphore until the current batch drains.
-        return
-    _OCR_SEM = asyncio.Semaphore(_OCR_PARALLEL)
 
 
 def _ensure_site_packages() -> None:
@@ -174,7 +216,11 @@ async def ensure_available(pip_index: str | None = None, auto_install: bool = Tr
 
 async def _initialize(pip_index, auto_install):
     global _ENSURE_TRIED
-    engine = _ENGINE if _ENGINE is not None else await asyncio.to_thread(_get_engine)
+    cold = _ENGINE is None
+    start = time.monotonic()
+    engine = _ENGINE if not cold else await asyncio.to_thread(_get_engine)
+    if cold:
+        metrics["load_ms"] += round((time.monotonic()-start)*1000)
     if engine is not None:
         return True
     if _ENSURE_TRIED or not auto_install:
@@ -246,6 +292,7 @@ async def recognize(path: str | Path) -> tuple[str, list[dict[str, Any]]]:
     if gate:
         gate.validate()
     if key and key in _CACHE:
+        metrics["cache"] += 1
         _CACHE.move_to_end(key)
         logger.info(f"[fishing_auto] OCR 命中缓存: {Path(p).name}")
         return _CACHE[key]
@@ -264,36 +311,51 @@ async def recognize(path: str | Path) -> tuple[str, list[dict[str, Any]]]:
             if not done.cancelled():
                 done.exception()
             _INFLIGHT.pop(task_key, None)
-            if not _INFLIGHT:
-                set_parallel(_OCR_PARALLEL)
         task.add_done_callback(finished)
+    else:
+        metrics["joined"] += 1
     # 单个等待者被取消时，其他账号仍可取得识别结果。
     result = await asyncio.shield(task)
     if gate:
-        gate.validate()
+        try:
+            gate.validate()
+        except DeferredImage:
+            metrics["expired"] += 1
+            raise
     return result
 
 
 async def _infer(p: str, key: str) -> tuple[str, list[dict[str, Any]]]:
     try:
-        async with _OCR_SEM:
-            gate = memory_gate.get()
+        gate = memory_gate.get()
+        # Do the first memory wait outside the model slot.
+        if gate:
+            await gate()
+        queued = _busy >= _OCR_PARALLEL
+        async with _slot():
             if gate:
+                gate.validate()
                 if key and key in _CACHE:
+                    metrics["cache"] += 1
                     return _CACHE[key]
-                await gate()
+                if queued:
+                    await gate()
                 if _ENGINE is None:
                     if not await _initialize(*gate.options):
                         return "", []
                     await gate()
+            start = time.monotonic()
             result = await asyncio.to_thread(_run, p)
+            metrics["infer_ms"] += round((time.monotonic()-start)*1000)
+            metrics["runs"] += 1
     except DeferredImage:
+        metrics["expired"] += 1
         raise
     except Exception as e:
         logger.error(f"[fishing_auto] OCR 失败: {type(e).__name__}: {e}")
         return "", []
 
-    if key:
+    if key and result[0]:
         _CACHE[key] = result
         while len(_CACHE) > _CACHE_MAX:
             _CACHE.popitem(last=False)
