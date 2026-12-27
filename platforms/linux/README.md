@@ -1,14 +1,36 @@
-# FishAuto 7.1.1 Linux 测试版
+# FishAuto 7.1.2 Linux 测试版
 
-适用于 Ubuntu 22.04 x86_64、systemd 和全新安装。安装程序遇到已有账号 fishauto、服务或安装目录会退出。请勿覆盖正在使用的实例。Linux 使用独立发行包，暂不支持从控制台安装安卓或 Windows 热更。
+适用于 Ubuntu 22.04 x86_64 和 systemd。Linux 继续复用 7.1.1 钓鱼核心与 POSIX 协议，Linux 启动器及控制台升级到 7.1.2。
 
-1. 从 [Linux 发行页](https://github.com/hyahua/fishdroid/releases/tag/linux-v7.1.1) 下载 ZIP 和同名 .sha256 校验文件。执行下面第一组命令。
+## 从 Linux 7.1.1 迁移
+
+首次换守护必须停服，建议先在控制台暂停自动抛竿，等待所有账号收竿、回执和查询完成，备份配置与数据。下载并校验 Linux ZIP，解压后执行下面的命令。仅适用于原版 /opt/fishauto 布局，保留现有 QQ、运行环境、证书和账号目录。服务恢复后检查在线状态，再恢复原策略。QQ 登录过期仍需本人扫码。
+
+~~~sh
+sudo systemctl stop fishauto
+sudo bash upgrade.sh
+~~~
+
+## 7.1.2 及之后
+
+- 控制台使用原有检查更新、确认和收竿等待流程。Linux 从同一 GitHub 仓库读取最近 30 条发行记录里的 linux-v 标签，校验 linux.json、linux.sig、平台、版本和包摘要。只升级本体和网页。启动器、系统环境和 QQ 仍需单独维护。Windows 和安卓继续使用原稳定通道。
+- 新版在 data/linux-releases 独立目录启动，首次就绪才切换。首次启动失败或 90 秒内未就绪会回到上一个程序版本。回退不撤销已发生的游戏操作或配置变化。
+- 守护进程独立保持协议连接，控制台异常退出会重拉。连续 180 秒无心跳会重启控制台。协议进程退出由共享守护退避重试。系统重启或首次迁移仍可能中断会话。
+- 总览底部查看 CPU、可用内存、Swap、OCR 队列和最近 100 次成功咬钩收竿发送的中位数、P95。计时从本体开始发送到执行返回，包含本地排队，不含上游消息延迟和机器人回执。
+- 低内存时限制为单并发，队列等待时仍受最低内存和原有过期检查约束。模型低内存空闲 45 秒后可释放。恢复阈值高于降级阈值，3 GiB 以下保持单并发。
+- 每小时清理超过七天的轮转诊断日志，保留当前日志、收益和献祭记录。监控接口 GET /api/linux/metrics 需要控制台令牌。
+
+## 全新安装
+
+安装程序遇到已有账号 fishauto、服务或安装目录会退出。请勿覆盖正在使用的实例。Linux 使用独立发行包，暂不支持从控制台安装安卓或 Windows 热更。
+
+1. 从 [Linux 发行页](https://github.com/hyahua/fishdroid/releases/tag/linux-v7.1.2) 下载 ZIP 和同名 .sha256 校验文件。执行下面第一组命令。
 2. 请自行从 [QQ 官网](https://im.qq.com/linuxqq/index.shtml) 获取 amd64 版 deb，命名为 linuxqq.deb，放进解压目录。程序需要该包中的 wrapper.node。发行包没有附带 QQ。
 3. 在解压目录执行第二组命令，将示例地址换成浏览器访问的服务器 IPv4。安装会联网获取系统依赖和锁定版本的 Python 包，创建独立服务账号、随机访问令牌和一年有效的自签名证书。默认没有账号，干跑开启。
 
 ```sh
-sha256sum -c FishAuto-7.1.1-Linux-x86_64.zip.sha256
-unzip FishAuto-7.1.1-Linux-x86_64.zip -d fishauto-install
+sha256sum -c FishAuto-7.1.2-Linux-x86_64.zip.sha256
+unzip FishAuto-7.1.2-Linux-x86_64.zip -d fishauto-install
 cd fishauto-install
 ```
 

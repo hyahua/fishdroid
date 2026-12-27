@@ -33,13 +33,11 @@ def main():
   p=root/f'config/{n}.json'
   if not p.exists():
    with p.open('x',encoding='utf8') as f:json.dump(v,f,ensure_ascii=False,indent=2)
- # Android's installation handoff requires its native launcher.
- old=cloud_update.CloudUpdater._update
- async def control(self,install):
-  if install:
-   self.state,self.detail='deferred','Linux 版请使用 Linux 安装包更新。'
-   return
-  return await old(self,False)
- cloud_update.CloudUpdater._update=control
+ if not os.getenv('FISH_GUARD_SOCKET'):
+  os.execv(sys.executable,[sys.executable,'-B',str(root/'launcher.py')])
+ from app import linux_ops
+ linux_ops.connect()
  run.main()
+ if linux_ops.handoff:
+  raise SystemExit(72)
 if __name__=='__main__':main()

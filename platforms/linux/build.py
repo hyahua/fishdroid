@@ -5,6 +5,7 @@ import argparse
 parser=argparse.ArgumentParser()
 parser.add_argument('inputs',type=Path,help='directory containing base.zip, protocol-v2/, hotfix/, qqshim.so, LICENSE, USAGE.md and test-ocr.png')
 parser.add_argument('out',type=Path)
+parser.add_argument('--key-file',type=Path,required=True)
 args=parser.parse_args()
 local=args.inputs.resolve()
 if not __debug__:raise RuntimeError('Run with assertions enabled')
@@ -66,16 +67,31 @@ files['app/linux_access.py']=(base/'linux_access.py').read_bytes()
 for n in ['linux.py','fishauto.service','install.sh','test.py']:
  files[n]=(base/n).read_bytes()
 files['test-ocr.png']=(local/'test-ocr.png').read_bytes()
-with zipfile.ZipFile(args.out/'fishauto-linux-7.1.1.zip','w',zipfile.ZIP_DEFLATED) as z:
+from integrate import integrate
+integrate(files,base,patch)
+sys.path.insert(0,str(repo/'tools'))
+from build_release import signing_key,signature
+key=signing_key(args.key_file)
+core=args.out/'fishauto-linux-core-7.1.2.zip'
+with zipfile.ZipFile(core,'w',zipfile.ZIP_DEFLATED) as z:
+ for k,v in files.items():
+  if k.startswith(('app/','web/')) or k=='linux.py':
+   z.writestr(zipfile.ZipInfo(k,(2026,1,1,0,0,0)),v,compress_type=zipfile.ZIP_DEFLATED)
+spec=dict(environment="ubuntu22-amd64-v1",name=core.name,size=core.stat().st_size,sha256=hashlib.sha256(core.read_bytes()).hexdigest())
+manifest=json.dumps(dict(schema=1,version="7.1.2",assets=dict(linux=spec)),sort_keys=True).encode()
+(args.out/'linux.json').write_bytes(manifest)
+(args.out/'linux.sig').write_bytes(signature(key,manifest))
+verify_signature(manifest,(args.out/'linux.sig').read_bytes())
+with zipfile.ZipFile(args.out/'fishauto-linux-7.1.2.zip','w',zipfile.ZIP_DEFLATED) as z:
  for k,v in files.items():
   if not k.startswith(('app/','web/','anchor-runtime/')) and '/' in k:raise ValueError(k)
   if Path(k).name in ('standalone.json','plugin.json','config.json','state.json') or k.endswith(('.log','.pem','.key','.deb')):raise ValueError(k)
   assert '..' not in Path(k).parts and not k.startswith('/')
   if k.endswith('.py'):compile(v,k,'exec')
   z.writestr(k,v)
-print(len(files),hashlib.sha256((args.out/'fishauto-linux-7.1.1.zip').read_bytes()).hexdigest())
-bundle=args.out/'FishAuto-7.1.1-Linux-x86_64.zip'
-parts=[args.out/'fishauto-linux-7.1.1.zip',base/'python-linux.lock',base/'setup.sh',base/'README.md']
+print(len(files),hashlib.sha256((args.out/'fishauto-linux-7.1.2.zip').read_bytes()).hexdigest())
+bundle=args.out/'FishAuto-7.1.2-Linux-x86_64.zip'
+parts=[args.out/'fishauto-linux-7.1.2.zip',base/'python-linux.lock',base/'setup.sh',base/'upgrade.sh',base/'README.md']
 def checksum(f):
  return hashlib.sha256(f.read_bytes()).hexdigest()+'  '+f.name+'\n'
 with zipfile.ZipFile(bundle,'w',zipfile.ZIP_DEFLATED) as z:
