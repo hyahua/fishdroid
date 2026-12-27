@@ -56,6 +56,54 @@ class Refresh(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await p.cmd_bag())
         self.assertEqual(p._expect,"record")
 
+    async def test_last_reply_still_processing(self):
+        p=self.p
+        p._state.update(refresh_stage="record",refresh_ts=time.time()-140,
+                        refresh_attempts=3,refresh_reason="cast_cycle")
+        await p.cmd_record()
+        self.assertTrue(await p._process_refresh_chain())
+        p._expect=None
+        entered,release=asyncio.Event(),asyncio.Event()
+        async def recognize(path):
+            entered.set()
+            await release.wait()
+            return "当前体力 40/142 业力 312 灵视 1000",[]
+        f=self.root/"last.jpg"
+        f.write_bytes(b"sample")
+        with (patch.object(ocr,"ensure_available",AsyncMock(return_value=True)),
+              patch.object(ocr,"recognize",recognize),patch.object(snapshots,"save_snapshot"),
+              patch("app.daily_stats.get_daily_stats")):
+            task=asyncio.create_task(p._handle_image(SimpleNamespace(url="",file=str(f),path=""),"record",event=t.event("")))
+            await asyncio.wait_for(entered.wait(),2)
+            self.assertTrue(await p._process_refresh_chain())
+            self.assertEqual(p._state["refresh_stage"],"record")
+            release.set()
+            await task
+        self.assertEqual(p._state["refresh_stage"],"bag")
+        await p._process_refresh_chain()
+        self.assertEqual(p._send.await_args.args[1],"背包")
+        self.assertEqual(p._send.await_count,2)
+
+    async def test_mention_and_time_sources(self):
+        from app.components import At
+        p=self.p
+        now=time.time()
+        stamp=now-1
+        p._state.update(record_ask_ts=now-5,accepted_record_ts=(now-60)*1000)
+        def check(*extra):
+            event=t.event("")
+            event.get_messages().extend(extra)
+            return p._record_rejection(event,stamp,now-5,now)
+        self.assertEqual(check(At("227"),At(t.BOT)),"")
+        self.assertEqual(check(At("999999")),"multiple_targets")
+        self.assertEqual(check(At("999999",synthetic=True)),"")
+        self.assertEqual(p._image_seconds(1700000000000),1700000000)
+        p._state["accepted_record_ts"]=now+3600
+        self.assertEqual(check(),"")
+        p._state["accepted_record_ts"]=stamp
+        self.assertEqual(check(),"duplicate")
+        self.assertEqual(p._record_rejection(t.event(""),now+60,now-5,now),"future_time")
+
     async def test_rotate_four(self):
         p=self.p
         p.conf.update(fishing_mode="rotate",rotate_record_every=4,refresh_every_casts=1)

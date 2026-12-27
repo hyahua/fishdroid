@@ -174,10 +174,52 @@ class RecordsMixin:
             used = counts[i] if counts and counts[0] == stamp else old
             state[key] = max(0, old - used)
 
+    @staticmethod
+    def _image_seconds(value):
+        # Protocols and imported snapshots may use milliseconds or microseconds.
+        stamp = float(value or 0)
+        for _ in range(3):
+            if stamp < 10**11:
+                break
+            stamp /= 1000
+        return stamp
+
+    def _record_rejection(self, event, stamp, requested, received):
+        uid = str(self._current_uin())
+        if event is not None:
+            from .components import At
+            mentions = set(self._all_mentioned(event))
+            local = set(self._all_uins())
+            direct = {str(c.qq).strip() for c in event.get_messages()
+                      if isinstance(c, At) and not getattr(c, "synthetic", False)}
+            # A CQ/markdown representation can duplicate a real mention or
+            # include the bot and short placeholders. Keep other players distinct.
+            if mentions and uid not in mentions:
+                return "wrong_owner"
+            if (mentions & local) - {uid}:
+                return "multiple_accounts"
+            if uid in direct:
+                others = direct - {uid, str(self.game_bot), "all", ""}
+                if any(not x.isdigit() or len(x) >= 5 for x in others):
+                    return "multiple_targets"
+            elif mentions - {uid}:
+                return "ambiguous_target"
+        if requested != float(self._state.get("record_ask_ts") or 0):
+            return "superseded"
+        if stamp > received + 5:
+            return "future_time"
+        if requested and stamp + 1 < requested:
+            return "before_request"
+        previous = self._image_seconds(self._state.get("accepted_record_ts"))
+        if previous <= received + 5 and stamp <= previous:
+            return "duplicate"
+        return ""
+
     async def _handle_image(self, comp: Image, expect: str | None = None,
                             event=None) -> None:
         started_image = time.monotonic()
-        snapshot_ts = self._rare_time(event) or time.time()
+        received = time.time()
+        snapshot_ts = self._image_seconds(self._rare_time(event)) or received
         record_request_ts = float(self._state.get("record_ask_ts") or 0)
         candidates = [comp.url, comp.file, comp.path]
         img_path = ""
@@ -298,7 +340,7 @@ class RecordsMixin:
             elif bool(self._get("debug_save_bag", False)):
                 self._record_ocr(img_path, text, items)
             # 旧图 OCR 可能晚于新背包或 104 回执完成，不能把已扣库存覆盖回去。
-            bag_ts = self._rare_time(event) if event else 0
+            bag_ts = self._image_seconds(self._rare_time(event)) if event else 0
             # 消息时间精度为秒。同秒的背包无法证明拍摄于用药后。
             if bag_ts and bag_ts + 1 < float(self._state.get("bag_asked_ts") or 0):
                 self._log_event("[背包] 忽略请求前的旧图")
@@ -484,22 +526,12 @@ class RecordsMixin:
             self._abort_refresh_chain("记录解析失败", self._state)
             return
 
-        # 多账号串号防御：先看这条记录是否 @ 了本账号之外的自有账号
-        my_uin = str(self._UIN.get() or "")
-        mentioned = self._all_mentioned(event)
-        others = [u for u in mentioned
-                  if u != my_uin and u in set(self._all_uins())]
-        if others and my_uin not in mentioned:
-            self._log_event(
-                f"[记录] 消息 @ 了其他自有账号 {others}（疑似串号），丢弃不入库"
-            )
-            self._abort_refresh_chain("记录 @ 其他自有账号", self._state)
-            return
-
-        if (mentioned and my_uin and set(mentioned) != {my_uin}
-                or record_request_ts and snapshot_ts + 1 < record_request_ts
-                or snapshot_ts <= float(self._state.get("accepted_record_ts") or 0)):
-            self._log_event("[记录] 旧图或归属不唯一，忽略", evt="record.stale")
+        reason = self._record_rejection(event, snapshot_ts, record_request_ts, received)
+        if reason:
+            self._log_event("[记录] 忽略未通过校验的回执", evt="record.stale",
+                            reason=reason, mentions=len(self._all_mentioned(event)),
+                            image_age=round(received-snapshot_ts, 2),
+                            request_age=round(received-record_request_ts, 2) if record_request_ts else None)
             return
 
         # 记录页是体力上限的权威来源：上限会随羔羊 -60%、水囊 +30 等大幅变化。

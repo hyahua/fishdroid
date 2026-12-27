@@ -54,7 +54,8 @@ class CastingMixin:
         now = time.time()
         uid = self._current_uin()
         jobs = self.__dict__.setdefault("_snapshot_jobs", {})
-        if uid in jobs or uid in getattr(self, "_processing_images", ()):
+        if (uid in jobs or uid in getattr(self, "_processing_images", ())
+                or uid in getattr(self, "_reading_snapshots", ())):
             return False
         if self._expect in ("record", "bag", "auto"):
             active = "bag_asked_ts" if self._expect == "bag" else "record_ask_ts"

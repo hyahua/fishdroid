@@ -581,6 +581,31 @@ class RuntimeMixin:
         return super()._get(key, default)
 
     async def _handle_image(self, comp, expect=None, event=None):
+        # MessagesMixin clears expect before it hands us the image. Hold the
+        # refresh stage until the download and OCR finish on desktop too.
+        uid = self._current_uin()
+        active = self.__dict__.setdefault("_reading_snapshots", set())
+        if uid in active:
+            return
+        active.add(uid)
+        try:
+            return await self._read_snapshot(comp, expect, event)
+        finally:
+            active.discard(uid)
+
+    async def _process_refresh_chain(self):
+        state = self._state
+        stage = state.get("refresh_stage")
+        if stage and time.time() - float(state.get("refresh_ts") or 0) <= 600:
+            if self._current_uin() in getattr(self, "_reading_snapshots", ()):
+                return True
+            if self._expect == stage and int(state.get("refresh_attempts") or 0) >= 3:
+                field = "record_ask_ts" if stage == "record" else "bag_asked_ts"
+                if time.time() - float(state.get(field) or 0) < 300:
+                    return True
+        return await super()._process_refresh_chain()
+
+    async def _read_snapshot(self, comp, expect, event):
         # The platform adapter has already saved the file when it enters the OCR gate.
         from . import ocr
         release = RELEASE.get()
