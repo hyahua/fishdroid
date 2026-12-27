@@ -162,7 +162,7 @@ class LoopMixin:
             task is not None
             and not task.done()
             and not task.cancelled()
-            and not task.cancelling()
+            and not getattr(task, "cancelling", lambda: False)()
         )
         if alive:
             return
