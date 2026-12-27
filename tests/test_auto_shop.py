@@ -97,6 +97,11 @@ class ShopFlow(unittest.IsolatedAsyncioTestCase):
     setUp = t.RuntimeTest.setUp
 
     async def asyncSetUp(self):
+        if self._testMethodName == "test_recheck":
+            # Its 75-second replay must remain within one game day, even near midnight.
+            clock = patch.object(time, "time", return_value=1767240000.0)
+            clock.start()
+            self.addCleanup(clock.stop)
         window=patch.object(a,"midnight_window",return_value=True)
         window.start()
         self.addCleanup(window.stop)

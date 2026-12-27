@@ -33,7 +33,7 @@ _INIT_ERROR: str | None = None
 _OCR_THREADS = 2
 # OCR 同时推理数（低配云服务器设 1）
 _OCR_PARALLEL = 2
-metrics = dict(cache=0, joined=0, expired=0, runs=0, queue_ms=0, infer_ms=0, load_ms=0)
+metrics = dict(crop_hits=0, prewarmed=0, cache=0, joined=0, expired=0, runs=0, queue_ms=0, infer_ms=0, load_ms=0)
 _waiters = []
 _busy = 0
 
@@ -154,6 +154,97 @@ def _ensure_site_packages() -> None:
             return
 
 
+class _TextCache:
+    """Reuse exact crops without changing RapidOCR's batch padding."""
+    def __init__(self, recognizer):
+        self.rec = recognizer
+        self.rows = OrderedDict()
+        self.lock = threading.Lock()
+
+    def __getattr__(self, name):
+        return getattr(self.rec, name)
+
+    def __call__(self, images, return_word_box=False):
+        if return_word_box or not isinstance(images, list) or not images:
+            return self.rec(images, return_word_box)
+        try:
+            import numpy as np
+            batch = self.rec.rec_batch_num
+            _, height, width = self.rec.rec_image_shape[:3]
+            ratios = [im.shape[1]/im.shape[0] for im in images]
+            order = np.argsort(ratios)
+            keys = [(im.shape, im.dtype.str, hashlib.blake2b(im.tobytes(), digest_size=16).digest())
+                    for im in images]
+        except (AttributeError, ValueError, TypeError, IndexError, ZeroDivisionError):
+            return self.rec(images, False)
+        result = [None]*len(images)
+        elapsed = 0.0
+        hits = 0
+        for pos in range(0, len(images), batch):
+            ids = order[pos:pos+batch]
+            ratio = max(width/height, ratios[ids[-1]])
+            with self.lock:
+                for i in ids:
+                    key = (keys[i], ratio)
+                    if key in self.rows:
+                        result[i] = self.rows[key]
+                        self.rows.move_to_end(key)
+            todo = [i for i in ids if result[i] is None]
+            # Never drop the widest crop if it determines padding of a miss.
+            if todo and max(width/height, ratios[todo[-1]]) != ratio:
+                todo = list(ids)
+            hits += len(ids)-len(todo)
+            if todo:
+                rows, cost = self.rec([images[i] for i in todo], False)
+                if len(rows) != len(todo):
+                    return self.rec(images, False)
+                elapsed += cost
+                with self.lock:
+                    for i, row in zip(todo, rows):
+                        result[i] = row
+                        if isinstance(row, tuple) and len(row)==2 and row[0] and row[1]>=0.90:
+                            self.rows[(keys[i], ratio)] = row
+                    while len(self.rows)>512:
+                        self.rows.popitem(last=False)
+        metrics["crop_hits"] += hits
+        logger.info(f"[OCR] crop_hits={hits}/{len(images)} rec_ms={round(elapsed*1000)}")
+        return result, elapsed
+
+
+_WARM = None
+
+
+def prewarm():
+    """Only overlap local model loading with a pending cloud image response."""
+    global _WARM
+    if (_ENGINE is not None or _busy or _INFLIGHT or _INIT_ERROR or
+            (_WARM is not None and not _WARM.done())):
+        return
+
+    async def warm():
+        global _LAST_USE
+        try:
+            from .cloud_guard import available_mb
+            commit = commit_free_mb()
+            if not 320 <= available_mb() < 999999 or (commit is not None and commit < 512):
+                return
+            if _ENGINE is not None or _busy or _INFLIGHT:
+                return
+            token = memory_gate.set(True)
+            try:
+                start = time.monotonic()
+                if await asyncio.to_thread(_get_engine) is not None:
+                    _LAST_USE = time.monotonic()
+                    metrics["prewarmed"] += 1
+                    logger.info(f"[OCR] warm_ms={round((_LAST_USE-start)*1000)}")
+            finally:
+                memory_gate.reset(token)
+        except Exception as exc:
+            logger.debug(f"[OCR] prewarm skipped: {type(exc).__name__}")
+
+    _WARM = asyncio.create_task(warm())
+
+
 def _get_engine():
     global _ENGINE, _INIT_ERROR
     if _ENGINE is not None:
@@ -172,9 +263,12 @@ def _get_engine():
                 options["intra_op_num_threads"] = _OCR_THREADS
                 options["inter_op_num_threads"] = 1
             try:
-                _ENGINE = RapidOCR(**options)
+                engine = RapidOCR(**options)
             except TypeError:
-                _ENGINE = RapidOCR()
+                engine = RapidOCR()
+            if type(getattr(engine, "text_rec", None)).__module__.startswith("rapidocr_onnxruntime."):
+                engine.text_rec = _TextCache(engine.text_rec)
+            _ENGINE = engine
             logger.info(
                 f"[fishing_auto] RapidOCR 已加载"
                 f"（use_cls=False, threads={_OCR_THREADS or 'default'}）"
@@ -331,8 +425,11 @@ async def _infer(p: str, key: str) -> tuple[str, list[dict[str, Any]]]:
         # Do the first memory wait outside the model slot.
         if gate:
             await gate()
+        waiting = time.monotonic()
         queued = _busy >= _OCR_PARALLEL
         async with _slot():
+            queue_ms = round((time.monotonic()-waiting)*1000)
+            model_ms = 0
             if gate:
                 gate.validate()
                 if key and key in _CACHE:
@@ -341,12 +438,16 @@ async def _infer(p: str, key: str) -> tuple[str, list[dict[str, Any]]]:
                 if queued:
                     await gate()
                 if _ENGINE is None:
+                    loading = time.monotonic()
                     if not await _initialize(*gate.options):
                         return "", []
+                    model_ms = round((time.monotonic()-loading)*1000)
                     await gate()
             start = time.monotonic()
             result = await asyncio.to_thread(_run, p)
-            metrics["infer_ms"] += round((time.monotonic()-start)*1000)
+            infer_ms = round((time.monotonic()-start)*1000)
+            metrics["infer_ms"] += infer_ms
+            logger.info(f"[OCR] queue_ms={queue_ms} model_ms={model_ms} infer_ms={infer_ms}")
             metrics["runs"] += 1
     except DeferredImage:
         metrics["expired"] += 1

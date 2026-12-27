@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import time
 from typing import Any
 
@@ -190,12 +191,15 @@ class SenderMixin:
             if lock is None:
                 lock = asyncio.Lock()
                 self._global_send_lock = lock
-            async with lock:
+            # The per-account lane and min_interval still apply. Never queue a bite
+            # behind a different account sleeping inside the normal pacing lock.
+            urgent = reason == "reel.auto.bite"
+            async with (nullcontext() if urgent else lock):
                 try:
                     interval = max(0.0, float(self._get("global_send_interval", 0) or 0))
                 except (TypeError, ValueError):
                     interval = 0.0
-                if interval:
+                if interval and not urgent:
                     gap_all = time.time() - float(getattr(self, "_global_last_send_ts", 0) or 0)
                     if gap_all < interval:
                         await asyncio.sleep(interval - gap_all)
@@ -213,7 +217,8 @@ class SenderMixin:
                     self._state["giant_wave_cleanse_sent_ts"] = time.time()
                     self._save_state(force=True)
                 ok = await self._send_chain(group_id, chain)
-                self._global_last_send_ts = time.time()
+                if not urgent:
+                    self._global_last_send_ts = time.time()
             self._state["last_send_ts"] = time.time()
             if ok:
                 self._log_event(

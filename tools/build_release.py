@@ -234,6 +234,17 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         if pc["app/main.py"].count(marker) != 1:
             raise ValueError(f"Unexpected import for {basename}")
         pc["app/main.py"] = pc["app/main.py"].replace(marker, f"from .{versioned} import".encode())
+    # Keep the installed platform transport and reply ABI; ship only command policy.
+    source = pc["app/sender.py"].decode()
+    name = "send_policy_" + version.replace(".", "_")
+    target = "app/" + name + ".py"
+    pc[target] = (source[:source.index("class SenderMixin:")] +
+                  "from .sender import SenderMixin as Transport\nclass SenderMixin(Transport):\n" +
+                  source[source.index("    async def _send("):source.index("    async def _reply(")]).encode()
+    compile(pc[target],target,"exec")
+    shared.add(target)
+    pc["app/main.py"] = pc["app/main.py"].replace(b"from .sender import SenderMixin",
+        f"from .{name} import SenderMixin".encode())
     android = {"fish-new/" + n: pc[n] for n in sorted(shared)}
     suffix = version.replace(".", "_")
     qr = ROOT / "platforms/windows/qr_compat.py"

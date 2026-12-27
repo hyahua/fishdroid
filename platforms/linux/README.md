@@ -1,6 +1,6 @@
-# FishAuto 7.1.2 Linux 测试版
+# FishAuto 7.1.3 Linux 测试版
 
-适用于 Ubuntu 22.04 x86_64 和 systemd。Linux 继续复用 7.1.1 钓鱼核心与 POSIX 协议，Linux 启动器及控制台升级到 7.1.2。
+适用于 Ubuntu 22.04 x86_64 和 systemd。Linux 继续复用 7.1.3 钓鱼核心与 POSIX 协议，7.1.3 仅更新本体和网页，沿用 7.1.2 启动器。全新安装和首次迁移请先使用下方 7.1.2 安装包，再到控制台检查更新。
 
 ## 从 Linux 7.1.1 迁移
 

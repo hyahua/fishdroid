@@ -3,7 +3,7 @@ def integrate(files, base, patch):
     files['launcher.py']=(base/'launcher.py').read_bytes()
     files['app/linux_ops.py']=(base/'linux_ops.py').read_bytes()
     files['app/cloud_guard.py']=b'from .linux_ops import available_mb\n'
-    patch('app/main.py','VERSION = "7.1.1"','VERSION = "7.1.2"')
+    assert b'VERSION = "7.1.3"' in files["app/main.py"]
     patch('app/run.py','    await plugin.on_loaded()', '''    await plugin.on_loaded()
     from app import linux_ops
     if os.getenv("FISH_GUARD_SOCKET") and not getattr(plugin, "_web_runner", None):
@@ -21,7 +21,7 @@ def integrate(files, base, patch):
                 res = await asyncio.to_thread(anchor.start, uin)''')
     patch('app/ocr.py','if age < 180:', 'if age < 45:')
     patch('app/ocr.py','0 < available_mb() < 180','0 < available_mb() < 210')
-    patch('app/runtime_7_1_1.py','    async def _send(self, group_id, text, with_at, label=None, reason=""):','''    async def _send(self, group_id, text, with_at, label=None, reason=""):
+    patch('app/runtime_7_1_3.py','    async def _send(self, group_id, text, with_at, label=None, reason=""):','''    async def _send(self, group_id, text, with_at, label=None, reason=""):
         from .linux_ops import timed
         op = self._linux_send(group_id,text,with_at,label,reason)
         return await timed(op) if reason=="reel.auto.bite" else await op
@@ -61,4 +61,4 @@ def integrate(files, base, patch):
     patch(n,'tag.startswith("v")','tag.startswith("linux-v")')
     patch(n,'version_tuple(tag[1:])','version_tuple(tag[7:])')
     files['web/assets/update-check.js']+=b'\n;'+(base/'monitor.js').read_bytes()
-    patch('test.py',"Main.VERSION=='7.1.1'","Main.VERSION=='7.1.2'")
+    patch('test.py',"Main.VERSION=='7.1.1'","Main.VERSION=='7.1.3'")

@@ -1,6 +1,8 @@
 # FishMeow 与 FishDroid
 
-[Linux 7.1.2 安装与升级指南](platforms/linux/README.md) · Ubuntu 22.04 x86_64 独立测试版
+[7.1.3 更新说明](docs/更新日志-7.1.3.md) · 多账号咬钩收竿、OCR 缓存与空竿诊断。
+
+[Linux 7.1.3 安装与升级指南](platforms/linux/README.md) · Ubuntu 22.04 x86_64 独立测试版
 
 [7.0.4 更新说明](docs/更新日志-7.0.4.md) · 限定自动商店购买时机，满包后等待正常背包刷新。
 

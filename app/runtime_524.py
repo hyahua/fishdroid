@@ -21,6 +21,7 @@ from .receiver_527 import Receiver, INCOMING
 DEFAULTS = dict(start="", end="", pause=0, resume=0, income=0, failures=0,
                 notify=False, report="", items={})
 LIMITS = dict(wave=20, energy=99999, reserve=99999, daily=99999, cooldown=86400, age=1440)
+RECEIVED = contextvars.ContextVar("received_clock", default=None)
 TICKET = contextvars.ContextVar("outbound", default=None)
 RELEASE = contextvars.ContextVar("receipt_release", default=None)
 
@@ -391,7 +392,10 @@ class RuntimeMixin:
         started = time.monotonic()
         cycle = self._state.get("cycle", 0)
         expiry = started + (max(10, self.min_interval+5), 20, 30, 15, 45)[priority]
+        entered = None
         async def send():
+            nonlocal entered
+            entered = time.monotonic()
             if priority in (0,3) and cycle != self._state.get("cycle", 0):
                 self._event("debug", "旧轮次排队指令已取消", cycle=cycle)
                 return False
@@ -402,7 +406,29 @@ class RuntimeMixin:
             finally:
                 TICKET.reset(token)
                 self._local_block.reset(block)
+        urgent = reason == "reel.auto.bite"
+        if urgent:
+            self._state["bite_outcome"] = "queue"
         ok = await self._lanes.setdefault(uid, Lane()).run(getattr(self,"_flow_priority",lambda x:x)(priority), expiry-time.monotonic(), send)
+        if urgent:
+            now = time.monotonic()
+            clock = RECEIVED.get()
+            stamp = self._rare_time(INCOMING.get())
+            fields = dict(queue_ms=round(((entered or now)-started)*1000), send_ms=round((now-started)*1000), cycle=cycle)
+            if clock:
+                fields["local_ms"] = round((now-clock[1])*1000)
+                if stamp and 0 <= clock[0]-stamp <= 600:
+                    fields["source_age_ms"] = round((clock[0]-stamp)*1000)
+                    fields["total_est_ms"] = fields["source_age_ms"]+fields["local_ms"]
+            outcome = "sent" if ok else self._state.get("bite_outcome","queue")
+            if outcome == "queue":
+                outcome = "blocked" if entered else "queue_timeout"
+            if cycle == self._state.get("cycle",0):
+                self._state["bite_trace"] = dict(fields, outcome=outcome)
+            self._log_event("[收竿] 咬钩发送计时",evt="reel.timing",outcome=outcome,**fields)
+        elif ok and text in ("钓鱼记录","背包") and self._get("cloud_mode",False):
+            from . import ocr
+            ocr.prewarm()
         if not ok and time.monotonic() >= expiry:
             self._event("error", "发送队列超时", priority=priority, cycle=cycle)
         return ok
@@ -726,11 +752,13 @@ class RuntimeMixin:
             self._UIN.reset(token)
 
     async def _dispatch_received(self, event):
+        clock = RECEIVED.set((time.time(), time.monotonic()))
         mark = INCOMING.set(event)
         try:
             return await self._process_received(event)
         finally:
             INCOMING.reset(mark)
+            RECEIVED.reset(clock)
 
     async def _process_received(self, event):
         # Release serial adapters while processing images or waiting for game receipts.
@@ -845,6 +873,28 @@ class RuntimeMixin:
             self._UIN.reset(token)
 
     def _log_event(self, text, evt=None, **fields):
+        if evt=="send.ok" and str(fields.get("content","")).startswith("抛竿"):
+            self._state.pop("bite_trace",None)
+            self._state.pop("bite_outcome",None)
+        if evt in ("send.block","send.fail","send.dry") and fields.get("caller")=="reel.auto.bite":
+            self._state["bite_outcome"]="blocked" if evt!="send.fail" or self._local_block.get() else "send_failed"
+        if isinstance(text,str) and text.startswith("[空竿]") and not evt:
+            trace=self._state.get("bite_trace") or {}
+            event=INCOMING.get()
+            content=str(getattr(getattr(event,"message_obj",None),"raw_message","") or "")
+            evt="reel.miss"
+            signal = trace.get("outcome","not_observed")
+            if signal == "sent":
+                if trace.get("source_age_ms",0) >= 2000:
+                    signal = "late_event"
+                elif trace.get("queue_ms",0) >= 500:
+                    signal = "queued"
+                elif trace.get("send_ms",0) >= 500:
+                    signal = "slow_send"
+            fields.update(signal=signal, queue_ms=trace.get("queue_ms"),send_ms=trace.get("send_ms"),
+                          local_ms=trace.get("local_ms"),source_age_ms=trace.get("source_age_ms"),
+                          cycle=self._state.get("cycle",0),
+                          game_hint="脱钩" if "脱钩" in content else "空竿" if "空竿" in content else "未明确")
         if evt == "send.fail" and self._local_block.get():
             self._event("debug", "本地校验取消发送")
             return super()._log_event("[拦截] 指令失效，未交给协议端", "send.block",
@@ -856,7 +906,7 @@ class RuntimeMixin:
         elif evt == "rare.sent":
             self._event("run", "管理员私聊发送成功", images=fields.get("images", 0))
         elif evt == "send.ok":
-            if str(fields.get("caller","")).startswith("cast."):
+            if str(fields.get("content","")).startswith("抛竿"):
                 self._state["cycle"] = self._state.get("cycle",0)+1
             self._event("run", "指令已发出", cycle=self._state.get("cycle",0), action=str(fields.get("caller", "")).split(".")[0]
                         if str(fields.get("caller", "")).split(".")[0] in
