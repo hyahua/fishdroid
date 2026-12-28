@@ -700,6 +700,15 @@ class RuntimeMixin:
                 await asyncio.sleep(3)
 
         gate.priority = 1 if state.get("refresh_reason") in ("shortage","starhole_items","stamina_item") else 2 if expect == "bag" else 3
+        gate.timing = {}
+        host = getattr(self, "plugins", None)
+        # Only scheduled image requests can use the compact field selection.
+        if (self._get("ocr_record_compact", True) and expect == "record"
+                and state.get("refresh_stage") == expect
+                and state.get("refresh_reason") in ("shortage","starhole_items","items","stamina_item",
+                                                    "cast_cycle","rotate_cycle","harvest","bait")
+                and not (host and ("on_ocr" in host.subs or getattr(host,"scan_window",False)))):
+            gate.snapshot = expect
         gate.validate = validate
         gate.started = False
         gate.owner = asyncio.current_task()
@@ -786,7 +795,8 @@ class RuntimeMixin:
         plugins = getattr(self, "plugins", None)
         if plugins and (getattr(plugins,"needs_messages",False) or plugins.subs.keys() & {"on_message","on_catch","on_event","on_trigger","on_receipt"}):
             self._plugin_message(uid, event)
-        if "双生" in (event.message_str or "") and getattr(plugins, "legacy", None):
+        # 归元和忘机的原生规则与旧插件共用回执，按被 @ 账号的接管权限分发。
+        if "双生" in (event.message_str or "") and getattr(plugins, "item_sources", None):
             targets = self._all_mentioned(event)
             if len(targets) == 1 and targets[0] in self._all_uins():
                 token = self._UIN.set(targets[0])

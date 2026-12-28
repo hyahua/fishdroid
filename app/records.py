@@ -275,7 +275,9 @@ class RecordsMixin:
         text, boxes = await ocr.recognize(img_path)
         self._log_event("[识别] 图片耗时", evt="ocr.timing", kind=expect or "auto",
                         download_ms=round((downloaded-started_image)*1000),
-                        process_ms=round((time.monotonic()-downloaded)*1000))
+                        process_ms=round((time.monotonic()-downloaded)*1000),
+                        cause=str(self._state.get("refresh_reason") or "other")[:32],
+                        **getattr(ocr.memory_gate.get(), "timing", {}))
         if not text:
             self._log_event(f"[图片] OCR 无结果（{ocr.last_error() or '空文本'}）")
             return

@@ -883,7 +883,11 @@ class LoopMixin:
         self._state["last_cast_kind"] = action or mode
         # 发送失败、插件延期或游戏在发送途中回报体力不足时，不得提前进入连续状态。
         shortage_before = self._state.get("last_shortage_ts")
+        rejection_before = self._state.get("last_twin_reject_ts")
         cast_ok = await self.cmd_cast(reason="auto.cast", action=action)
+        # 补发时拒绝可能先于发送结果到达。即使追加任务已经结束，也不能再进入等咬钩。
+        if self._state.get("last_twin_reject_ts") != rejection_before:
+            return
         if self.effective_mode() == "invert" and self._state.get("last_shortage_ts") != shortage_before:
             return
         if cast_ok and self._item_hook("twin_wait"):

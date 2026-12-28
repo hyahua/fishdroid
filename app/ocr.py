@@ -336,28 +336,108 @@ async def _initialize(pip_index, auto_install):
     return await asyncio.to_thread(_get_engine) is not None
 
 
+def _selection(kind, rects, width, height):
+    """Keep every field used by the record parser, including rate and coins."""
+    if kind == "record" and width == 840 and 1400 <= height <= 3000:
+        # A header with balance/stamina above the fishing pole panel, and four stats.
+        top = [y for x,x1,y,h in rects if 645<x<706 and 765<x1<=808 and 490<y<528
+               and any(205<l<240 and 300<r<440 and abs(c-y)<12 for l,r,c,_ in rects)]
+        end = [y for x,x1,y,h in rects if 36<x<72 and 95<x1<166 and height-392<y<height-335
+               and any(400<l<450 and 470<r<545 and abs(c-y)<15 for l,r,c,_ in rects)]
+        if len(top)==1 and len(end)==1 and end[0]-top[0]>600:
+            return [i for i,(_,_,y,_) in enumerate(rects)
+                    if top[0]+64<y<end[0]-265 or y>end[0]+90]
+    return []
+
+
+def _fields_ok(kind, rows):
+    from . import parser
+    text = " ".join(r["text"] for r in rows)
+    if kind == "record":
+        data = parser.parse_record(text)
+        return (all(data[k] is not None for k in ("stamina","stamina_max","karma","spirit","coins","level","casts","empty_casts"))
+                and 10 <= data["stamina_max"] <= 999 and data["stamina"] <= data["stamina_max"]
+                and data["empty_casts"] <= data["casts"])
+    return False
+
+
+def _boxes(result):
+    rows = []
+    for box, text, _ in result or ():
+        xs, ys = zip(*box)
+        rows.append(dict(x0=float(min(xs)),y0=float(min(ys)),x1=float(max(xs)),y1=float(max(ys)),text=str(text)))
+    return " ".join(r["text"] for r in rows), rows
+
+
+def _scan(engine, path, kind, info):
+    # Per-call shallow copy: never mutate the shared detector or recognizer.
+    from copy import copy
+    reader = copy(engine)
+    skipped = []
+    all_crops = []
+    def crop(img, polys):
+        crops = engine.get_crop_img_list(img, polys)
+        all_crops.extend(crops)
+        geometry = [(min(b[:,0]),max(b[:,0]),(min(b[:,1])+max(b[:,1]))/2,
+                     max(b[:,1])-min(b[:,1])) for b in polys]
+        skipped.extend(_selection(kind, geometry, img.shape[1], img.shape[0]))
+        return crops
+
+    def recognize(images, word=False):
+        if not skipped or word or len(images)!=len(all_crops):
+            skipped.clear()
+            return engine.text_rec(images, word)
+        keep = [i for i in range(len(images)) if i not in skipped]
+        results,cost = engine.text_rec([images[i] for i in keep], False)
+        if len(results)!=len(keep):
+            skipped.clear()
+            return engine.text_rec(images, word)
+        packed=[("",0.)]*len(images)
+        for i,row in zip(keep,results):
+            packed[i]=row
+        return packed,cost
+
+    reader.get_crop_img_list=crop
+    reader.text_rec=recognize
+    def finish(polys, cls, rows, det_s, cls_s, rec_s):
+        raw, times = engine.get_final_res(polys, cls, rows, det_s, cls_s, rec_s)
+        if skipped and not _fields_ok(kind, _boxes(raw)[1]):
+            # Same detected text positions and crops. Only fill the deferred boxes.
+            extra, cost = engine.text_rec([all_crops[i] for i in skipped], False)
+            if len(extra) != len(skipped):
+                raise ValueError("incomplete OCR fallback")
+            for i, row in zip(skipped, extra):
+                rows[i] = row
+            info["fallback"]=1
+            return engine.get_final_res(polys, cls, rows, det_s, cls_s, rec_s+cost)
+        return raw, times
+
+    reader.get_final_res=finish
+    raw,times=reader(path)
+    info.update(total=len(all_crops),omit=0 if info.get("fallback") else len(skipped),
+                det_ms=round(1000*times[0]) if times else 0,
+                rec_ms=round(1000*times[-1]) if times else 0)
+    return _boxes(raw)
+
+
 def _run(path: str) -> tuple[str, list[dict[str, Any]]]:
     engine = _get_engine()
     if engine is None:
         return "", []
-    result, _elapse = engine(path)
-    texts: list[str] = []
-    boxes: list[dict[str, Any]] = []
-    for item in result or []:
-        box, text, _score = item
-        xs = [p[0] for p in box]
-        ys = [p[1] for p in box]
-        texts.append(str(text))
-        boxes.append(
-            {
-                "x0": float(min(xs)),
-                "y0": float(min(ys)),
-                "x1": float(max(xs)),
-                "y1": float(max(ys)),
-                "text": str(text),
-            }
-        )
-    return " ".join(texts), boxes
+    gate = memory_gate.get()
+    kind = getattr(gate, "snapshot", None)
+    info = getattr(gate, "timing", {})
+    if (kind == "record" and not getattr(engine,"use_cls",True)
+            and getattr(engine.text_rec,"rec_batch_num",0)==1):
+        try:
+            return _scan(engine,path,kind,info)
+        except Exception as exc:
+            logger.warning(f"[OCR] 局部识别不可用，恢复全图 {type(exc).__name__}")
+            info.update(fallback=1,omit=0)
+    raw,times=engine(path)
+    if times:
+        info.update(det_ms=round(times[0]*1000),rec_ms=round(times[-1]*1000))
+    return _boxes(raw)
 
 
 def _file_key(path: str) -> str:
@@ -383,6 +463,9 @@ async def recognize(path: str | Path) -> tuple[str, list[dict[str, Any]]]:
         gate.options = getattr(gate, "options", (None, False))
         gate.started = True
     key = await asyncio.to_thread(_file_key, p)
+    if key and getattr(gate, "snapshot", None):
+        # A partial read is never a full-text result for other consumers.
+        key = gate.snapshot + ":" + key
     if gate:
         gate.validate()
     if key and key in _CACHE:
@@ -446,6 +529,10 @@ async def _infer(p: str, key: str) -> tuple[str, list[dict[str, Any]]]:
             start = time.monotonic()
             result = await asyncio.to_thread(_run, p)
             infer_ms = round((time.monotonic()-start)*1000)
+            if hasattr(gate, "timing"):
+                gate.timing.update(queue_ms=queue_ms, model_ms=model_ms, infer_ms=infer_ms)
+                metrics["omitted_boxes"] = metrics.get("omitted_boxes",0) + gate.timing.get("omit",0)
+                metrics["full_fallbacks"] = metrics.get("full_fallbacks",0) + gate.timing.get("fallback",0)
             metrics["infer_ms"] += infer_ms
             logger.info(f"[OCR] queue_ms={queue_ms} model_ms={model_ms} infer_ms={infer_ms}")
             metrics["runs"] += 1

@@ -2221,6 +2221,13 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     job = asyncio.create_task(self.prepare())
                     self.jobs.add(job)
                     job.add_done_callback(self.jobs.discard)
+            # Start a fresh isolated worker outside the next decision's deadline.
+            # A failed call is never replayed. Preserve the five-failure cutoff.
+            if (event == "before_item_plan" and not received and m["api_version"] >= 3
+                    and self.started and stats["streak"] < 4 and self.subs):
+                job = asyncio.create_task(self.prepare())
+                self.jobs.add(job)
+                job.add_done_callback(self.jobs.discard)
             stats["errors"] += 1
             stats["streak"] += 1
             self.note(name, event+" "+(str(e)[:60] if type(e) is ValueError else type(e).__name__))
@@ -2250,7 +2257,11 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         if event not in self.subs:
             return {}
         decision = event in DECISIONS or event in ("before_bait_plan","on_decide")
-        end = time.monotonic() + (.15 if event=="on_decide" and (payload or {}).get("feature") in ("bite","reel") else .2 if decision else 2)
+        # A bag decision follows OCR and can fault in a swapped-out worker.
+        # Keep the original bite/reel limits and do not retry a plugin invocation.
+        planning = event == "before_item_plan"
+        limit = .85 if planning else .2 if decision else .6
+        end = time.monotonic() + (.15 if event=="on_decide" and (payload or {}).get("feature") in ("bite","reel") else limit if decision else 2)
         generation = self.generation
         data = dict(payload or {})
         result = {}
@@ -2283,7 +2294,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     break
                 if event=="on_command" and m["api_version"]>=2 and (row["mode"]=="observe" or "reply" not in m["permissions"]):
                     continue
-                response = await self.invoke(name, event, uid, data, min(.2 if decision else .6, left),media,
+                response = await self.invoke(name, event, uid, data, min(limit, left),media,
                                              **({"command_sender":command_sender} if command_sender else {}))
                 if event in v4.EVENTS and only:
                     return response

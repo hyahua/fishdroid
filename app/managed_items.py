@@ -242,7 +242,7 @@ def twin_reply(p,event,group,sender,text):
     if "双生" not in text or sender != p.game_bot or group != p.group_b or p.dry_run:
         return False
     job = twin_job(p)
-    if not job or job["stage"] not in ("sending","sent"):
+    if not job or job["stage"] not in ("sending","sent","retry"):
         return False
     if (p._all_mentioned(event) != [p._current_uin()] or
             not int(job["ts"]) <= p._rare_time(event) <= time.time()+5):
@@ -257,6 +257,9 @@ def twin_reply(p,event,group,sender,text):
     secs=twin_seconds(text)
     if secs is None:
         return False
+    if job["stage"] == "retry":
+        # A second protocol copy must not start the generic CD refresh chain.
+        return p._rare_time(event) <= int(job.get("rejected_at", 0))
     now=time.time()
     ready=now+secs+2 if secs else float((p._state.get("cd_ready") or {}).get("双生") or 0)
     if ready<=now:
@@ -281,18 +284,19 @@ def reject_twin(p,job,ready):
                 state.pop(key,None)
     state.pop("item_cast_pending", None)
     state.setdefault("cd_ready",{})["双生"]=ready
-    state.update(phase="cooldown",cast_pending=True,next_cast_at=ready)
+    state.update(phase="cooldown",cast_pending=True,next_cast_at=ready,
+                 last_twin_reject_ts=time.time())
     if job.get("need_bag"):
         state["harvest_bag_pending"]=True
     if job["retry"]:
         state.pop(TWIN_KEY,None)
         p._log_event("[追加双生] 补发仍遇双生冷却，不再追加重试")
     else:
-        job.update(stage="retry",ready=ready)
+        job.update(stage="retry",ready=ready,rejected_at=state["last_twin_reject_ts"])
         for key in ("before","after","last"):
             job.pop(key,None)
         p._log_event(f"[追加双生] 双生冷却，等待 {max(1,int(ready-time.time()))} 秒后补发一次")
-    p._save_state()
+    p._save_state(force=True)
 
 
 def twin_bag(p,cds):

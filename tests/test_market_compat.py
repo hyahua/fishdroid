@@ -53,6 +53,127 @@ class Registrations(unittest.IsolatedAsyncioTestCase):
                                     followups=["guiyuan_twin","wangji_weave_twin"]))
         return self.raw(**(opts | kw))
 
+    async def arm_native_twin(self):
+        from app import managed_items
+        from app.item_policy import get_item_policy
+        from unittest.mock import AsyncMock
+        await self.install(self.native(), [A])
+        p = self.p
+        self.assertIsNone(self.h.legacy)
+        store = get_item_policy(p)
+        rule = dict(managed_items.rule(store, A, 48), twin=True)
+        store.set_items(A, {"48":dict(better=rule)})
+        p._state.update(phase="cooldown", karma=680, casts=9, casts_since_refresh=2)
+        p._apply_cooldown_skip = lambda *args: None
+        p._item_hook("arm_twin")
+        p.cast_command = lambda act: "抛竿 渎神"
+        p._send = AsyncMock(return_value=True)
+        self.assertTrue(await p.cmd_cast(reason="auto.cast"))
+        self.assertEqual(p._send.await_args.args[1], "抛竿 渎神 双生")
+        p._state.update(phase="wait_bite", casts=10, casts_since_refresh=3)
+        p._item_hook("twin_counted")
+        return "鱼竿发出震颤，似乎没有满足某种条件：\n\n**【双生】CD中**(346秒)"
+
+    async def test_native_twin_rejection(self):
+        import time
+        from app.managed_items import TWIN_KEY
+        msg = await self.arm_native_twin()
+        p, s = self.p, self.p._state
+        now = time.time()
+        await p._process_received(fixture.t.event(msg))
+        self.assertEqual(s["phase"], "cooldown")
+        self.assertTrue(p._item_hook("twin_wait"))
+        self.assertAlmostEqual(s["next_cast_at"], now+348, delta=2)
+        self.assertEqual((s["karma"], s["casts"], s["casts_since_refresh"]), (680,9,2))
+        self.assertNotIn("item_cast_pending", s)
+        self.assertFalse(await p.cmd_cast(reason="auto.cast"))
+        self.assertEqual(p._send.await_count, 1)
+        s[TWIN_KEY]["ready"] = time.time()-1
+        self.assertTrue(await p.cmd_cast(reason="auto.cast"))
+        self.assertEqual(p._send.await_args.args[1], "抛竿 渎神 双生")
+        await p._process_received(fixture.t.event(msg, mid=11))
+        self.assertNotIn(TWIN_KEY, s)
+        self.assertEqual(p._send.await_count, 2)
+        self.assertEqual(s["karma"], 680)
+
+    async def test_native_twin_scheduler_and_early_second_refusal(self):
+        import time
+        from unittest.mock import AsyncMock
+        from app.managed_items import TWIN_KEY
+        msg = await self.arm_native_twin()
+        p, s = self.p, self.p._state
+        p._signin_times = lambda: []
+        p._pond_upgrade_due = lambda: False
+        for name in ("_maybe_auto_discard", "_maybe_decide_items", "_maybe_equip_bait",
+                     "_send_rare_effect_cleanse"):
+            setattr(p, name, AsyncMock(return_value=False))
+        s.update(stamina=23, stamina_max=174, stamina_ts=time.time(), invert_burst=True)
+        ev = fixture.t.event(msg)
+        await p._process_received(ev)
+        deadline = s["next_cast_at"]
+        await p._process_received(ev)
+        self.assertEqual(s["next_cast_at"], deadline)
+        self.assertFalse(s.get("refresh_stage"))
+        await p._tick_one()
+        self.assertEqual(p._send.await_count, 1)
+        s[TWIN_KEY]["ready"] = s["next_cast_at"] = time.time()-1
+        async def rejected(group, cmd, **kwargs):
+            self.assertEqual(cmd, "抛竿 渎神 双生")
+            await p._process_received(fixture.t.event(msg, mid=99))
+            return True
+        p._send.side_effect = rejected
+        await p._tick_one()
+        self.assertEqual(p._send.await_count, 2)
+        self.assertEqual(s["phase"], "cooldown")
+        self.assertNotIn(TWIN_KEY, s)
+        self.assertEqual((s["karma"], s["casts"], s["casts_since_refresh"]), (680,9,2))
+        await p._tick_one()
+        self.assertEqual(p._send.await_count, 2)
+
+    async def test_native_twin_ignores_unrelated_receipts(self):
+        import time
+        from app.managed_items import TWIN_KEY
+        msg = await self.arm_native_twin()
+        p, s = self.p, self.p._state
+        for i, kwargs in enumerate([dict(owner=B), dict(age=90), dict(group="90000"), dict(bot=B)]):
+            await p._process_received(fixture.t.event(msg, mid=i+20, **kwargs))
+            self.assertEqual(s[TWIN_KEY]["stage"], "sent")
+            self.assertEqual(s["phase"], "wait_bite")
+        s["cast_started_ts"] = time.time()
+        await p._process_received(fixture.t.event(msg, mid=25))
+        self.assertEqual(s[TWIN_KEY]["stage"], "sent")
+        self.assertEqual(s["phase"], "wait_bite")
+
+    async def test_native_twin_wangji_cross_account(self):
+        import time
+        from app import managed_items as rules
+        from app.item_policy import get_item_policy
+        from unittest.mock import AsyncMock
+        await self.install(self.native(), [A])
+        p, s = self.p, self.p._state
+        store = get_item_policy(p)
+        store.set_items(A, {"20":dict(better=dict(rules.rule(store, A, 20), wangji=True))})
+        s[rules.TWIN_KEY] = dict(stage="armed", wangji=True, uid=A, group=G, mode="invert")
+        s.update(phase="cooldown", karma=680)
+        p.cast_command = lambda act: "抛竿"
+        p._send = AsyncMock(return_value=True)
+        self.assertTrue(await p.cmd_cast(reason="auto.cast"))
+        cmd = p._send.await_args.args[1]
+        self.assertTrue(cmd.startswith("抛竿 编织 双生"))
+        token = p._UIN.set(B)
+        try:
+            await p._process_received(fixture.t.event("【双生】CD中(32秒)", owner=A))
+            self.assertEqual(p._current_uin(), B)
+            self.assertNotIn(rules.TWIN_KEY, p._state)
+        finally:
+            p._UIN.reset(token)
+        self.assertEqual(s[rules.TWIN_KEY]["stage"], "retry")
+        self.assertAlmostEqual(s["next_cast_at"], time.time()+34, delta=2)
+        s[rules.TWIN_KEY]["ready"] = time.time()-1
+        self.assertTrue(await p.cmd_cast(reason="auto.cast"))
+        self.assertEqual(p._send.await_args.args[1], cmd)
+        self.assertEqual(p._send.await_count, 2)
+
     async def test_batch_potion_stops_at_five(self):
         import time
         from app import managed_items

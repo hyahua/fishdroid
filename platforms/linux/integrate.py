@@ -3,7 +3,7 @@ def integrate(files, base, patch):
     files['launcher.py']=(base/'launcher.py').read_bytes()
     files['app/linux_ops.py']=(base/'linux_ops.py').read_bytes()
     files['app/cloud_guard.py']=b'from .linux_ops import available_mb\n'
-    assert b'VERSION = "7.1.6"' in files["app/main.py"]
+    assert b'VERSION = "7.1.8"' in files["app/main.py"]
     integrate_storage(files, base, patch)
     patch('app/run.py','    await plugin.on_loaded()', '''    await plugin.on_loaded()
     from app import linux_ops
@@ -22,7 +22,7 @@ def integrate(files, base, patch):
                 res = await asyncio.to_thread(anchor.start, uin)''')
     patch('app/ocr.py','if age < 180:', 'if age < 45:')
     patch('app/ocr.py','0 < available_mb() < 180','0 < available_mb() < 210')
-    patch('app/runtime_7_1_6.py','    async def _send(self, group_id, text, with_at, label=None, reason=""):','''    async def _send(self, group_id, text, with_at, label=None, reason=""):
+    patch('app/runtime_7_1_8.py','    async def _send(self, group_id, text, with_at, label=None, reason=""):','''    async def _send(self, group_id, text, with_at, label=None, reason=""):
         from .linux_ops import timed
         op = self._linux_send(group_id,text,with_at,label,reason)
         return await timed(op) if reason=="reel.auto.bite" else await op
@@ -62,7 +62,7 @@ def integrate(files, base, patch):
     patch(n,'tag.startswith("v")','tag.startswith("linux-v")')
     patch(n,'version_tuple(tag[1:])','version_tuple(tag[7:])')
     files['web/assets/update-check.js']+=b'\n;'+(base/'monitor.js').read_bytes()
-    patch('test.py',"Main.VERSION=='7.1.1'","Main.VERSION=='7.1.6'")
+    patch('test.py',"Main.VERSION=='7.1.1'","Main.VERSION=='7.1.8'")
 
 
 def integrate_storage(files, base, patch):
@@ -83,7 +83,7 @@ def integrate_storage(files, base, patch):
     a = page.index('<h2>存储 <small>当前机器磁盘</small></h2>')
     b = page.index('<div class="acts"', a)
     patch(html, page[a:b], (base / 'storage.html').read_text('utf8'))
-    patch(html, 'console-pc.js?v=5.22.25&amp;layout=2', 'console-pc.js?v=linux-7.1.6')
+    patch(html, 'console-pc.js?v=5.22.25&amp;layout=2', 'console-pc.js?v=linux-7.1.8')
     js = 'web/assets/console-pc.js'
     script = files[js].decode()
     a = script.index('      storageUsed:')
