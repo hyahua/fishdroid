@@ -3,7 +3,10 @@ def integrate(files, base, patch):
     files['launcher.py']=(base/'launcher.py').read_bytes()
     files['app/linux_ops.py']=(base/'linux_ops.py').read_bytes()
     files['app/cloud_guard.py']=b'from .linux_ops import available_mb\n'
-    assert b'VERSION = "7.1.3"' in files["app/main.py"]
+    # Linux-only release over the signed 7.1.3 core. Keep guard imports on its ABI.
+    patch('app/main.py','VERSION = "7.1.3"', 'VERSION = "7.1.4"')
+    patch('app/main.py','suffix = VERSION.replace(".", "_")', 'suffix = "7_1_3"')
+    integrate_storage(files, base, patch)
     patch('app/run.py','    await plugin.on_loaded()', '''    await plugin.on_loaded()
     from app import linux_ops
     if os.getenv("FISH_GUARD_SOCKET") and not getattr(plugin, "_web_runner", None):
@@ -61,4 +64,35 @@ def integrate(files, base, patch):
     patch(n,'tag.startswith("v")','tag.startswith("linux-v")')
     patch(n,'version_tuple(tag[1:])','version_tuple(tag[7:])')
     files['web/assets/update-check.js']+=b'\n;'+(base/'monitor.js').read_bytes()
-    patch('test.py',"Main.VERSION=='7.1.1'","Main.VERSION=='7.1.3'")
+    patch('test.py',"Main.VERSION=='7.1.1'","Main.VERSION=='7.1.4'")
+
+
+def integrate_storage(files, base, patch):
+    files['app/linux_storage.py'] = (base / 'linux_storage.py').read_bytes()
+    name = 'app/storage_maintenance.py'
+    source = files[name].decode()
+    start = source.index('def storage_status(')
+    assert source[start:].strip().endswith('return result') and source.count('def storage_status(') == 1
+    files[name] = (source[:start] + 'from .linux_storage import storage_status\n').encode()
+    # The full /api/status path already uses to_thread. Offload both manual paths too.
+    for path in ('app/webui/action_api.py', 'app/webui/maintenance_api.py'):
+        if path.endswith('action_api.py'):
+            patch(path, '    if action == "storage_status":', '    if action == "storage_status":\n        import asyncio')
+        patch(path, 'storage_status(plugin)', '(await asyncio.to_thread(storage_status, plugin))')
+
+    html = 'web/ui-12.html'
+    page = files[html].decode()
+    a = page.index('<h2>存储 <small>当前机器磁盘</small></h2>')
+    b = page.index('<div class="acts"', a)
+    patch(html, page[a:b], (base / 'storage.html').read_text('utf8'))
+    patch(html, 'console-pc.js?v=5.22.25&amp;layout=2', 'console-pc.js?v=linux-7.1.4')
+    js = 'web/assets/console-pc.js'
+    script = files[js].decode()
+    a = script.index('      storageUsed:')
+    b = script.index('      appVersion:', a)
+    patch(js, script[a:b], '      ...linuxStorage(s.storage),\n')
+    a = script.index('  function mbText(v) {')
+    b = script.index('\n  }', a) + 4
+    patch(js, script[a:b], (base / 'storage.js').read_text('utf8').rstrip())
+    patch('web/assets/update-check.js', """const storeCard=one('[data-bind="storageFree"]')""",
+          """const storeCard=one('[data-bind="storageLimit"]')""")

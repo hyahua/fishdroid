@@ -1,0 +1,20 @@
+<h2>系统磁盘 <small>数据目录所在分区</small></h2>
+            <div class="li"><span>已用 / 总容量</span><span class="v"><span data-bind="storageUsed"></span> / <span data-bind="storageTotal"></span></span></div>
+            <div class="li"><span>使用率</span><span class="v" data-bind="storagePercent"></span></div>
+            <div aria-hidden="true" style="height:7px;border-radius:6px;overflow:hidden;background:var(--accent-fill)"><div data-bind-width="storageBar" style="height:100%;background:var(--accent);width:0"></div></div>
+            <div class="li"><span>可用空间</span><span class="v" data-bind="storageFree"></span></div>
+            <div class="li"><span>系统保留</span><span class="v" data-bind="storageReserved"></span></div>
+          </div>
+          <div class="card">
+            <h2>程序占用 <small>明细每 5 分钟刷新</small></h2>
+            <div class="li"><span>程序及运行环境</span><span class="v" data-bind="storageRuntime"></span></div>
+            <div class="li"><span>数据与日志</span><span class="v" data-bind="storageFm"></span></div>
+            <div class="li"><span>其中快照</span><span class="v" data-bind="storageSnapshots"></span></div>
+            <div class="li"><span>协议媒体</span><span class="v" data-bind="storageMedia"></span></div>
+            <div class="li"><span>QQ 缓存</span><span class="v" data-bind="storageQq"></span></div>
+          </div>
+          <div class="card">
+            <h2>自动清理 <small data-bind="storageEnabled"></small></h2>
+            <div class="li"><span>程序占用达到</span><span class="v" data-bind="storageLimit"></span></div>
+            <div class="li"><span>磁盘可用低于</span><span class="v" data-bind="storageTrigger"></span></div>
+            <small>启用后满足任一条件即可触发清理。程序阈值仅用于清理判断。</small>
