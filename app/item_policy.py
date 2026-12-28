@@ -369,6 +369,8 @@ class ItemPolicyStore:
                         "held": held,
                         "total": total,
                         "uses_left": uses_left,
+                        "recent": [e for e in reversed(state.get("item_history", [])) if e.get("id") == str(iid)][:3],
+                        "discard_pause": int(state.get("discard_failures", {}).get(str(iid),{}).get("until") or 0),
                         "active": bool(iid in active_ids or uses_left > 0),
                         "bait_slot": int(slot.get("slot") or 0),
                         "bait_empty": bool(slot.get("empty")),
@@ -539,90 +541,159 @@ def get_item_policy(plugin) -> ItemPolicyStore:
 
 
 class CharmDiscardMixin:
-    """护符逐件确认。等待记录只存于内存，重启后不接续旧确认。"""
+    """每个账号同时只容许一笔丢弃。重启后不接续旧确认。"""
 
     _charm_send = contextvars.ContextVar("charm_send", default=None)
 
-    async def _send_chain(self, group_id, chain, *args, **kwargs):
-        # 限速及多账号排队可能跨过有效期。真正送出前再核对一次。
-        request = self._charm_send.get()
-        if request is not None:
-            if (self._pending_charm() is not request or group_id != request["group"]
-                    or self.group_a != group_id or self.game_bot != request["bot"]
-                    or not self._charm_allowed(request["id"])
-                    or self._charm_stock(request["id"]) is None):
-                return False
-        return await super()._send_chain(group_id, chain, *args, **kwargs)
+    def _item_history(self, iid, result):
+        history = self._state.setdefault("item_history", [])
+        history.append(dict(ts=int(time.time()), id=str(iid), result=result))
+        del history[:-50]
+
+    def _finish_discard(self, req, result, success=False):
+        uid = self._current_uin()
+        if self._charm_requests.get(uid) is not req:
+            return
+        self._charm_requests.pop(uid)
+        self._state["discard_pending"] = {}
+        iid = req["id"]
+        failures = self._state.setdefault("discard_failures", {})
+        if success:
+            failures.pop(iid, None)
+            self._state["discard_check_ts"] = 0
+        else:
+            row = failures.setdefault(iid, {"count": 0})
+            row["count"] += 1
+            if row["count"] >= 3:
+                row["until"] = time.time() + 86400
+                result += "，连续失败，暂停该道具丢弃 24 小时"
+        self._item_history(iid, result)
+        self._log_event(f"[丢弃] {req['name']} ID{iid} {result}",
+                        evt="item.discard_done" if success else "item.discard_failed",
+                        uin=uid, item=iid, count=req["count"])
+        self._save_state()
 
     def _pending_charm(self):
-        uin = self._current_uin()
-        pending = self._charm_requests.get(uin)
+        pending = self._charm_requests.get(self._current_uin())
         if pending and not 0 <= time.monotonic() - pending["started"] < 60:
-            self._charm_requests.pop(uin, None)
-            self._log_event(f"[护符] {pending['name']} 等待回执超时，保留库存")
+            self._finish_discard(pending, "等待回执超时，保留库存")
             return None
         return pending
 
-    def _charm_allowed(self, iid):
-        return (self.enabled and not self.dry_run and self.item_discard_enabled
-                and self._item_mode(iid) == "discard"
-                and self._state.get("phase") != "wait_bite"
-                and not self._state.get("giant_wave_cleanse_inflight")
-                and not getattr(getattr(self, "cloud_updater", None), "draining", False))
+    def _discard_stock(self, iid):
+        rows = [r for r in self._state.get("items") or [] if str(r.get("id")) == iid]
+        if len(rows) != 1:
+            return None
+        item = rows[0]
+        held, total = item.get("held"), item.get("total")
+        name = item_catalog.name_of(iid)
+        if (not name or type(held) is not int or held <= 0
+                or (total is not None and (type(total) is not int or held > total))
+                or item.get("name") != name or item.get("equipped") or item.get("name_only")
+                or item.get("ocr_name", name) != name or self._is_active_now(item)
+                or (not item_catalog.is_charm(iid) and not self._can_discard(item))):
+            return None
+        return item
 
-    def _charm_stock(self, iid):
-        for item in self._state.get("items") or []:
-            if str(item.get("id")) != iid:
-                continue
-            if (int(item.get("held") or 0) > 0 and not item.get("equipped")
-                    and not self._is_active_now(item)
-                    and (not item.get("name") or item["name"].strip() == item_catalog.name_of(iid))):
-                return item
-        return None
+    def _discard_allowed(self, req):
+        iid = req["id"]
+        s = self._state
+        if (not self.enabled or self.dry_run or not self.item_discard_enabled
+                or self._item_mode(iid) != "discard" or self.group_a != req["group"]
+                or not req["group"] or self.game_bot != req["bot"] or not req["bot"]
+                or s.get("phase") == "wait_bite" or s.get("giant_wave_cleanse_inflight")
+                or getattr(getattr(self, "cloud_updater", None), "draining", False)
+                or not s.get("discard_bag_verified") or s.get("last_bag_ts") != req["bag"]
+                or self._bag_is_stale() or not 0 <= time.time() - req["bag"] <= 600):
+            return False
+        stock = self._discard_stock(iid)
+        return stock is not None and stock["held"] >= req["count"]
+
+    async def _send_chain(self, group_id, chain, *args, **kwargs):
+        req = self._charm_send.get()
+        if req is not None:
+            if (self._pending_charm() is not req or group_id != req["group"]
+                    or not self._discard_allowed(req)):
+                return False
+            # 只有进入实际发送后才能接收提前到达的回执。
+            req["wire"] = time.time()
+        return await super()._send_chain(group_id, chain, *args, **kwargs)
+
+    async def _discard_send(self, req, confirm=False):
+        guard = self._charm_send.set(req)
+        req["stage"] = "confirming" if confirm else "sending"
+        req.pop("wire", None)
+        try:
+            if confirm:
+                ok = await self.cmd_confirm_discard()
+            elif req["charm"]:
+                ok = await self._send(req["group"], "丢弃 " + req["id"], with_at=True,
+                                      reason="item.discard_charm")
+            else:
+                ok = await self.cmd_discard(req["id"], req["count"])
+        except BaseException:
+            self._finish_discard(req, "发送异常，保留库存")
+            raise
+        finally:
+            self._charm_send.reset(guard)
+        if self._pending_charm() is not req:
+            return False
+        if not ok:
+            self._finish_discard(req, "发送失败，保留库存")
+            return False
+        req.setdefault("wire", time.time())
+        req["stage"] = "receipt" if confirm else "prompt"
+        action = "已回复「是」" if confirm else "已发送丢弃"
+        self._log_event(f"[丢弃] {action} {req['id']} {req['name']}，等待游戏回执")
+        early = req.pop("early", None)
+        if early is not None:
+            await self._discard_reply(req, *early)
+        return True
 
     async def _auto_discard_items(self, force=False):
-        uin = self._current_uin()
-        if self._pending_charm() or uin in self._discard_busy:
+        uid = self._current_uin()
+        s = self._state
+        if (self._pending_charm() or uid in self._discard_busy or self._item_lock().locked()
+                or uid in self._using or uid in self._receipts or s.get("refresh_stage")
+                or not self.item_discard_enabled or not self.enabled or self.dry_run):
             return 0
-        self._discard_busy.add(uin)
+        self._discard_busy.add(uid)
         try:
-            if self.enabled and self.item_discard_enabled and self.group_a and self.game_bot:
-                for item in self._state.get("items") or []:
-                    iid = str(item.get("id"))
-                    if not item_catalog.is_charm(iid) or not self._charm_allowed(iid):
+            for item in s.get("items") or []:
+                iid = str(item.get("id"))
+                if self._item_mode(iid) != "discard" or not self._discard_stock(iid):
+                    continue
+                attempts = s.setdefault("discard_ts", {})
+                now = time.time()
+                if now - float(attempts.get(iid) or 0) < 300:
+                    continue
+                failed = s.get("discard_failures", {}).get(iid, {})
+                if failed.get("until", 0) > now:
+                    continue
+                if failed.get("until"):
+                    s["discard_failures"].pop(iid)
+                charm = item_catalog.is_charm(iid)
+                try:
+                    limit = max(1, int(self._get("item_discard_batch_max", 20)))
+                except (ValueError, TypeError):
+                    limit = 1
+                req = dict(id=iid, name=item_catalog.name_of(iid), group=self.group_a,
+                           bot=self.game_bot, started=time.monotonic(), ts=now, charm=charm,
+                           bag=s.get("last_bag_ts") or 0, count=1 if charm else min(limit,item["held"]))
+                if not self._discard_allowed(req):
+                    continue
+                if charm and "before_discard" in self.plugins.subs:
+                    if (await self.plugins.dispatch("before_discard", uid, {"item":iid,"count":1})).get("block"):
                         continue
-                    if self._charm_stock(iid) is None:
-                        continue
-                    now = time.time()
-                    attempts = self._state.setdefault("discard_ts", {})
-                    if now - float(attempts.get(iid) or 0) < 300:
-                        continue
-                    attempts[iid] = now
-                    name = item_catalog.name_of(iid)
-                    pending = dict(id=iid, name=name, group=self.group_a, bot=self.game_bot,
-                                   started=time.monotonic(), stage="sending", ts=now)
-                    self._charm_requests[uin] = pending
-                    guard = self._charm_send.set(pending)
-                    self._state["discard_pending"] = pending.copy()
-                    try:
-                        ok = await self._send(self.group_a, f"丢弃 {iid}", with_at=True,
-                                              reason="item.discard_charm")
-                    finally:
-                        self._charm_send.reset(guard)
-                        self._state["discard_pending"] = {}
-                        if self._charm_requests.get(uin) is pending:
-                            self._charm_requests.pop(uin, None)
-                        self._save_state()
-                    if ok and time.monotonic() - pending["started"] < 60:
-                        pending["stage"] = "prompt"
-                        self._charm_requests[uin] = pending
-                        self._log_event(f"[护符] 已发送丢弃 {iid} {name}，等待确认")
-                        return 1
-                    self._log_event(f"[护符] {name} 发送失败，保留库存")
-                    return 0
-            return await super()._auto_discard_items(force=force)
+                    if not self._discard_allowed(req):
+                        return 0
+                attempts[iid] = now
+                self._charm_requests[uid] = req
+                self._save_state()
+                return int(await self._discard_send(req))
+            return 0
         finally:
-            self._discard_busy.discard(uin)
+            self._discard_busy.discard(uid)
 
     async def on_group_message(self, event):
         text = (event.message_str or "").strip()
@@ -630,58 +701,56 @@ class CharmDiscardMixin:
             return await super().on_group_message(event)
         prompt = parser.parse_discard_confirm(text)
         done = parser.parse_discard_done(text)
-        if not prompt and not done:
+        cancel = "已放弃丢弃" in text
+        if not prompt and not done and not cancel:
             return await super().on_group_message(event)
         account = str(event.get_self_id() or "")
-        name = prompt or done[0]
         if not account:
             return
         token = self._UIN.set(account)
         try:
-            pending = self._pending_charm()
-            if not pending and not item_catalog.is_charm(item_catalog.id_by_name(name)):
-                # 普通道具仍走原处理流程，但不允许无名称的记录确认其他道具。
-                prev = self._state.get("discard_pending") or {}
-                if prompt and (prev.get("name") != prompt or prev.get("sent_ts")):
-                    return
-                return await super().on_group_message(event)
-            if (not pending or pending["name"] != name
-                    or str(event.get_group_id()) != pending["group"] or self.group_a != pending["group"]
-                    or str(event.get_sender_id()) != pending["bot"] or self.game_bot != pending["bot"]
+            req = self._pending_charm()
+            stamp = self._rare_time(event)
+            if (not req or not req.get("wire") or not stamp
+                    or not int(req["wire"]) <= stamp <= time.time()+5
+                    or str(event.get_group_id()) != req["group"] or self.group_a != req["group"]
+                    or str(event.get_sender_id()) != req["bot"] or self.game_bot != req["bot"]
                     or self._all_mentioned(event) != [account]):
                 return
-            stamp = self._rare_time(event)
-            if stamp and stamp < int(pending["ts"]):
+            if cancel:
+                if req["name"] in text:
+                    self._finish_discard(req, "游戏已取消丢弃，保留库存")
                 return
-            iid = pending["id"]
-            if prompt:
-                if (pending["stage"] != "prompt" or not self._charm_allowed(iid)
-                        or "鲛珠" not in text or "分解" not in text
-                        or self._charm_stock(iid) is None
-                        or not re.search(r'回复\s*[「『“"]是[」』”"]\s*确认', text)):
-                    return
-                pending["stage"] = "confirming"
-                guard = self._charm_send.set(pending)
-                try:
-                    confirmed = await self.cmd_confirm_discard()
-                finally:
-                    self._charm_send.reset(guard)
-                if confirmed:
-                    pending["stage"] = "receipt"
-                    self._log_event(f"[护符] 已回复「是」确认丢弃 {name}，等待分解回执")
-                else:
-                    self._charm_requests.pop(account, None)
-                    self._log_event(f"[护符] {name} 确认失败，保留库存")
+            name = prompt or done[0]
+            if req["name"] != name:
+                self._log_event(f"[丢弃] 名称不匹配，等待 {req['name']}，收到 {name}，未确认")
                 return
-            if pending["stage"] != "receipt" or done[1] != 1 or "鲛珠" not in text:
+            if req["stage"] in ("sending", "confirming"):
+                if (prompt and req["stage"] == "sending") or (done and (not req["charm"] or req["stage"] == "confirming")):
+                    req.setdefault("early", (text, prompt, done))
                 return
-            self._charm_requests.pop(account, None)
-            item = self._charm_stock(iid)
-            if item is not None:
-                item["held"] = max(0, int(item["held"]) - 1)
-            self._state["discard_check_ts"] = 0
-            self._save_state()
-            self._log_event(f"[护符] 已确认分解 {name} ×1", evt="item.discard_done",
-                            uin=account, item=iid, name=name, count=1)
+            await self._discard_reply(req, text, prompt, done)
         finally:
             self._UIN.reset(token)
+
+    async def _discard_reply(self, req, text, prompt, done):
+        if prompt:
+            amount = re.search(r'将丢弃\s*[「『"][^」』"]+[」』"]\s*[×xX*]\s*(\d+)', text)
+            if amount and int(amount[1]) != req["count"]:
+                self._log_event("[丢弃] 确认数量不匹配，保留库存")
+                return
+            if (req["stage"] != "prompt" or not self._discard_allowed(req)
+                    or (req["charm"] and ("鲛珠" not in text or "分解" not in text))
+                    or not re.search(r'回复\s*[「『“"]是[」』”"]\s*确认', text)):
+                return
+            await self._discard_send(req, True)
+            return
+        if (req["stage"] != "receipt" and (req["charm"] or req["stage"] != "prompt")
+                or done[1] != req["count"] or (req["charm"] and "鲛珠" not in text)):
+            return
+        if self._state.get("last_bag_ts") == req["bag"]:
+            item = self._discard_stock(req["id"])
+            if item is not None:
+                item["held"] = max(0, item["held"] - done[1])
+        self._state["inventory_event_ts"] = max(self._state.get("inventory_event_ts") or 0, time.time())
+        self._finish_discard(req, f"已确认丢弃 ×{done[1]}", True)

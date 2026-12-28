@@ -294,11 +294,17 @@ class CastingMixin:
         cmd, followup = self._item_hook("twin_before", cmd, act, reason, default=(cmd, None))
         if not cmd:
             return False
+        ticket = dict(ts=time.time(), action=act, group=self.group_b, bag=self._state.get("last_bag_ts"))
+        if not self.dry_run:
+            self._state["item_cast_pending"] = ticket
         try:
             ok = await self._send(self.group_b, cmd, with_at=False, reason="cast." + reason)
         except BaseException:
+            self._state.pop("item_cast_pending", None)
             self._item_hook("twin_sent", followup, False)
             raise
+        if not ok and self._state.get("item_cast_pending") is ticket:
+            self._state.pop("item_cast_pending", None)
         if ok:
             # 记下这一竿发在哪个群/什么时间：献祭提示偶尔只 @ 占位号（@227），
             # 采集层要靠「刚在哪个群抛过竿」反推是哪个本地号。
@@ -307,9 +313,8 @@ class CastingMixin:
             self._state["last_cast_group"] = str(self.group_b or "")
             self._state["last_cast_ts"] = time.time()
             # 新的一竿还没收到「开始抛竿」回执；回执到达 messages.py 才写入。
-            self._state["cast_started_ts"] = 0.0
-            # 每发一次抛竿消耗一次「接下来 N 次」道具效果（手动/自动都算）
-            self._consume_item_uses(act)
+            if self._state.get("item_cast_pending") is ticket:
+                self._state["cast_started_ts"] = 0.0
             # 渎神是一次性技能：发出去就本地扣业力，别等下一张记录回来才扣，
             # 否则 5 秒一竿会连续超扣。下一张钓鱼记录仍以游戏值为准校正。
             if "渎神" in cmd:

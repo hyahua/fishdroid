@@ -317,7 +317,15 @@ class RecordsMixin:
             valid = [i for i in (items or []) if _cat.get(i.get("id"))]
             dropped = len(items or []) - len(valid)
             if dropped:
-                self._log_event(f"[背包] 丢弃 {dropped} 个图鉴外的识别项（OCR 噪声）")
+                unknown = [str(r.get("id")) for r in items if not _cat.get(r.get("id"))]
+                self._log_event(f"[背包] 未收录 ID {','.join(unknown[:10])}，跳过操作，请核对图鉴")
+                for iid in set(unknown):
+                    if not iid.isdigit():
+                        continue
+                    seen = self._state.setdefault("unknown_item_warnings", {})
+                    if time.time() - seen.get(iid, 0) >= 86400:
+                        seen[iid] = time.time()
+                        self._event("error", "图鉴未收录，已禁止操作", item=int(iid))
             items = valid
             if not items:
                 preview = re.sub(r"\s+", " ", text)[:160]
@@ -380,13 +388,28 @@ class RecordsMixin:
                 self._state["harvest_bag_ts"] = time.time()
             # 「生效中」的条目没有 ID，parse_bag 抓不到，单独认一下名字
             try:
-                active = parser.active_names(text)
+                active, counts, complete = parser.active_snapshot(text)
                 active_found = parser.has_active_section(text)
                 active_layers = parser.active_effect_layers(text)
             except Exception:  # noqa: BLE001
-                active, active_found, active_layers = [], False, {}
-            self._state["active_effects"] = active
-            if active_found:
+                active, active_found, active_layers, counts, complete = [], False, {}, {}, False
+            self._state["discard_bag_verified"] = bool(
+                complete and not dropped and bag_ts and 0 <= time.time() - bag_ts <= 600
+                and event and str(event.get_sender_id()) == self.game_bot
+                and str(event.get_group_id()) == self.group_a
+                and self._all_mentioned(event) in ([], [self._current_uin()])
+            )
+            if not complete:
+                self._log_event("[背包] 生效区缺失或数量不匹配，跳过本次自动丢弃")
+                active = list(dict.fromkeys(active + [n for n in self._state.get("active_effects", [])
+                                                       if isinstance(n, str)]))
+            for row in items:
+                raw = row.get("ocr_name")
+                if raw and raw != row.get("name"):
+                    self._log_event(f"[图鉴] ID{row['id']} 识别为 {raw[:24]}，图鉴为 {row['name']}，不自动丢弃")
+            self._sync_effect_counts(active, counts, complete)
+            active = self._state["active_effects"]
+            if active_found and (complete or "巨浪" in active_layers):
                 self._state["active_effect_layers"] = active_layers
                 # 传入原始效果段，排除 OCR 中出现的「手感火热已结束」。
                 if parser.hot_effect_ended(parser.split_active_section(text)):
@@ -395,7 +418,7 @@ class RecordsMixin:
             # 「生效中」是权威快照：没有免消耗效果就清掉所有免消耗药残留次数，
             # 不能只清当前件，否则旧件会一直显示“还有 N 次效果”并被决策跳过。
             try:
-                self._reconcile_free_cast_uses(active, authoritative=active_found)
+                self._reconcile_free_cast_uses(active, authoritative=complete)
             except Exception as e:  # noqa: BLE001
                 self._log_event(f"[道具] 免消耗次数清理失败: {type(e).__name__}: {e}")
             # 背包「生效中」/文本里出现免体力道具时，补回具体 ID，
@@ -412,8 +435,8 @@ class RecordsMixin:
             except Exception as e:
                 self._log_event(f"[CD校准] 背包芯片解析失败: {type(e).__name__}: {e}")
 
-            # 新背包快照到了：先处理自动丢弃，再决定用哪些道具
-            await self._auto_discard_items(force=True)
+            # 先完成补药和排期。丢弃交给空闲 tick，避免等待确认阻塞同批用药。
+            self._state["discard_check_ts"] = 0
 
             # 背包里直接画着「饵仓1·空」也只作为库存展示；补饵必须等
             # 当前账号收到游戏「饵仓…用完」@ 提示，避免本地误判触发刷新链。

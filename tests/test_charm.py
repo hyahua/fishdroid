@@ -30,7 +30,12 @@ class CharmTest(unittest.IsolatedAsyncioTestCase):
         p._send=AsyncMock(return_value=True)
         self.item={"id":51,"name":"星孔","held":1}
         p._state["items"]=[self.item]
+        p._state.update(last_bag_ts=time.time(), discard_bag_verified=True)
         self.store=p._item_policy
+
+    async def asyncSetUp(self):
+        # On Python 3.10 the test task predates the synchronous setUp.
+        self.p._UIN.set(A)
 
     def mode(self,mode="discard",uin=A):
         self.store.set_items(uin,{"51":{"mode":mode}})

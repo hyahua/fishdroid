@@ -380,7 +380,7 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(p._rare_cleanse_blocks_cast())
 
     async def test_receipt_worker_releases(self):
-        from app.messages import MessagesMixin
+        from app.main import MessagesMixin
         p=self.p
         p._item_mode=lambda _: "use"
         iid=str(item_catalog.id_by_name("寻宝罗盘"))
@@ -671,7 +671,7 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(p._router.admit(msg("使用了「罐装净潮」",A,0,502,A)))
 
     async def test_group_primary_and_takeover(self):
-        from app.messages import MessagesMixin
+        from app.main import MessagesMixin
         p,msg=self.route_fixture()
         seen=[]
         async def handle(plugin,e):

@@ -259,6 +259,18 @@ class ItemBindings:
         manifest = self.entries[name]
         if managed(manifest) and event == "on_panel":
             payload = managed_items.panel(self.p, uid) if self.item_sources.get(uid, ("",))[0] == name else {}
+        if event == "before_item_plan" and managed(manifest):
+            if not self.item_source(uid) or self.item_sources.get(uid, ("",))[0] != name:
+                return {}
+            token = self.p._UIN.set(uid)
+            try:
+                from .item_policy import UI_ITEM_IDS
+                from .item_catalog import name_of
+                active = [str(i) for i in UI_ITEM_IDS if self.p._is_active_now({"id":i, "name":name_of(i)})]
+                payload = dict(payload, item_owner=True, active_items=active,
+                               linked_cast=bool(self.p._item_hook("twin_on")))
+            finally:
+                self.p._UIN.reset(token)
         if manifest.get("memory_binding"):
             if event == "on_start" or not self.legacy_active(uid):
                 self.cards[name] = self.item_status.get(name, "未接管")

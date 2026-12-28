@@ -146,8 +146,34 @@ class ItemsMixin:
         if self._item_uses_remaining(item_id) <= 0:
             self._set_item_uses(item_id, duration)
 
+    def _sync_effect_counts(self, active, counts, complete):
+        uses = self._item_uses_table()
+        for iid, (name, cat, action, _) in item_catalog.CATALOG.items():
+            if cat != "consumable" or action not in ("buff","transform","cooldown","free_cast"):
+                continue
+            if name in counts:
+                uses[str(iid)] = counts[name]
+            elif iid == 61 and name in active:
+                uses["61"] = 1
+            elif complete and name not in active and str(iid) in uses:
+                uses[str(iid)] = 0
+        self._state["item_uses"] = uses
+        self._state["active_effects"] = [n for n in active if counts.get(n, 1) > 0]
+
+    def _confirm_item_cast(self, event):
+        pending = self._state.get("item_cast_pending")
+        if not pending or self.dry_run or str(event.get_group_id()) != pending["group"]:
+            return
+        stamp = self._rare_time(event)
+        if not int(pending["ts"]) <= stamp <= time.time()+5 or time.time()-pending["ts"] > 180:
+            return
+        self._state.pop("item_cast_pending", None)
+        if self._state.get("last_bag_ts") == pending["bag"]:
+            self._consume_item_uses(pending["action"])
+            self._consume_bait_uses()
+
     def _consume_item_uses(self, action: str | None = None) -> None:
-        """每发一次抛竿消耗一次「接下来 N 次」效果。
+        """每确认一次抛竿消耗一次「接下来 N 次」效果。
 
         免体力药只扣当前激活的那一件；其他免体力药不扣，等当前件耗尽后再启用。
         action=weave 时，普通抛竿专用的免体力药不扣次数（技能抛竿除外）。
@@ -168,6 +194,8 @@ class ItemsMixin:
                 row = item_catalog.get(int(key))
             except (TypeError, ValueError):
                 row = None
+            if str(key) == "61":  # 复眼由实际掉落或下一份完整生效区校准。
+                continue
             is_free = bool(row and row[2] == "free_cast")
             if is_free:
                 if key != active_id:
@@ -177,6 +205,9 @@ class ItemsMixin:
             uses[key] = remaining - 1
             changed = True
             if remaining - 1 == 0:
+                if row:
+                    self._state["active_effects"] = [name for name in self._state.get("active_effects") or []
+                                                     if name != row[0]]
                 self._log_event(
                     f"[道具] ID{key} 次数用完，可以再次使用",
                     evt="item.expire",
@@ -755,13 +786,15 @@ class ItemsMixin:
                     continue
                 if left > 0:
                     remain.append(left)
+        if self.effective_mode() == "rotate":
+            remain.append(float(self._state.get("harvest_ready_until") or 0) - now)
         if remain and max(remain) >= 600:
             return True
         stamina = self._estimated_stamina()
         cost = self._cast_cost()
         return stamina is not None and cost > 0 and stamina < cost
 
-    def _apply_cooldown_skip(self, seconds: float = 7200.0) -> None:
+    def _apply_cooldown_skip(self, seconds: float = 7200.0, *, credit_stamina=True) -> None:
         """归元：把当前所有技能 CD 前进 N 秒，并补 N 秒自然恢复的体力。"""
         now = time.time()
         delta = max(0.0, float(seconds or 0))
@@ -801,7 +834,7 @@ class ItemsMixin:
         stamina = self._estimated_stamina()
         cap = self._effective_stamina_max()
         gained = 0
-        if stamina is not None and points > 0:
+        if credit_stamina and stamina is not None and points > 0:
             new_stamina = int(stamina) + points
             if cap:
                 new_stamina = min(int(cap), new_stamina)
@@ -1092,24 +1125,22 @@ class ItemsMixin:
         if not await self.cmd_use(str(cand["id"])):
             self._log_event("[免体力] 指令发送失败，取消这次尝试")
             return False
-        if self._last_use_failed:
+        if self.dry_run or self._last_use_failed:
             self._log_event("[免体力] 使用失败，取消这次尝试")
             return False
 
         # 道具生效：允许立刻抛竿，并扣一次持有；按效果里的次数写入剩余次数表
-        items = self._items or self._state.get("items") or []
-        for it in items:
-            if it["id"] == cand["id"] and isinstance(it.get("held"), int) and it["held"] > 0:
-                it["held"] -= 1
-        self._state["items"] = items
+        if self._find_item(cand["id"]) is cand and (cand.get("held") or 0) > 0:
+            cand["held"] -= 1
         self._state["free_cast"] = True
         self._state["free_cast_item_id"] = str(cand["id"])
         self._state["free_cast_scope"] = self._free_scope(cand["id"])
         self._state["cast_pending"] = True
         self._state["next_cast_at"] = time.time() + self.cast_interval
-        self._set_item_uses(cand["id"], parser.parse_effect(
-            str(cand.get("effect") or "")
-        ).get("duration") or 1)
+        if self._item_uses_remaining(cand["id"]) <= 0:
+            self._set_item_uses(cand["id"], parser.parse_effect(
+                str(cand.get("effect") or "")
+            ).get("duration") or 1)
         # 记下“重新使用”的时间：体力不足判定次数耗尽后，只有这之后的
         # 背包确认才允许把次数补回来。
         self._state["last_item_use_ts"] = time.time()
@@ -1375,24 +1406,8 @@ class ItemsMixin:
     async def cmd_discard(self, item_id: str, count: int = 1) -> bool:
         """在群 A 发「@机器人 丢弃 道具ID 数量」。"""
         amount = max(1, int(count or 1))
-        ok = await self._send(
-            self.group_a,
-            f"丢弃 {item_id} {amount}",
-            with_at=True,
-            reason="item.discard",
-        )
-        if ok:
-            row = item_catalog.get(item_id)
-            self._state["last_discard_ts"] = time.time()
-            self._state["discard_pending"] = {
-                "id": str(item_id),
-                "name": str((row[0] if row else "") or ""),
-                "count": amount,
-                "ts": time.time(),
-            }
-            self._state["discard_pending_sent"] = 0.0
-            self._save_state()
-        return ok
+        return await self._send(self.group_a, f"丢弃 {item_id} {amount}", with_at=True,
+                                reason="item.discard")
 
     async def cmd_confirm_discard(self) -> bool:
         """护符等丢弃的二次确认：在群 A 回「@机器人 是」。"""
@@ -1439,8 +1454,9 @@ class ItemsMixin:
             if item_catalog.is_cleanse_effect(effect):
                 continue
 
-            if str(iid) == "48" and self._item_hook("twin_on"):
-                if self._item_hook("guiyuan_needed"):
+            if str(iid) == "48":
+                if (self._item_hook("guiyuan_needed") if self._item_hook("twin_on")
+                        else self._cooldown_skip_needed()):
                     return True
                 continue
             info = parser.parse_effect(effect)
@@ -1510,7 +1526,10 @@ class ItemsMixin:
             info = parser.parse_effect(str(item.get("effect") or ""))
             if self._item_is_free_cast(item, info):
                 return True
-            if info.get("kind") == "restore" and "stamina" in (info.get("targets") or []):
+            if str(item.get("id")) == "48":
+                if self._cooldown_skip_needed():
+                    return True
+            elif info.get("kind") == "restore" and "stamina" in (info.get("targets") or []):
                 return True
         return False
 
@@ -1551,68 +1570,6 @@ class ItemsMixin:
         return used
 
     # -------------------------------------------------- 自动丢弃
-
-    async def _auto_discard_items(self, force: bool = False) -> int:
-        """自动丢弃转化类消耗品/自定义 ID；返回本轮成功发送的条数。"""
-        if not self.enabled:
-            return 0
-        if not self.item_discard_enabled:
-            self._gate_log_once(
-                "item_discard_gate_log_ts", "[丢弃] 自动丢弃已关闭，跳过"
-            )
-            return 0
-        items = self._state.get("items") or []
-        if not items:
-            return 0
-
-        now = time.time()
-        attempted = dict(self._state.get("discard_ts") or {})
-        sent = 0
-        for item in items:
-            held = int(item.get("held") or 0)
-            if held <= 0 or not self._can_discard(item):
-                continue
-            iid = str(item.get("id"))
-            if self._is_active_now(item):
-                if force:
-                    self._log_event(
-                        f"[丢弃] {iid} {item.get('name') or ''} 正在生效中，暂不丢"
-                    )
-                continue
-            if not force and now - float(attempted.get(iid) or 0) < 300:
-                continue
-            attempted[iid] = now
-            self._state["discard_ts"] = attempted
-            self._save_state()
-            if self.dry_run:
-                self._log_event(
-                    f"[干跑] 将丢弃 {iid} {item.get('name') or ''} x{held}"
-                )
-                continue
-            try:
-                batch_max = max(1, int(self._get("item_discard_batch_max", 20) or 20))
-            except (TypeError, ValueError):
-                batch_max = 20
-            todo = min(held, batch_max)
-            self._log_event(
-                f"[丢弃] 发现 {iid} {item.get('name') or ''} x{held}，本轮丢 {todo}"
-            )
-            ok = await self.cmd_discard(iid, todo)
-            if not ok:
-                self._log_event(f"[丢弃] {iid} 发送失败，停止本轮")
-                continue
-            sent += todo
-            item["held"] = max(0, int(item.get("held") or 0) - todo)
-            self._state["items"] = items
-            self._save_state()
-            if int(item.get("held") or 0) <= 0:
-                self._log_event(f"[丢弃] {iid} 已全部丢弃")
-            else:
-                self._log_event(f"[丢弃] {iid} 剩余 {item['held']}，稍后继续")
-        if sent:
-            self._state["items"] = items
-            self._save_state()
-        return sent
 
     async def _maybe_auto_discard(self) -> bool:
         if not self.item_discard_enabled:
@@ -1799,9 +1756,10 @@ class ItemsMixin:
                 self._log_event(f"[决策] {name} 是解除/净化类，不自动使用")
                 continue
 
-            if str(item_id) == "48" and self._item_hook("twin_on"):
-                if self._item_hook("guiyuan_needed"):
-                    plans.append((item_id, "归元，下一竿追加双生"))
+            if str(item_id) == "48":
+                twin = self._item_hook("twin_on")
+                if (self._item_hook("guiyuan_needed") if twin else self._cooldown_skip_needed()):
+                    plans.append((item_id, "归元，下一竿追加双生" if twin else "归元，推进冷却和自然恢复"))
                 continue
             info = parser.parse_effect(effect)
             kind = info["kind"]
@@ -1841,24 +1799,6 @@ class ItemsMixin:
                 continue
 
             duration = int(info.get("duration") or 1)
-            # 归元：立即把所有技能 CD 前进 2 小时并补体力。它不是持续 buff，
-            # parse_effect 可能只给出「恢复体力但恢复量未知」，不能走体力药分支。
-            if (
-                cat_action == "cooldown"
-                and "立即" in effect
-                and ("前进" in effect or "跳过" in effect)
-            ):
-                if self._cooldown_skip_needed():
-                    plans.append((item_id, f"{name}：{effect[:40]}"))
-                else:
-                    self._log_event(
-                        f"[决策] {name} 的 CD 已无长等待，先不用",
-                        evt="item.skip",
-                        uin=self._current_uin(),
-                        item=item_id,
-                        reason="cooldown_not_needed",
-                    )
-                continue
             if self._item_is_free_cast(item, info):
                 # 免体力药只在体力不足时用；但「次数用完」触发的补链要能用下一件，
                 # 不受 shortage/当前体力门槛限制。已有生效中的那件时不续杯。
@@ -1922,7 +1862,9 @@ class ItemsMixin:
         stamina_potion_ids: set[int] = set()
         for item in items.values():
             info = parser.parse_effect(str(item.get("effect") or ""))
-            if self._item_is_free_cast(item, info):
+            if str(item["id"]) == "48":
+                stamina_potion_ids.add(item["id"])
+            elif self._item_is_free_cast(item, info):
                 free_plan_ids.add(item["id"])
             elif info.get("kind") == "restore" and "stamina" in (info.get("targets") or []):
                 stamina_potion_ids.add(item["id"])
@@ -1944,6 +1886,10 @@ class ItemsMixin:
                 decision = await plugins.dispatch("before_item_plan", self._current_uin(), {"items":list(lookup)})
                 if "items" in decision:
                     plans = [lookup[i] for i in decision["items"]]
+        # 同轮归元与普通体力药互斥。接管方可按本次计划选择保留哪一件。
+        if any(i in stamina_potion_ids and str(i) != "48" for i,_ in plans):
+            plans = [(i,reason) for i,reason in plans if str(i) != "48"]
+        plans.sort(key=lambda pair: pair[0] not in (stamina_potion_ids | free_plan_ids))
         # 计划过滤完再按恢复量排序。灵视、业力各自排序，其他道具的位置不变。
         if restores:
             for key in ("spirit", "karma"):
@@ -1961,6 +1907,15 @@ class ItemsMixin:
             if plugins and "before_item_use" in plugins.subs and str(item_id) != "104" and not self.dry_run:
                 if (await plugins.dispatch("before_item_use", self._current_uin(), {"item":str(item_id)})).get("block"):
                     continue
+            if self._find_item(item_id) is not items[item_id] or not self._can_auto_use(items[item_id]):
+                continue
+            info = parser.parse_effect(str(items[item_id].get("effect") or ""))
+            if info["kind"] == "restore" and any(
+                int((self._state.get(k) if self._state.get(k) is not None else baseline) or 0)
+                + int(info["values"].get(k) or 0) > cap
+                for k,baseline,cap in (("spirit",spirit,spirit_cap),("karma",karma,karma_cap))
+                if k in info["targets"]):
+                continue
             before = self._potion_context()
             balances = {key: self._state.get(key) for key in ("spirit", "karma")}
             self._last_use_failed = False
@@ -1994,14 +1949,20 @@ class ItemsMixin:
             # 图鉴可用但文案没读懂的道具也要登记，否则会像寻宝罗盘一样反复使用。
             info = parser.parse_effect(str((items.get(item_id) or {}).get("effect") or ""))
             self._register_item_uses_after_use(item_id, info)
-            effect_text = str((items.get(item_id) or {}).get("effect") or "")
-            if (
-                item_catalog.action(item_id) == "cooldown"
-                and not (str(item_id) == "48" and self._item_hook("twin_on"))
-                and "2 小时" in effect_text
-                and ("前进" in effect_text or "跳过" in effect_text)
-            ):
-                self._apply_cooldown_skip(7200)
+            if str(item_id) == "48":
+                if not self._item_hook("twin_on"):
+                    if self._potion_context()[:4] != before[:4]:
+                        break
+                    self._apply_cooldown_skip(7200, credit_stamina=self._potion_context() == before)
+                if before[3] and self._potion_context()[:4] == before[:4]:
+                    available = self._estimated_stamina()
+                    if available is not None and available >= self._cast_cost():
+                        if self._credit_potion(before, stamina, stamina_max, 0):
+                            rec["stamina"] = self._state.get("stamina")
+                            used_stamina = True
+                if self._find_item(item_id) is not items[item_id]:
+                    break
+                continue
 
             # 每条成功回执单独入账，后续道具超时或被拒不能撤销本件收益。
             if item_id in planned_free:

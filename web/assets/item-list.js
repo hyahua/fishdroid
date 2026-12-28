@@ -136,7 +136,13 @@
             (discardChecked ? " checked" : "") + (discardDisabled ? " disabled" : "") + "></td>" +
           '<td class="il-effect">' + esc(r.effect) +
             '<small>' + esc(source) + (r.mode === "bait" ? " · 自动装饵" : "") +
-            (r.bait_slot > 0 && !r.bait_empty ? " · 已装备" : "") + "</small>" + inherit + "</td>" +
+            (r.bait_slot > 0 && !r.bait_empty ? " · 已装备" : "") + "</small>" +
+            (scope !== "default" && r.discard_pause > Date.now()/1000 ?
+              "<small>暂停丢弃至 " + esc(new Date(r.discard_pause*1000).toLocaleString()) + "</small>" : "") +
+            (scope !== "default" && r.recent && r.recent.length ?
+              "<details><summary>最近操作</summary>" + r.recent.map(function(e) {
+                return "<small>" + esc(new Date(e.ts*1000).toLocaleString()) + " " + esc(e.result) + "</small>";
+              }).join("") + "</details>" : "") + inherit + "</td>" +
           "</tr>";
       });
       html += "</tbody></table></div>";

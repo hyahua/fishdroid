@@ -483,7 +483,7 @@ class RuntimeMixin:
             if priority >= 2 and (uid in self._bite_sending or uid in self._reeling):
                 self._event("debug", "收竿优先，取消低优先级发送")
                 return False
-            if priority >= 2 and (self._pending_charm() and reason != "item.discard_charm"
+            if priority >= 2 and (self._pending_charm() and reason not in ("item.discard_charm", "item.discard")
                                   or self._state.get("giant_wave_cleanse_inflight")
                                   and reason != "auto.giant_wave_cleanse"):
                 return False
@@ -529,10 +529,17 @@ class RuntimeMixin:
             return
         name = item_catalog.name_of(iid)
         text = event.message_str or ""
-        if not name or name not in text:
+        if not name:
             return
-        failed = parser.item_use_failed(text) or parser.item_missing(text, name)
-        if not failed and not re.search(r'使用(?:了|成功)?\s*[「『“"]?'+re.escape(name)+r'(?![\w])', text):
+        missing = parser.item_missing(text, name)
+        generic = re.fullmatch(r"(?:正在钓鱼中?[,，。 ]*)?(?:暂时)?(?:无法|不能|不可)使用道具[。！!~ ]*", text.strip())
+        if name not in text and not generic:
+            return
+        failed = bool(generic or missing or parser.item_use_failed(text)
+                      or re.search(r"请.*再使用|收竿后.*使用|请勿|禁止使用|未使用|未成功|并没有使用", text))
+        if failed:
+            self._log_event(f"[道具] ID{iid} " + ("背包缺货" if missing else "游戏拒绝使用"))
+        if not failed and not re.search(r'(?:成功使用了?|使用了|使用成功)\s*[「『“"]?'+re.escape(name)+r'(?![\w])', text):
             return
         mid = str(getattr(event.message_obj, "message_id", "") or "")
         if mid and mid not in ("0", "-1"):
@@ -554,6 +561,7 @@ class RuntimeMixin:
             return False
         self._using.add(uid)
         try:
+            snapshot = self._potion_context() if str(item_id) == "48" else None
             if not await super().cmd_use(item_id):
                 return False
             pending = self._receipts.get(uid)
@@ -566,6 +574,7 @@ class RuntimeMixin:
             release = RELEASE.get()
             if release:
                 release.set()
+            timed_out = False
             try:
                 timeout = max(20, min(45, self._state.get("reply_seconds", 0)*3))
                 future = pending[-1]
@@ -582,12 +591,23 @@ class RuntimeMixin:
                         timeout -= 7
                 ok = await asyncio.wait_for(future, timeout)
             except asyncio.TimeoutError:
+                timed_out = True
                 self._fault("道具回执超时")
                 ok = False
             self._last_use_failed = not ok
             self._mark_usage(item_id, ok)
+            self._item_history(item_id, "使用成功" if ok else "使用未确认" if timed_out else "使用被拒绝")
+            if ok:
+                self._state["inventory_event_ts"] = time.time()
+            self._save_state()
             if ok and str(item_id) == "48" and not self.dry_run:
-                self._item_hook("arm_twin")
+                if self._potion_context()[:4] == snapshot[:4]:
+                    if self._potion_context() == snapshot:
+                        self._item_hook("arm_twin")
+                    else:
+                        from . import managed_items
+                        if self._item_extension() is managed_items:
+                            self._item_hook("arm_twin", False)
             if not ok:
                 self._log_event(f"[道具] {item_id} 未确认成功，保留库存并暂停重试 120 秒")
             return ok

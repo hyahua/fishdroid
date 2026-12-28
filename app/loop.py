@@ -540,10 +540,6 @@ class LoopMixin:
             if await self._flush_stats():
                 return
 
-        # 3) 自动丢弃转化类消耗品/自定义道具（群 A，@ 机器人）
-        if await self._maybe_auto_discard():
-            return
-
         # 3.5) 阻塞刷新链：钓鱼记录 → 背包 → 道具
         # 保留编织的特殊确认，清除旧版本轮转遗留的单次刷新。
         if self._state.get("harvest_bag_pending") and self.rotate_like() and self.fishing_mode() != "weave":
@@ -656,6 +652,12 @@ class LoopMixin:
 
         # 6) 周期检查道具：buff 到期、灵视/业力可恢复时自动补
         if not (self.rotate_like() and self._bag_is_stale()) and await self._maybe_decide_items():
+            return
+
+        if (not self._state.get("invert_potion_resume")
+                and not self._state.get("better_wangji_pending")
+                and not self._state.get("giant_wave_cleanse_pending")
+                and await self._maybe_auto_discard()):
             return
 
         # 7) 饵仓空着先装饵，装完这轮不抛

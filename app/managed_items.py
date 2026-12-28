@@ -127,12 +127,15 @@ def twin_on(p):
             and can_cast(p, uid))
 
 
-def arm_twin(p):
+def arm_twin(p, credit_stamina=True):
     if p.dry_run or not twin_on(p):
         return
     if not (p._state.get(TWIN_KEY) or {}).get("wangji"):
         p._state[TWIN_KEY] = dict(stage="armed",uid=p._current_uin(),group=str(p.group_b))
-    p._apply_cooldown_skip(7200)
+    if credit_stamina:
+        p._apply_cooldown_skip(7200)
+    else:
+        p._apply_cooldown_skip(7200, credit_stamina=False)
     p._log_event("[归元] 使用成功，下一次抛竿追加双生")
     p._save_state()
 
@@ -276,6 +279,7 @@ def reject_twin(p,job,ready):
                 state[key]=job["before"][key]
             else:
                 state.pop(key,None)
+    state.pop("item_cast_pending", None)
     state.setdefault("cd_ready",{})["双生"]=ready
     state.update(phase="cooldown",cast_pending=True,next_cast_at=ready)
     if job.get("need_bag"):

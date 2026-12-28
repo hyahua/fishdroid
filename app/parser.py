@@ -314,9 +314,11 @@ def parse_discard_done(text: str) -> tuple[str, int] | None:
     if not match:
         return None
     try:
-        count = max(1, int(match.group(2)))
+        count = int(match.group(2))
+        if count <= 0:
+            return None
     except (TypeError, ValueError):
-        count = 1
+        return None
     return match.group(1).strip(), count
 
 
@@ -766,7 +768,7 @@ def split_active_section(text: str) -> str:
     # 优先处理 OCR 把分栏压成一行的格式。
     match = re.search(
         r"生效中\s*\d*\s*[件项个]?\s*(.*?)"
-        r"(?=(?:消耗品|鱼饵|护符|材料|其他|代币|货币)\s*\d*\s*[件项个]?|$)",
+        r"(?=(?:消耗品|鱼饵|护符(?!\s*(?:位|[<＜]))|材料|其他|代币|货币)(?:\s*\d+\s*[件项个]|(?=\s*(?:\n|$)))|$)",
         raw,
         re.S,
     )
@@ -802,6 +804,24 @@ def has_active_section(text: str) -> bool:
     )
 
 
+def active_snapshot(text: str):
+    """Return matched effects, remaining turns and whether all cards were identified."""
+    from . import item_catalog
+    seg = split_active_section(text)
+    header = re.search(r"生效中\s*(\d+)\s*[件项个]", text)
+    names = active_names(text)
+    left = {}
+    # Only associate a count directly following its own label (夜航 ≠ 夜航灯).
+    for name in names:
+        m = re.search(re.escape(name) + r"[\s:*：】」』]*剩余\s*(\d+)\s*[/／]\s*(\d+)", seg)
+        if m and 0 <= int(m[1]) <= int(m[2]) <= 999:
+            left[name] = int(m[1])
+    slots = re.findall(r"护符\s*位", seg)
+    charms = [n for n in names if item_catalog.is_charm(item_catalog.id_by_name(n))]
+    complete = bool(header and int(header[1]) == len(names) and len(slots) == len(charms))
+    return names, left, complete
+
+
 def active_remaining(text: str, name: str) -> int:
     """从「生效中」段落里取某个道具的剩余次数（长明 剩余3/6 → 3）。"""
     seg = split_active_section(text)
@@ -809,7 +829,7 @@ def active_remaining(text: str, name: str) -> int:
         return 0
     pattern = (
         re.escape(str(name))
-        + r"[^\n]{0,30}?剩余\s*(\d+)\s*(?:/\s*\d+)?"
+        + r"[\s:*：】」』]*剩余\s*(\d+)\s*(?:/\s*\d+)?"
     )
     match = re.search(pattern, seg)
     if not match:
@@ -945,6 +965,7 @@ def parse_bag(boxes: list[dict[str, Any]] | str) -> list[dict[str, Any]]:
         items.append(
             {
                 "id": item_id,
+                "ocr_name": name.strip(),
                 "name": row["name"],
                 "effect": row["effect"],
                 "held": held,
@@ -989,6 +1010,7 @@ def parse_bag(boxes: list[dict[str, Any]] | str) -> list[dict[str, Any]]:
             items.append(
                 {
                     "id": iid,
+                    "ocr_name": text.strip(), "name_only": True,
                     "name": row["name"],
                     "effect": row["effect"],
                     "held": _to_int(stock.group(1)),
@@ -1091,6 +1113,7 @@ def _parse_bag_by_text(text: str) -> list[dict[str, Any]]:
         items.append(
             {
                 "id": item_id,
+                "ocr_name": name_match.group(1) if name_match else "",
                 "name": row["name"],
                 "effect": row["effect"],
                 "held": _to_int(stock.group(1)) if stock else None,

@@ -459,7 +459,7 @@ class RareEffectsMixin:
         failed = missing or parser.item_use_failed(text)
         if failed and not missing and "罐装净潮" not in text:
             return False
-        if not failed and not re.search(r'使用(?:了|成功)?\s*[「『"]?罐装净潮', text):
+        if not failed and not re.search(r'(?:成功使用了?|使用了|使用成功)\s*[「『"]?罐装净潮', text):
             return False
         state["giant_wave_cleanse_inflight"] = False
         if sent_ts and state.get("wave_clear_ts", 0) < sent_ts:

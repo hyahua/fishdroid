@@ -219,7 +219,7 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         b"from .plugins_530 import", f"from .{module} import".encode()
     )
     # Older installers retain unversioned platform files, including previous manual patches.
-    for basename in ("records", "auto_shop", "fast_events", "item_extensions", "private_update", "plugin_install", "plugin_api5"):
+    for basename in ("messages", "records", "auto_shop", "fast_events", "item_extensions", "private_update", "plugin_install", "plugin_api5"):
         versioned = basename + "_" + version.replace(".", "_")
         filename = f"app/{versioned}.py"
         pc[filename] = pc[f"app/{basename}.py"]
@@ -245,6 +245,17 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
     shared.add(target)
     pc["app/main.py"] = pc["app/main.py"].replace(b"from .sender import SenderMixin",
         f"from .{name} import SenderMixin".encode())
+    # Older installers restore parser.py. Bind the signed parser before loading mixins.
+    parser_name = "parser_" + version.replace(".", "_")
+    parser_path = "app/" + parser_name + ".py"
+    pc[parser_path] = pc["app/parser.py"]
+    shared.add(parser_path)
+    marker = b"from .item_extensions_"
+    bootstrap = (f"import sys as _sys\nfrom . import {parser_name} as parser\n"
+                 '_sys.modules[__package__ + ".parser"] = parser\n'
+                 '_sys.modules[__package__].parser = parser\n\n').encode()
+    assert marker in pc["app/main.py"]
+    pc["app/main.py"] = pc["app/main.py"].replace(marker, bootstrap + marker, 1)
     android = {"fish-new/" + n: pc[n] for n in sorted(shared)}
     suffix = version.replace(".", "_")
     qr = ROOT / "platforms/windows/qr_compat.py"

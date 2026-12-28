@@ -832,6 +832,11 @@ class MessagesMixin:
                     self._log_event(f"[{label}] +{delta} -> {self._state[key]}")
 
         # 优先处理净化回执，避免带图片或状态提示的回复被其他分支提前消费。
+        if (at_me and group_id == self.group_b and self._all_mentioned(event) == [self._current_uin()]
+                and self._item_uses_remaining(61) and re.search(r"复眼.{0,10}(?:已触发|生效，.*翻倍|已消耗|触发，.*翻倍)", text)):
+            self._state["item_uses"]["61"] = 0
+            self._state["active_effects"] = [n for n in self._state.get("active_effects") or [] if n != "复眼"]
+            self._save_state()
         if at_me and group_id == self.group_a and self._rare_receipt(text, event):
             return
 
@@ -1060,59 +1065,6 @@ class MessagesMixin:
                 )
             return
 
-        # 丢弃护符等道具的二次确认：游戏先问“确定吗（回复「是」确认）”，
-        # 只有本账号最近确实发过丢弃才回，避免误回别人的确认。
-        discard_name = parser.parse_discard_confirm(text)
-        if discard_name and at_me:
-            pending = self._state.get("discard_pending")
-            try:
-                age = time.time() - float(
-                    (pending or {}).get("ts") or self._state.get("last_discard_ts") or 0
-                )
-            except (TypeError, ValueError):
-                age = 999.0
-            if not isinstance(pending, dict) or not pending or age > 120:
-                self._log_event(
-                    f"[丢弃] 收到确认提示但没有本账号的待丢弃记录：{discard_name}"
-                )
-                return
-            now_ts = time.time()
-            last_sent = float((pending or {}).get("sent_ts") or 0)
-            if now_ts - last_sent < 10:
-                return
-            if await self.cmd_confirm_discard():
-                pending["sent_ts"] = now_ts
-                self._state["discard_pending"] = pending
-                self._save_state()
-                self._log_event(
-                    f"[丢弃] 二次确认：{discard_name}，已回复「是」",
-                    evt="item.discard_confirm",
-                    uin=self._current_uin(),
-                    item=str(pending.get("id") or ""),
-                    name=discard_name,
-                )
-            else:
-                self._log_event(f"[丢弃] 二次确认发送失败：{discard_name}")
-            return
-
-        discard_done = parser.parse_discard_done(text)
-        if discard_done and at_me:
-            name, count = discard_done
-            pending = self._state.get("discard_pending") or {}
-            if isinstance(pending, dict) and (
-                not pending.get("name") or str(pending.get("name")) == name
-            ):
-                self._state["discard_pending"] = {}
-                self._save_state()
-            self._log_event(
-                f"[丢弃] 完成：{name} ×{count}",
-                evt="item.discard_done",
-                uin=self._current_uin(),
-                name=name,
-                count=count,
-            )
-            return
-
         # 轮转/编织：游戏回 CD 剩余秒数（被拒提示「【丰收】CD中(N秒)」等格式）
         # → 用实际剩余秒数校准排期。按变体记 ready 时间；丰收 兼容写 harvest_ready_until。
         cd_text = text
@@ -1125,6 +1077,8 @@ class MessagesMixin:
             if not at_me:
                 self._log_event("[CD校准] 非@我，忽略（可能是别人的丰收）")
                 return
+            if group_id == self.group_b:
+                self._state.pop("item_cast_pending", None)
             variant, wait = cd_hit
             now = time.time()
             ready = now + wait + 2   # +2s 缓冲，避免到点立刻抛又被拒
@@ -1211,6 +1165,7 @@ class MessagesMixin:
                     reason="shortage_duplicate",
                 )
                 return
+            self._state.pop("item_cast_pending", None)
             await self._handle_shortage(shortage)
             return
 
@@ -1281,7 +1236,7 @@ class MessagesMixin:
                         uin=self._current_uin(),
                         level=rod_level,
                     )
-            self._consume_bait_uses()
+            self._confirm_item_cast(event)
             if self._state.get("cast_cost_seen"):
                 if parser.has_permanent_cast_cost(text):
                     self._state["cast_cost_seen_ts"] = time.time()
