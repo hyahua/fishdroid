@@ -28,6 +28,10 @@ class InvertGate(unittest.IsolatedAsyncioTestCase):
                      "_send_rare_effect_cleanse", "_process_refresh_chain"):
             setattr(p, name, AsyncMock(return_value=False))
 
+    async def asyncSetUp(self):
+        # Python 3.10 creates the test task before running synchronous setUp.
+        self.p._UIN.set(t.A)
+
     async def test_old_flags_and_recent_cast_cannot_bypass_start(self):
         p = self.p
         p._state["last_cast_ts"] = time.time() - 20

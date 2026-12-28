@@ -17,7 +17,7 @@ from . import item_catalog, ocr, parser, snapshots
 from .components import Image, download_image_by_url
 from .config import PLUGIN_NAME
 from .logutil import logger
-from .state import DATA_ROOT, PHASE_COOLDOWN
+from .state import DATA_ROOT, PHASE_COOLDOWN, PHASE_WAIT_BITE
 
 class RecordsMixin:
 
@@ -436,17 +436,37 @@ class RecordsMixin:
                     "karma": self._state.get("karma"),
                     "spirit": self._state.get("spirit"),
                 }
+                cycle = (self._state.get("last_cast_ts"), self._state.get("last_shortage_ts"))
                 used = await self._decide(rec, allow_refresh=False, skip_bait=True)
+                if (self._state.get("phase") == PHASE_WAIT_BITE or cycle !=
+                        (self._state.get("last_cast_ts"), self._state.get("last_shortage_ts"))):
+                    self._log_event("[刷新链] 已换竿或出现新体力不足，保留当前排期")
+                    return
                 if refresh_reason == "item_counter":
                     self._state["free_cast_force"] = False
                     self._state["free_cast_exhausted_ts"] = 0.0
                 shortage_chain = refresh_reason in ("shortage", "starhole_items")
+                # 背包可能已确认尚有免消耗次数，无须再吃第二件。
+                free = bool(self._active_free_cast_id()) if shortage_chain else False
+                ready = bool(used or free)
+                if shortage_chain and self.effective_mode() == "invert" and not free:
+                    available = self._estimated_stamina()
+                    if available is not None:
+                        rec["stamina"] = int(available)
+                        if available < self._cast_cost():
+                            ready = False
+                            # 旧背包还有药，新背包已耗尽，按星孔原规则切换。
+                            if (refresh_reason == "starhole_items" and not used and items
+                                    and self.fishing_mode() == "starhole" and self.enabled
+                                    and not self.dry_run and not self._has_usable_stamina_items()):
+                                await self.starhole_to_rotate()
+                                return
                 # 道具/记录维护完就继续抛竿，直到游戏明确提示体力不足；
                 # 只有体力不足链且没用到体力道具时，才按真实体力等恢复。
                 self._schedule_next_cast(
                     rec,
-                    cast_now=(bool(used) or not shortage_chain),
-                    respect_stamina=(shortage_chain and not used),
+                    cast_now=(ready or not shortage_chain),
+                    respect_stamina=(shortage_chain and not ready),
                 )
                 self._log_event(
                     "[刷新链] 背包已刷新，道具决策完成",

@@ -1129,6 +1129,37 @@ class ItemsMixin:
     def _clear_stamina_shortage(self) -> None:
         self._state["stamina_shortage_ts"] = 0.0
 
+    def _potion_context(self):
+        s = self._state
+        return (self.fishing_mode(), s.get("last_cast_ts"), s.get("last_shortage_ts"),
+                s.get("stamina_shortage_ts"), s.get("stamina_ts"), s.get("stamina"))
+
+    def _credit_potion(self, before, stamina, cap, gain):
+        """只记已确认的一瓶。回执期间游戏给出的新体力优先于本地推算。"""
+        s = self._state
+        current = self._potion_context()
+        if current[:4] != before[:4] or s.get("phase") == PHASE_WAIT_BITE:
+            self._log_event("[体力药] 已换竿或出现新体力不足，跳过旧轮续抛")
+            return False
+        if current == before:
+            value = int(stamina) + gain
+            if value > cap:
+                s["stamina_overflow_used"] = True
+            self._mark_stamina(value, cap, source="item")
+            self._log_event(f"[道具] 体力 {stamina} -> {value}（+{gain}）")
+        else:
+            value = s.get("stamina")
+            if value is not None and value > cap:
+                s["stamina_overflow_used"] = True
+            self._log_event(f"[体力药] 采用新体力回执 {value}，不重复加药量")
+        self._clear_stamina_shortage()
+        if (before[3] and self.fishing_mode() == "invert" and value is not None
+                and value >= self._cast_cost()):
+            # 只授权本次续抛。真正发竿成功后再开始连续状态。
+            s["invert_potion_resume"] = [before[1], before[2]]
+        self._save_state()
+        return True
+
     def _best_stamina_item(self, items: list[dict], stamina, stamina_max: int,
                            cost: int, allow_without_shortage: bool = False) -> tuple[dict, int] | None:
         """选体力药：不溢出优先，再从低品质到高品质用（灰→绿→蓝→紫→金）。
@@ -1308,29 +1339,20 @@ class ItemsMixin:
             f"[体力药] {int(stamina)} 不足 {cost}，用 {item['id']} "
             f"{item.get('name') or ''}（{item_catalog.quality_label(item.get('id'), gain)}）补 {gain}"
         )
+        before = self._potion_context()
         if not await self.cmd_use(str(item["id"])):
             self._log_event("[体力药] 指令发送失败，先不用了")
             return False
-        if self._last_use_failed:
+        if self.dry_run or self._last_use_failed:
             self._log_event("[体力药] 使用失败，先不用了")
             return False
 
         # 消息等待期间可能已经换了新背包，不用决策时的整份旧库存回写。
         if self._find_item(item["id"]) is item and (item.get("held") or 0) > 0:
             item["held"] -= 1
-        overflow = int(stamina) + gain - int(stamina_max)
-        if overflow > 0:
-            self._state["stamina_overflow_used"] = True
-            new_stamina = int(stamina) + gain
-            self._log_event(
-                f"[体力药] 溢出使用：{int(stamina)}/{stamina_max} +{gain}"
-                f" -> {new_stamina}（超出 {overflow}），"
-                "锁定到下次体力不足"
-            )
-        else:
-            new_stamina = min(stamina_max, int(stamina) + gain)
-        self._mark_stamina(new_stamina, stamina_max)
-        self._clear_stamina_shortage()
+        if not self._credit_potion(before, stamina, stamina_max, gain):
+            return False
+        new_stamina = self._state.get("stamina")
         self._state["cast_pending"] = True
         self._state["phase"] = PHASE_COOLDOWN
         self._state["next_cast_at"] = time.time() + self.cast_interval
@@ -1915,10 +1937,6 @@ class ItemsMixin:
                                     and info.get("kind") == "restore"):
                 stamina_ids.add(item["id"])
         used_stamina = False
-        stamina_gain = 0
-        spirit_gain = 0
-        karma_gain = 0
-
         plugins = getattr(self, "plugins", None)
         if plans and plugins and "before_item_plan" in plugins.subs and not self.dry_run:
             lookup = {str(i): (i, reason) for i, reason in plans}
@@ -1943,11 +1961,13 @@ class ItemsMixin:
             if plugins and "before_item_use" in plugins.subs and str(item_id) != "104" and not self.dry_run:
                 if (await plugins.dispatch("before_item_use", self._current_uin(), {"item":str(item_id)})).get("block"):
                     continue
+            before = self._potion_context()
+            balances = {key: self._state.get(key) for key in ("spirit", "karma")}
             self._last_use_failed = False
             self._log_event(f"[决策] 使用 {item_id}：{reason}")
             if not await self.cmd_use(str(item_id)) and not self.dry_run:
-                self._log_event("[决策] 指令发送失败，本轮停止")
-                return False
+                self._log_event(f"[决策] 道具 {item_id} 未成功，停止后续操作，保留已确认收益")
+                break
 
             if self.dry_run or not self.enabled:
                 # 干跑不会真的发消息，但保留与真实路径一致的“用过体力类道具”
@@ -1964,9 +1984,7 @@ class ItemsMixin:
 
             if self._last_use_failed:
                 self._log_event("[决策] 上一条使用失败，本轮停止")
-                return False
-            if item_id in stamina_ids:
-                used_stamina = True
+                break
 
             # 本地扣数，避免同一件道具被连续重复使用
             for it in items.values():
@@ -1985,53 +2003,33 @@ class ItemsMixin:
             ):
                 self._apply_cooldown_skip(7200)
 
-            # 立刻把恢复量记进本地状态，否则排期"立即抛竿"会被体力检查拦住
+            # 每条成功回执单独入账，后续道具超时或被拒不能撤销本件收益。
+            if item_id in planned_free:
+                self._clear_stamina_shortage()
+                used_stamina = True
             if info.get("kind") == "restore":
                 vals = info.get("values") or {}
-                tg = info.get("targets") or []
-                if "stamina" in tg:
-                    stamina_gain += int(vals.get("stamina") or 0)
-                if "spirit" in tg:
-                    spirit_gain += int(vals.get("spirit") or 0)
-                if "karma" in tg:
-                    karma_gain += int(vals.get("karma") or 0)
-
-            # items 引用原行。回执等待期间若已收到新背包，不能覆盖或继续旧计划。
+                targets = info.get("targets") or []
+                gain = int(vals.get("stamina") or 0)
+                if "stamina" in targets and gain and stamina is not None and stamina_max:
+                    if not self._credit_potion(before, stamina, stamina_max, gain):
+                        break
+                    rec["stamina"] = self._state.get("stamina")
+                    used_stamina = True
+                for key, baseline, cap, label in (("spirit", spirit, spirit_cap, "灵视"),
+                                                   ("karma", karma, karma_cap, "业力")):
+                    amount = int(vals.get(key) or 0)
+                    if key not in targets or not amount or baseline is None:
+                        continue
+                    old = balances[key]
+                    if self._state.get(key) == old:
+                        current = baseline if old is None else old
+                        self._state[key] = min(cap, int(current) + amount)
+                        self._state["values_ts"] = time.time()
+                        self._log_event(f"[道具] {label} {current} -> {self._state[key]}（+{amount}）")
             self._save_state()
             if self._find_item(item_id) is not items[item_id]:
                 break
-
-        # 把本批道具的收益落到状态里
-        if stamina_gain and stamina is not None and stamina_max:
-            overflow = int(stamina) + stamina_gain - int(stamina_max)
-            if overflow > 0:
-                self._state["stamina_overflow_used"] = True
-                new_stamina = int(stamina) + stamina_gain
-                self._log_event(
-                    f"[道具] 体力 {stamina} +{stamina_gain} -> {new_stamina}，"
-                    f"溢出 {overflow}，"
-                    "锁定到下次体力不足"
-                )
-            else:
-                new_stamina = min(int(stamina_max), int(stamina) + stamina_gain)
-            self._mark_stamina(new_stamina, stamina_max)
-            rec["stamina"] = new_stamina
-            self._log_event(f"[道具] 体力 {stamina} -> {new_stamina}（+{stamina_gain}）")
-        if spirit_gain and spirit is not None:
-            self._state["spirit"] = min(spirit_cap, int(spirit) + spirit_gain)
-            self._log_event(f"[道具] 灵视 {spirit} -> {self._state['spirit']}（+{spirit_gain}）")
-        if karma_gain and karma is not None:
-            self._state["karma"] = min(karma_cap, int(karma) + karma_gain)
-            self._log_event(f"[道具] 业力 {karma} -> {self._state['karma']}（+{karma_gain}）")
-        if stamina_gain or spirit_gain or karma_gain:
-            if spirit_gain or karma_gain:
-                self._state["values_ts"] = time.time()
-            self._save_state()
-
-        if used_stamina:
-            # 一件道具对应一次体力不足；下次再缺体力必须等新的游戏提示，
-            # 避免周期决策在拾光生效/刚用完时继续补第二件。
-            self._clear_stamina_shortage()
 
         if self._state.get("free_cast_force"):
             # 本轮补链已决策：不管有没有找到下一件，都清掉标记，回去继续抛竿

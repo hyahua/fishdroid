@@ -651,6 +651,9 @@ class LoopMixin:
 
         if self._item_hook("twin_wait"):
             return
+        if self._item_lock().locked():
+            return  # 同一批道具尚在等回执，不提前抢抛
+
         # 6) 周期检查道具：buff 到期、灵视/业力可恢复时自动补
         if not (self.rotate_like() and self._bag_is_stale()) and await self._maybe_decide_items():
             return
@@ -691,7 +694,7 @@ class LoopMixin:
         # 免消耗不应被这个门槛拖住：在可抛状态把过远的排期拉回当前。
         if (
             free
-            and self.fishing_mode() == "invert"
+            and self.effective_mode() == "invert"
             and self._state.get("phase") in (PHASE_IDLE, PHASE_COOLDOWN)
         ):
             now_ts = time.time()
@@ -710,8 +713,12 @@ class LoopMixin:
         if invert and time.time() < float(self._state.get("next_cast_at") or 0):
             return
         start_burst = invert and not self._state.get("invert_burst")
+        resume = self._state.get("invert_potion_resume")
+        potion = start_burst and resume == [
+            self._state.get("last_cast_ts"), self._state.get("last_shortage_ts")
+        ] and not self._stamina_shortage_seen()
         if start_burst and not free:
-            gate = self.invert_min_cast_stamina
+            gate = cost if potion else self.invert_min_cast_stamina
             cap = self._effective_stamina_max()
             if cap and int(cap) < cost:
                 # 上限连一竿都付不起：不要再发抛竿换“体力不足”。
@@ -875,7 +882,7 @@ class LoopMixin:
         # 发送失败、插件延期或游戏在发送途中回报体力不足时，不得提前进入连续状态。
         shortage_before = self._state.get("last_shortage_ts")
         cast_ok = await self.cmd_cast(reason="auto.cast", action=action)
-        if mode == "invert" and self._state.get("last_shortage_ts") != shortage_before:
+        if self.effective_mode() == "invert" and self._state.get("last_shortage_ts") != shortage_before:
             return
         if cast_ok and self._item_hook("twin_wait"):
             return
@@ -891,14 +898,16 @@ class LoopMixin:
             self._log_event("[抛竿] 发送明确失败，60s 后重试")
             return
         if cast_ok and not self.dry_run:
+            self._state.pop("invert_potion_resume", None)
             if start_burst and mode == "invert" and (free or stamina_now is not None):
                 self._state["invert_burst"] = True
                 self._state["invert_burst_started_ts"] = time.time()
                 self._log_event(
                     "[倒转] 免消耗药生效，进入连续抛竿" if free else
+                    f"[倒转] 体力药已确认，当前 {int(stamina_now)}，继续本轮抛竿" if potion else
                     f"[倒转] 起抛体力 {gate} 已达标（当前 {int(stamina_now)}），进入连续抛竿直到体力耗尽",
                     evt="cast.burst_start", uin=self._current_uin(),
-                    reason="free_cast" if free else "stamina", stamina=stamina_now,
+                    reason="free_cast" if free else "potion" if potion else "stamina", stamina=stamina_now,
                     gate=self.invert_min_cast_stamina, cost=cost,
                 )
             elif mode != "invert":
