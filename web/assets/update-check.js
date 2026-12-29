@@ -219,6 +219,55 @@
     ".fd-modal-body #auto524 .card{padding:12px}.diag524 details{margin:12px 0}.diag524 p{overflow-wrap:anywhere}"+
     "[data-list=accounts] [data-act=bag]{display:none!important}";
   const all=(s,node)=>Array.from(node.querySelectorAll(s));
+  // PC 与移动版的原始表单分别维护，热更只增强共享的群指令编辑器。
+  function shortcutEditor(host){
+    const wrap=host.firstElementChild;
+    if(!wrap||wrap.dataset.shortcuts)return;
+    const form=wrap.querySelector(".fd-account-form");
+    if(!form)return;
+    const [name,command,reply]=all("input",form);
+    if(!reply)return;
+    wrap.dataset.shortcuts="1";
+    const hint=wrap.querySelector(".fd-hint");
+    if(hint)hint.textContent="只填名称和对应指令。发消息时在名称前加 /，要指定账号就接着 @ 群成员。原有整句口令仍可使用。";
+    name.closest("label").querySelector(".fd-field-label").textContent="指令名称";
+    name.placeholder="昨日收益";
+    command.placeholder="收益 y";
+    reply.placeholder="可选，留空不额外回复";
+    const preview=document.createElement("div");
+    preview.setAttribute("aria-live","polite");
+    preview.style.cssText="margin-top:10px;line-height:1.7;overflow-wrap:anywhere";
+    form.after(preview);
+    function render(){
+      const word=name.value.trim().replace(/^[/／]\s*/,"")||"昨日收益";
+      const target=command.value.trim().replace(/^指令\s*[:：]\s*/,"").replace(/^[/／]\s*/,"")||"收益 y";
+      const [head,...args]=target.split(/\s+/);
+      const fixed=args.some(t=>/^(?:[@＠](?:a|s|自己|全部|all|self)|[［\[]QQ号[］\]]|[1-9]\d{4,11}(?:[,，][1-9]\d{4,11})*)$/i.test(t));
+      const required=/^(发送|切换|切换模式)$/.test(head)&&!fixed;
+      const examples=[];
+      if(!required)examples.push("/"+word);
+      if(!fixed&&!/^(fish|祭品|献祭|offer|offering)$/i.test(head))examples.push("/"+word+" @花花");
+      preview.replaceChildren();
+      const title=document.createElement("strong");
+      title.textContent="使用预览";
+      preview.append(title);
+      for(const example of examples){
+        const code=document.createElement("code");
+        code.textContent=example;
+        code.style.cssText="display:block;white-space:pre-wrap;font-size:inherit";
+        preview.append(code);
+      }
+    }
+    form.addEventListener("input",render);
+    // 编辑、取消和保存成功会由原编辑器直接赋值，不产生 input 事件。
+    wrap.addEventListener("click",()=>queueMicrotask(render));
+    new MutationObserver(render).observe(wrap.lastElementChild,{childList:true});
+    render();
+  }
+  for(const host of all('[data-list="commands_config"]',document)){
+    new MutationObserver(()=>shortcutEditor(host)).observe(host,{childList:true});
+    shortcutEditor(host);
+  }
   const accountGroups=[
     ["基础信息与管理员","display_name enabled dry_run group_a group_b game_bot_qq admin_qq"],
     ["钓鱼模式与体力","fishing_mode stamina_cost stamina_regen_seconds stamina_max invert_min_cast_stamina custom_cast_command custom_trigger_stamina custom_cast_cost custom_interval_seconds custom_wait_bite rotate_record_every rotate_harvest_cd_minutes weave_stamina_cost weave_harvest_cd_minutes starhole_charm_rotate starhole_charm_invert starhole_return_stamina"],

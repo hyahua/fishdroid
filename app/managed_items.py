@@ -285,7 +285,8 @@ def reject_twin(p,job,ready):
     state.pop("item_cast_pending", None)
     state.setdefault("cd_ready",{})["双生"]=ready
     state.update(phase="cooldown",cast_pending=True,next_cast_at=ready,
-                 last_twin_reject_ts=time.time())
+                 last_twin_reject_ts=time.time(),
+                 twin_reject_seq=state.get("twin_reject_seq", 0)+1)
     if job.get("need_bag"):
         state["harvest_bag_pending"]=True
     if job["retry"]:

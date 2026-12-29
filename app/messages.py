@@ -280,6 +280,12 @@ class MessagesMixin:
         text0 = (event.message_str or "").strip()
         # 有些协议端把「@机器人」渲染成纯文本开头；/收益、/fish 等指令要能剥掉它
         command_text = self._normalize_event_text(event, text0)
+        # 普通事件仍使用原始文本和 At 组件。只有账号参数需要保留提及的位置。
+        command_input = text0
+        if sender != self.game_bot and text0:
+            command_input = self._command_input(event, text0)
+            if re.match(r"^[\/／]收益(?:\s|$)", command_input):
+                command_text = " ".join(command_input.split())
         whitelisted = group_id in (self.group_a, self.group_b)
 
         mid = ""
@@ -401,7 +407,7 @@ class MessagesMixin:
 
         # 群指令：/切换 与「句子=指令」映射。仅管理员 + 白名单群，多账号只执行一次。
         try:
-            if await self.handle_text_command(event, text0, whitelisted):
+            if await self.handle_text_command(event, command_input, whitelisted):
                 return
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[{PLUGIN_NAME}] 群指令处理异常: {type(e).__name__}: {e}")

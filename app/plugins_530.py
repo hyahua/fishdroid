@@ -175,6 +175,8 @@ class PluginAPI3:
 
     def refresh_commands(self):
         """Publish only names of enabled, explicitly opted-in commands to each adapter."""
+        from .commands import shortcut_heads
+        shortcuts = shortcut_heads(self.p._get("custom_sentence_map", ""))
         self.all_group_commands = {}
         for name in self.subs.get("on_command", ()):
             m = self.entries[name]
@@ -192,6 +194,8 @@ class PluginAPI3:
             if not re.fullmatch("[0-9]+",uid):
                 continue
             rules = {}
+            if shortcuts:
+                rules["/shortcuts"] = shortcuts
             for name,commands in self.all_group_commands.items():
                 if self.active(name,uid) and self.cross_group(name,uid):
                     rules[name] = list(commands) + list(self.entries[name].get("aliases",{}))
@@ -2861,7 +2865,7 @@ class PluginMixin(v4.StrategyMixin):
         finally:
             self._UIN.reset(token)
 
-    async def _plugin_command(self, uid, event, group, raw):
+    async def _plugin_command(self, uid, event, group, raw, *, shortcut=False):
         p = self.plugins
         parts = raw.split(maxsplit=1)
         if not parts:return False
@@ -2869,12 +2873,20 @@ class PluginMixin(v4.StrategyMixin):
         parts[0] = parts[0].replace("\u200b","").lstrip("\ufeff")
         if parts[0].startswith("／"):
             parts[0] = "/" + parts[0][1:]
-        for n in p.subs.get("on_command",()):
-            command = p.entries[n].get("aliases",{}).get(parts[0],parts[0])
-            if (command in p.entries[n]["commands"] and p.active(n,uid)
-                    and p.command_permitted(n,uid,str(group),command,sender)):
-                parts[0] = command
-                break
+        names = [parts[0]]
+        if shortcut:
+            name = parts[0].lstrip("/／")
+            names = ["/"+name, name]
+        for word in names:
+            for n in p.subs.get("on_command",()):
+                command = p.entries[n].get("aliases",{}).get(word,word)
+                if (command in p.entries[n]["commands"] and p.active(n,uid)
+                        and p.command_permitted(n,uid,str(group),command,sender)):
+                    parts[0] = command
+                    break
+            else:
+                continue
+            break
         else:
             return False
         if not self.enabled or self.dry_run or not self._console_allowed(event):

@@ -27,6 +27,8 @@ class Items(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         p = self.p
+        # Python 3.10 的异步测试上下文不会继承同步 setUp 中设置的账号。
+        p._UIN.set(A)
         p._all_uins = lambda: [A, B]
         p.plugins = self.h = ConsolePlugins(p, self.root)
         p._state.update(last_bag_ts=time.time(), stamina_shortage_ts=time.time())

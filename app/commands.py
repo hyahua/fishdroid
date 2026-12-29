@@ -13,7 +13,7 @@
 
   · `指令:` 前缀可省；`;回复:` / `|回复:` 可省
   · `[QQ号]` / `［QQ号］` 替换为当前处理这条消息的机器人号
-  · 整句精确匹配（trim 后相等），不做包含/正则
+  · 原句精确匹配；加斜杠后可以在口令后补参数，例如「昨日收益=收益 y」
   · 新写法（不带 `指令:`）不写回复词时默认不额外回复；
     旧写法 `指令:切换 ...` 保留原来的默认切换提示
 """
@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import re
 
-from .components import Plain
+from .components import At, Plain
 from .logutil import logger
 from .modes import MODE_LABELS, normalize_mode
 from .send_text import send_text_multi
@@ -37,6 +37,53 @@ DISABLE_WORDS = {"关", "关闭", "关掉", "停", "停用", "停止", "off", "f
 
 SELF_TARGETS = {"@s", "＠s", "@self", "＠self", "@自己", "＠自己"}
 ALL_TARGETS = {"@a", "＠a", "@all", "＠all", "@全部", "＠全部"}
+
+# 仅指令解析使用。游戏回执、献祭原文和协议消息不做替换。
+_QQ = re.compile(r"[1-9][0-9]{4,11}")
+_CQ_AT = re.compile(r"\[CQ:at,([^\]]*)\]", re.I)
+_RICH_AT = re.compile(
+    r"\[(?:At:|@)([0-9]+)\]|<@!?([0-9]+)>|"
+    r"\[[^\]\n]{1,80}\]\([^)\n]*?[?&](?:at_tinyid|uin|qq)=([0-9]+)(?=[&)#])[^)\n]*\)|"
+    r"[@＠][^\s@＠()（）]{1,40}[(（]([0-9]+)[)）]", re.I)
+_ARG_AT = re.compile(r"(?<![^\s,，])[@＠]([^\s,，@＠]+)")
+
+
+def _at_token(value) -> str:
+    qq = str(value or "").strip()
+    # OneBot 的 qq=all 是群内全体成员，不能转成控制台的 @all。
+    return f" @{qq} " if _QQ.fullmatch(qq) else " @无效提及 "
+
+
+def _cq_token(match) -> str:
+    fields = dict(part.split("=", 1) for part in match[1].split(",") if "=" in part)
+    return _at_token(fields.get("qq") or fields.get("user_id") or fields.get("uin") or fields.get("id"))
+
+
+def _mention_line(event, text: str) -> str:
+    """按消息段顺序还原位置，忽略引用和文本解析器补在末尾的 synthetic At。"""
+    parts = []
+    started = real = False
+    for comp in getattr(event, "get_messages", lambda: ())():
+        if isinstance(comp, Plain):
+            parts.append(comp.text)
+            started = started or bool(comp.text.strip(" \n\r\t\u200b\ufeff"))
+        elif isinstance(comp, At) and not getattr(comp, "synthetic", False):
+            real = True
+            if started:
+                parts.append(_at_token(comp.qq))
+    if real:
+        text = "".join(parts)
+    else:
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", "")
+        # 仅当正文对应得上时才用原始 CQ 补位，不能从引用或其他正文猜目标。
+        if isinstance(raw, str) and "[CQ:at," in raw and "[CQ:at," not in text:
+            raw = re.sub(r"^\s*\[CQ:reply,[^\]]*\]", "", raw)
+            if " ".join(_CQ_AT.sub("", raw).split()) == " ".join(text.split()):
+                text = raw
+    text = _CQ_AT.sub(_cq_token, text)
+    text = _RICH_AT.sub(lambda m: _at_token(next(x for x in m.groups() if x)), text)
+    # 指令前的 @ 是呼叫机器人，不是第一个参数。
+    return re.sub(r"^(?:[@＠][^\s/／@＠]+\s*)+(?=[/／])", "", text.strip())
 
 
 def is_targets_token(token: str) -> bool:
@@ -80,11 +127,11 @@ def expand_targets(token: str, current: str, all_uins) -> list[str] | None:
     return list(dict.fromkeys(out))
 
 HELP_TEXT = (
-    "用法：/切换 <QQ号|@s|@a|111,222> <模式> [开|关]；"
-    "例如 /切换 @s 倒转 关、/切换 @a 轮转"
+    "用法：/切换 <QQ号|@成员|@s|@a|111,222> <模式> [开|关]；"
+    "例如 /切换 @花花 倒转 开、/切换 @a 轮转"
 )
 SEND_HELP_TEXT = (
-    "用法：/发送 <QQ号|@s|@a|111,222> [@]内容 [群号]；"
+    "用法：/发送 <QQ号|@成员|@s|@a|111,222> [@]内容 [群号]；"
     "例如 /发送 @s @你好、/发送 @a 你好、/发送 111,222 你好 群987654"
 )
 
@@ -124,7 +171,54 @@ def parse_sentence_map(raw: object) -> dict[str, dict]:
             "reply": reply,
             "legacy": legacy,
         })
+    # 协议端也通过这个函数生成整句转发清单，保留旧口令和显式斜杠配置。
+    for name, item in list(out.items()):
+        key = name.removeprefix("/").removeprefix("／").strip()
+        if key:
+            out.setdefault("/"+key, item)
+            out.setdefault("／"+key, item)
     return out
+
+
+def shortcut_heads(raw: object) -> list[str]:
+    """供支持带参指令转发的协议端使用。只登记已经配置的斜杠指令头。"""
+    return sorted({key for key in parse_sentence_map(raw)
+                   if key.startswith("/") and len(key.split()) == 1})
+
+
+def match_shortcut(mapping, line: str):
+    """斜杠口令按词边界匹配，较长名称优先。"""
+    if not line.startswith(("/", "／")):
+        return None
+    if line in mapping:
+        return mapping[line], ""
+    key = max((k for k in mapping if line.startswith(k) and len(line) > len(k)
+               and line[len(k)].isspace()), key=len, default="")
+    if key:
+        return mapping[key], line[len(key):].strip()
+    return None
+
+
+def fill_shortcut(command: str, extra: str) -> str:
+    """账号优先放在指令头之后，其他参数按固定内容、临时内容的顺序传入。"""
+    if not extra or not command.strip("/／ \t"):
+        return command
+    head, fixed = split_command(command)
+    label = command.lstrip("/／").strip().split(None, 1)[0]
+    first = fixed.split(None, 1)[0] if fixed else ""
+    if head == "发送":
+        if is_targets_token(first):
+            return "/发送" if fixed != first else "/发送 " + first + " " + extra
+        # 固定内容中的 @背包 是游戏指令前缀，不是账号。
+        if fixed and not is_targets_token(extra):
+            return "/发送"
+        return " ".join(x for x in ("/发送", extra, fixed) if x)
+    if head in ("切换", "切换模式") and fixed and parse_switch_args(fixed):
+        return "/切换"
+    account = extra.split(None, 1)
+    if (head != "fish" and is_targets_token(account[0]) and not is_targets_token(first)):
+        return " ".join(x for x in ("/"+label, account[0], fixed, *account[1:]) if x)
+    return " ".join(x for x in ("/"+label, fixed, extra) if x)
 
 
 def parse_send_command(text: str) -> dict | None:
@@ -221,6 +315,62 @@ def default_reply(uin: str, mode: str, enable: bool | None) -> str:
 class CommandMixin:
     """挂在 Main 上；messages.py 在白名单判断之后调用 handle_text_command。"""
 
+    def _command_input(self, event, text: str) -> str:
+        """把账号参数中的提及转换成与手输 QQ 号一致的指令。"""
+        if not text:
+            return ""
+        line = _mention_line(event, text).replace("\u200b", "").lstrip("\ufeff").strip()
+        return self._resolve_command_args(event, line)
+
+    def _resolve_command_args(self, event, line: str, *, targets_only=False) -> str:
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            return line
+        head, args = parts
+        kind = head.lstrip("/／")
+        if kind.lower() in ("fish", "祭品", "献祭") or not _ARG_AT.search(args):
+            return line
+        group = str(event.get_group_id() or "")
+        names = {}
+
+        def resolve(match):
+            value = match[1]
+            if _QQ.fullmatch(value):
+                return value
+            if (match[0].lower() in SELF_TARGETS | ALL_TARGETS or value.isdigit()
+                    or value in ("无效提及", "全体成员", "所有人")):
+                return match[0]
+            if value not in names:
+                # 手输 @名字 只接受本地唯一精确匹配。群名片冲突时宁可不执行。
+                roster = self._roster_names_for(group)
+                local = self._local_uins()
+                matches = set()
+                for uid in local:
+                    state = self._accounts.get(uid, {})
+                    cards = state.get("group_cards") or {}
+                    # 不使用献祭时推断出的别名来选择控制指令的操作账号。
+                    known = (state.get("nickname"), self._acc_get_for(uid, "display_name", ""),
+                             cards.get(group) if isinstance(cards, dict) else "")
+                    if any(str(name or "").replace("\u200b", "").strip() == value for name in known):
+                        matches.add(uid)
+                if value in roster:
+                    matches.add(str(roster[value]))
+                names[value] = next(iter(matches)) if len(matches) == 1 and matches <= local else ""
+            return names[value] if _QQ.fullmatch(names[value]) else match[0]
+
+        if kind == "发送" and not targets_only:
+            # 只改第一个账号列表，保留正文的 @背包、空格和末尾目标群。
+            target = re.match(r"[^,，\s]+(?:\s*[,，]\s*[^,，\s]+)*", args)
+            if not target:
+                return line
+            account = re.sub(r"\s*[,，]\s*", ",", target[0])
+            return head + " " + _ARG_AT.sub(resolve, account) + args[target.end():]
+        if targets_only or kind in ("收益", "切换", "切换模式"):
+            args = re.sub(r"\s*[,，]\s*", ",", args)
+            # QQ 会自动在两个连续的提及之间加空格。
+            args = re.sub(r"([@＠][^\s@＠]+)\s+(?=[@＠])", r"\1,", args)
+        return head + " " + " ".join(_ARG_AT.sub(resolve, args).split())
+
     def _command_seen(self, event, group_id: str, text: str, ttl: float = 10.0) -> bool:
         """跨账号去重：同一条逻辑指令只让一个 hub 副本执行。
 
@@ -232,7 +382,8 @@ class CommandMixin:
             mid = str(event.message_obj.message_id or "")
         except Exception:  # noqa: BLE001
             mid = ""
-        key = f"cmd:{group_id}:{sender}:{self._normalize_event_text(event, text)}"
+        # text 已包含映射后的目标。再次从消息段提取会丢掉真实 At。
+        key = f"cmd:{group_id}:{sender}:{' '.join(text.split())}"
         return self._claim_event(
             key, ttl=ttl, self_id=str(event.get_self_id() or ""), mid=mid
         )
@@ -466,13 +617,34 @@ class CommandMixin:
 
         # 句子映射：全群可触发；执行时仍按映射到的指令校验权限
         mapping = parse_sentence_map(self._get("custom_sentence_map", ""))
-        item = mapping.get(raw)
+        # 自定义口令按原句匹配，避免普通聊天中的 @昵称 被替换后命中另一条口令。
+        original = str(getattr(event, "message_str", "") or "").strip() or raw
+        shortcut = None
+        if mapping and raw.startswith(("/", "／")):
+            line = _mention_line(event, original).replace("\u200b", "").lstrip("\ufeff").strip()
+            shortcut = match_shortcut(mapping, line)
+        item = shortcut[0] if shortcut else mapping.get(original)
         if not item:
             if group_id and getattr(self, "plugins", None) and "on_command" in self.plugins.subs:
                 return await self._plugin_command(current, event, group_id, raw)
             return False
+        if not shortcut:
+            raw = original
         command = QQ_PLACEHOLDER.sub(current, item["command"])
         reply_override = QQ_PLACEHOLDER.sub(current, item["reply"])
+        if shortcut:
+            extra = shortcut[1]
+            kind, fixed = split_command(command)
+            send_fixed = kind == "发送" and bool(fixed)
+            needs_account = send_fixed and not is_targets_token(fixed.split()[0])
+            if extra and kind and (not send_fixed or needs_account):
+                extra = self._resolve_command_args(
+                    event, "/"+kind+" "+extra, targets_only=needs_account
+                ).split(None, 1)[1]
+            command = fill_shortcut(command, extra)
+            # 固定代发文本的 @背包 不能当成昵称，即使存在同名账号。
+            if kind != "发送":
+                command = self._resolve_command_args(event, command)
         head, rest = split_command(command)
 
         if head == "发送":
@@ -489,6 +661,14 @@ class CommandMixin:
         if head == "收益" and not reply_override:
             await self._queue_profit(group_id, str(event.get_sender_id() or ""), rest, mid)
             return True
+
+        if head not in ("fish", "收益", "祭品", "献祭", "offering", "offer"):
+            # 交给插件自己的授权、群范围和跨账号去重逻辑。只解析一次，不递归调用口令。
+            if group_id and getattr(self, "plugins", None) and "on_command" in self.plugins.subs:
+                if await self._plugin_command(current, event, group_id, command, shortcut=True):
+                    return True
+            if shortcut:
+                return True
 
         # 自定义回复仍要求管理员权限。
         if head not in ("祭品", "献祭", "offering", "offer"):

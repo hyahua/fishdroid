@@ -981,6 +981,9 @@ class StrategyMixin:
             text=str(event.message_str or "").strip()
             sender=str(event.get_sender_id())
             if group and text and sender!=self.game_bot and host.provider("command",uid,group) and self._console_allowed(event):
+                text = self._command_input(event, text)
+                if not text:
+                    return await super()._dispatch_received(event)
                 parts=text.split(maxsplit=1)
                 choice=await host.decide("command",uid,group,command=parts[0],args=parts[1][:300] if len(parts)>1 else "")
                 if choice and len(host.jobs)<64:

@@ -122,7 +122,8 @@ class Registrations(unittest.IsolatedAsyncioTestCase):
             await p._process_received(fixture.t.event(msg, mid=99))
             return True
         p._send.side_effect = rejected
-        await p._tick_one()
+        with patch("time.time", return_value=s["last_twin_reject_ts"]):
+            await p._tick_one()
         self.assertEqual(p._send.await_count, 2)
         self.assertEqual(s["phase"], "cooldown")
         self.assertNotIn(TWIN_KEY, s)

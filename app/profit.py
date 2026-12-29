@@ -19,9 +19,9 @@ from .logutil import diag, logger
 
 PROFIT_RE = re.compile(r"^[\/／]收益(?:\s+(.*))?$")
 PROFIT_USAGE = (
-    "用法：/收益 [QQ号] [日期]\n"
+    "用法：/收益 [QQ号或@成员] [日期]\n"
     "日期：2026.11.20 / 2026-11-20，y=昨天；不填=今天\n"
-    "例：/收益 10001 y"
+    "例：/收益 @花花 y"
 )
 
 

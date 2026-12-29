@@ -36,7 +36,7 @@ from .auto_shop import ShopMixin
 from .plugin_api5 import Pipeline
 from .fast_events import Hubs
 
-VERSION = "7.1.8"
+VERSION = "7.1.10"
 
 
 _qr_middleware = _qr_console = None
@@ -115,6 +115,8 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
         if _sync_aliases and "custom_sentence_map" in changed:
             _sync_aliases(self._get("custom_sentence_map", ""))
         if changed and getattr(self, "plugins", None):
+            if "custom_sentence_map" in changed:
+                self.plugins.refresh_commands()
             if set(changed) & {"group_a", "group_b", "accounts_json"} and self.plugins.item_status:
                 self.plugins.reindex()
             for uid in self._all_uins() if "on_config" in self.plugins.subs else ():
