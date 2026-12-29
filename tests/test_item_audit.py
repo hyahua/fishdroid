@@ -2,11 +2,35 @@
 import asyncio
 import time
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import test_runtime as rt
 import test_charm as ch
 from app import parser, item_catalog as catalog
+
+
+def paged_boxes():
+    boxes = []
+    def add(x, y, text):
+        boxes.append(dict(x0=x, x1=x+48, y0=y, y1=y+18, text=text))
+    add(740, 0, "第1/2页")
+    add(10, 90, "生效中2项")
+    add(35, 135, "星")
+    add(185, 135, "护符位①")
+    add(325, 135, "拾荒者的罗网")
+    add(495, 135, "护特位团")
+    add(35, 164, "永久生效：宝石孔位+1")
+    add(325, 164, "永久生效：掉落概率+5%")
+    add(15, 220, "消耗品共2件·本页展示1-2")
+    add(15, 440, "护符 共5件 · 本页展示 1-2")
+    add(15, 465, "护符位1星孔")
+    add(255, 465, "护符位2拾荒者的罗网")
+    for y, iid, count in [(300,34,"2/10"), (380,17,"3/10"), (530,51,"1/1"), (625,94,"1/1")]:
+        add(45, y, catalog.name_of(iid))
+        add(200, y, "ID"+str(iid))
+        add(530, y, catalog.get(iid)[3])
+        add(700, y, "持有"+count)
+    return sorted(boxes,key=lambda b:b["y0"])
 
 
 class ItemAudit(unittest.IsolatedAsyncioTestCase):
@@ -34,6 +58,93 @@ class ItemAudit(unittest.IsolatedAsyncioTestCase):
 
     def sent(self):
         return [r.args[1][-1]["data"]["text"].strip() for r in self.hub.send_group_msg.await_args_list]
+
+    async def feed_bag(self, boxes, event=None):
+        from app import ocr, snapshots
+        from app.components import Image
+        self.p._decide = AsyncMock(return_value=False)
+        img = self.root/"fake.jpg"
+        img.touch()
+        raw = (" ".join(b["text"] for b in boxes),boxes)
+        with patch.object(ocr,"ensure_available",AsyncMock()), patch.object(snapshots,"save_snapshot"), \
+                patch.object(ocr,"recognize",AsyncMock(return_value=raw)) as recognize:
+            await self.p._handle_image(Image(path=str(img)),"bag",event=event or rt.event(""))
+            recognize.assert_awaited_once()
+
+    async def test_paged_bag_discards_only_inactive_stock(self):
+        p = self.p
+        self.bag(34,51,94,mode="discard")
+        p._state.update(active_effects=["引渡","拾光","铜权"],item_uses={"34":2,"17":1})
+        await self.feed_bag(paged_boxes())
+        self.assertEqual(set(p._state["active_effects"]),{"星孔","拾荒者的罗网"})
+        self.assertTrue(p._state["discard_bag_verified"])
+        self.assertTrue(p._state["bag_page"]["partial"])
+        self.assertFalse(p._state.get("free_cast"))
+        self.assertEqual(p._state["item_uses"]["34"],0)
+        self.assertEqual(p._find_item("34")["section"],"消耗品")
+        await p._auto_discard_items()
+        self.assertEqual(self.sent(),["丢弃 34 2"])
+        await p.on_group_message(ch.event("丢弃了「引渡」×2"))
+        await p._auto_discard_items()
+        self.assertEqual(self.sent(),["丢弃 34 2"])
+        self.assertEqual(p._find_item("34")["held"],0)
+
+    async def test_conflicting_equipment_or_missing_id_blocks_discard(self):
+        self.bag(34,mode="discard")
+        for before,after in [("护符位1星孔","护符位1铜权"),("ID51","?"),("生效中2项","生效中3项"),
+                             ("护符位1星孔","护符位2星孔"),("星","未知")]:
+            with self.subTest(value=after):
+                boxes=paged_boxes()
+                next(b for b in boxes if b["text"]==before)["text"]=after
+                await self.feed_bag(boxes)
+                self.assertFalse(self.p._state["discard_bag_verified"])
+                await self.p._auto_discard_items()
+                self.assertEqual(self.sent(),[])
+
+    async def test_missing_heading_uses_inventory_row(self):
+        boxes=[b for b in paged_boxes() if "消耗品共" not in b["text"]]
+        await self.feed_bag(boxes)
+        self.assertEqual(self.p._find_item("34")["section"],"消耗品")
+        self.assertNotIn("引渡",self.p._state["active_effects"])
+
+    async def test_real_active_item_stays_protected(self):
+        self.bag(34,mode="discard")
+        boxes=paged_boxes()
+        next(b for b in boxes if b["text"]=="生效中2项")["text"]="生效中3项"
+        boxes.insert(8,dict(x0=30,x1=120,y0=191,y1=207,text="引渡 剩余2/3"))
+        await self.feed_bag(boxes)
+        self.assertTrue(self.p._state["discard_bag_verified"])
+        self.assertEqual(self.p._state["item_uses"]["34"],2)
+        await self.p._auto_discard_items()
+        self.assertEqual(self.sent(),[])
+
+    async def test_page_two_without_active_header(self):
+        self.bag(34,mode="discard")
+        rows=[b for b in paged_boxes() if b["y0"]>=220]
+        rows.insert(0,dict(x0=400,x1=490,y0=10,y1=20,text="第 2 / 2 页"))
+        await self.feed_bag(rows)
+        self.assertFalse(self.p._state["discard_bag_verified"])
+        self.assertEqual(self.p._state["bag_page"]["current"],2)
+        await self.p._auto_discard_items()
+        self.assertEqual(self.sent(),[])
+
+    def test_paged_text(self):
+        text="生效中 0 项 消耗品 共 25 件 · 本页展示 1-25 引渡 ID34 持有2/10 代币共1件·本页展示1-1 鲛珠 ID101 持有87/9999"
+        self.assertEqual(parser.active_snapshot(text),([],{},True))
+        self.assertEqual([(r["section"],r["held"]) for r in parser.parse_bag(text)],
+                         [("消耗品",2),("代币",87)])
+        self.assertTrue(parser.bag_page("护符共5件·本页展示1-4")["partial"])
+        self.assertFalse(parser.bag_page(text)["partial"])
+
+    def test_visible_range_requires_unique_rows(self):
+        boxes=paged_boxes()
+        page=parser.bag_page(" ".join(b["text"] for b in boxes))
+        items=parser.parse_bag(boxes)
+        self.assertTrue(parser.whole_section(page,"消耗品",items))
+        self.assertFalse(parser.whole_section(page,"护符",items))
+        self.assertFalse(parser.whole_section(page,"鱼饵",items))
+        self.assertFalse(parser.whole_section(page,"消耗品",items[1:]))
+        self.assertFalse(parser.whole_section(page,"消耗品",[items[0]]*2))
 
     def test_catalog(self):
         self.assertEqual(set(catalog.CATALOG),set(range(1,105)))

@@ -79,6 +79,8 @@ class Recognition(unittest.TestCase):
             self.assertEqual(a.midnight_window(ts),expected)
         boxes=[box(25,318,"一消耗品"),box(123,322,"1件"),box(150,408,"ID 16"),box(310,408,"持有2/5")]
         self.assertEqual(a.bag_counts(boxes,[dict(id=17,cap=10)]),{17:0})
+        boxes.append(box(725,5,"第1/2页"))
+        self.assertEqual(a.bag_counts(boxes,[dict(id=17,cap=10),dict(id=16,cap=5)]),{16:2})
 
     def test_rollover(self):
         self.assertEqual(a.day(57599),"1970-01-01")

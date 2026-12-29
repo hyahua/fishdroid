@@ -595,6 +595,18 @@ class CharmDiscardMixin:
             return None
         return item
 
+    def _discard_skip(self, iid, reason):
+        # 同一背包每件道具的相同原因只记一次，避免空闲轮询刷屏。
+        cache = getattr(self, "_discard_skip_cache", None)
+        if cache is None:
+            cache = self._discard_skip_cache = {}
+        key = (self._current_uin(), iid)
+        stamp = (self._state.get("last_bag_ts"), reason)
+        if cache.get(key) != stamp:
+            cache[key] = stamp
+            self._log_event(f"[丢弃] ID{iid} {item_catalog.name_of(iid)} 跳过：{reason}",
+                            evt="item.discard_skip", item=iid, reason=reason)
+
     def _discard_allowed(self, req):
         iid = req["id"]
         s = self._state
@@ -661,14 +673,25 @@ class CharmDiscardMixin:
         try:
             for item in s.get("items") or []:
                 iid = str(item.get("id"))
-                if self._item_mode(iid) != "discard" or not self._discard_stock(iid):
+                if self._item_mode(iid) != "discard":
+                    continue
+                if not s.get("discard_bag_verified"):
+                    self._discard_skip(iid, "背包来源、时效或生效区未通过校验")
+                    continue
+                if not self._discard_stock(iid):
+                    if item.get("equipped") or self._is_active_now(item):
+                        self._discard_skip(iid, "已装备或仍在生效")
+                    else:
+                        self._discard_skip(iid, "库存、名称、ID 或饵仓校验未通过")
                     continue
                 attempts = s.setdefault("discard_ts", {})
                 now = time.time()
                 if now - float(attempts.get(iid) or 0) < 300:
+                    self._discard_skip(iid, "距上次尝试不足 5 分钟")
                     continue
                 failed = s.get("discard_failures", {}).get(iid, {})
                 if failed.get("until", 0) > now:
+                    self._discard_skip(iid, "连续失败后的等待期")
                     continue
                 if failed.get("until"):
                     s["discard_failures"].pop(iid)
@@ -681,6 +704,7 @@ class CharmDiscardMixin:
                            bot=self.game_bot, started=time.monotonic(), ts=now, charm=charm,
                            bag=s.get("last_bag_ts") or 0, count=1 if charm else min(limit,item["held"]))
                 if not self._discard_allowed(req):
+                    self._discard_skip(iid, "背包已过期或当前阶段不允许丢弃")
                     continue
                 if charm and "before_discard" in self.plugins.subs:
                     if (await self.plugins.dispatch("before_discard", uid, {"item":iid,"count":1})).get("block"):

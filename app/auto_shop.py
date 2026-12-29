@@ -89,6 +89,7 @@ def shelf(boxes):
 def bag_counts(boxes, rows):
     """缺行只有在分栏标注件数与实际解析数量一致时才能视为未持有。"""
     items = parser.parse_bag(boxes)
+    page = parser.bag_page(" ".join(b["text"] for b in boxes))
     result = {}
     for row in rows:
         hits = [i for i in items if i["id"] == row["id"]]
@@ -99,7 +100,12 @@ def bag_counts(boxes, rows):
         elif not hits:
             section = {"bait":"鱼饵", "consumable":"消耗品", "charm":"护符"}.get(
                 item_catalog.CATALOG[row["id"]][1])
-            if not section:
+            if not section or not parser.whole_section(page, section, items):
+                continue
+            if section in page["ranges"]:
+                if all(not i.get("name_only") and i.get("ocr_name") == item_catalog.name_of(i["id"])
+                       for i in items if i.get("section") == section):
+                    result[row["id"]] = 0
                 continue
             # OCR may split “一消耗品” and “4件” into adjacent boxes.
             sizes = []

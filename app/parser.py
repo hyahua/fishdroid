@@ -707,11 +707,38 @@ def parse_record(text: str) -> dict[str, Any]:
 RE_ITEM_ID = re.compile(r"ID\s*[:：]?\s*(\d{1,3})", re.IGNORECASE)
 RE_ITEM_STOCK = re.compile(r"持有\s*(\d+)\s*/\s*(\d+)")
 
-# 分栏标题：只认「消耗品 4 件」「鱼饵 1 件」这种整行标题（允许 OCR 噪声的前后缀）
+# 旧版短标题和分页标题共用分区边界，避免把库存算作生效卡片。
 SECTION_LABELS = ("消耗品", "鱼饵", "护符", "材料", "其他", "生效中", "代币", "货币")
+_STOCK_SECTION = r"(?:消耗品|鱼饵|护符|材料|其他|代币|货币)"
+_COUNT = r"(?:共\s*)?\d+\s*[件项个]"
 RE_SECTION = re.compile(
-    r"(消耗品|鱼饵|护符|材料|其他|生效中|代币|货币)\s*(\d+)?\s*([件项个])?\s*$"
+    rf"^.{{0,2}}?({_STOCK_SECTION}|生效中)(?:共?\d+[件项个]?)?"
+    r"(?:[·•.。|丨:：,，-]*本页(?:显示|展示).*?)?$"
 )
+
+
+def bag_page(text: str) -> dict:
+    """分页背包只证明当前页可见的库存。没有页码时仍可从分栏范围识别缺页。"""
+    raw = re.sub(r"\s+", "", text or "")
+    page = re.search(r"第(\d+)[/／](\d+)页", raw)
+    current, total = (int(page[1]), int(page[2])) if page else (None, None)
+    partial = bool(page and (total != 1 or current != 1))
+    ranges = {}
+    for m in re.finditer(rf"({_STOCK_SECTION})共?(\d+)[件项个].{{0,4}}?本页(?:展示|显示)(\d+)[~～—–\-至](\d+)", raw):
+        size, start, end = map(int, m.groups()[1:])
+        ranges[m[1]] = [size, start, end]
+        partial |= start != 1 or end != size
+    return dict(current=current, total=total, partial=partial, ranges=ranges)
+
+
+def whole_section(page, section, items):
+    """其他栏分页不影响本栏，必须同时满足显示范围和实际行数。"""
+    span = page["ranges"].get(section)
+    if not span:
+        return not page["partial"]
+    size, start, end = span
+    ids = [r["id"] for r in items if r.get("section") == section]
+    return start == 1 and end == size == len(ids) == len(set(ids))
 
 
 def section_headers(boxes: list[dict[str, Any]]) -> list[tuple[float, str]]:
@@ -723,7 +750,7 @@ def section_headers(boxes: list[dict[str, Any]]) -> list[tuple[float, str]]:
     out: list[tuple[float, str]] = []
     for b in boxes or []:
         text = re.sub(r"\s+", "", (b.get("text") or "").strip())
-        if not text or len(text) > 8:
+        if not text or len(text) > 48:
             continue
         if m := RE_SECTION.search(text):
             out.append((float(b["y0"]), m.group(1)))
@@ -762,33 +789,41 @@ def split_active_section(text: str) -> str:
 
     生效中的条目没有 ID 标记，parse_bag 抓不到，单独截出来用。
     OCR 有时会把整页压成一行（「生效中 3项 长明 剩余3/6 … 消耗品 5件」），
-    所以先按整段正则找，找不到再按行回退。
+    优先按分栏标题截取，标题漏读时按首条库存 ID 截断。
     """
     raw = str(text or "")
-    # 优先处理 OCR 把分栏压成一行的格式。
-    match = re.search(
-        r"生效中\s*\d*\s*[件项个]?\s*(.*?)"
-        r"(?=(?:消耗品|鱼饵|护符(?!\s*(?:位|[<＜]))|材料|其他|代币|货币)(?:\s*\d+\s*[件项个]|(?=\s*(?:\n|$)))|$)",
-        raw,
-        re.S,
-    )
-    if match:
-        return match.group(1).strip()
+    match = re.search(r"生效中\s*\d*\s*[件项个]?", raw)
+    if not match:
+        return ""
+    tail = raw[match.end():]
+    boundary = re.search(rf"{_STOCK_SECTION}(?:\s*{_COUNT}|[ \t]*(?=\n|$))", tail)
+    seg = tail[:boundary.start()] if boundary else tail
+    # 分栏标题漏读时，库存 ID 前的同名道具也不能算入生效区。
+    anchor = RE_ITEM_ID.search(seg)
+    if anchor:
+        seg = re.sub(r"[\u4e00-\u9fff]{1,12}\s*$", "", seg[:anchor.start()])
+    return seg.strip()
 
-    lines = raw.splitlines()
-    out: list[str] = []
-    inside = False
-    for ln in lines:
-        s = ln.strip()
-        if not inside:
-            if re.fullmatch(r"生效中\s*\d*\s*[件项个]?", s):
-                inside = True
-            continue
-        if re.fullmatch(r"(消耗品|鱼饵|护符|材料|其他|代币|货币)\s*\d*\s*[件项个]?", s):
-            break
-        if s:
-            out.append(s)
-    return "\n".join(out)
+
+def bag_effect_text(text, boxes):
+    """只使用生效卡片的文字。库存行常有相同的名字和效果说明。"""
+    header = re.search(r"生效中\s*\d*\s*[件项个]?", text)
+    if not header:
+        return ""
+    headers = section_headers(boxes)
+    tops = [y for y, name in headers if name == "生效中"]
+    if len(tops) > 1:
+        return ""
+    if not tops:
+        return header[0] + " " + split_active_section(text)
+    top = tops[0]
+    ends = [y for y, name in headers if name != "生效中" and y > top]
+    for b in boxes:
+        if b["y0"] > top and (RE_ITEM_ID.match(b["text"].strip()) or RE_ITEM_STOCK.search(b["text"])):
+            ends.append(b["y0"] - 30)
+    end = min(ends, default=float("inf"))
+    area = " ".join(b["text"] for b in boxes if top <= b["y0"] < end)
+    return area if "生效中" in area else header[0] + " " + split_active_section(text)
 
 
 def has_active_section(text: str) -> bool:
@@ -804,7 +839,7 @@ def has_active_section(text: str) -> bool:
     )
 
 
-def active_snapshot(text: str):
+def active_snapshot(text: str, boxes=None, items=None):
     """Return matched effects, remaining turns and whether all cards were identified."""
     from . import item_catalog
     seg = split_active_section(text)
@@ -819,6 +854,36 @@ def active_snapshot(text: str):
     slots = re.findall(r"护符\s*位", seg)
     charms = [n for n in names if item_catalog.is_charm(item_catalog.id_by_name(n))]
     complete = bool(header and int(header[1]) == len(names) and len(slots) == len(charms))
+    if header and boxes:
+        # 下方的护符位清单仅用于核对装备。未装备的库存行不能补入生效列表。
+        y = next((y for y, label in section_headers(boxes) if label == "护符"), None)
+        if y is not None:
+            hints = [re.sub(r"\s+", "", b["text"]) for b in boxes if b["y0"] > y]
+            markers = [s for s in hints if s.startswith("护符位")]
+            equipped = {}
+            for s in markers:
+                m = re.fullmatch(r"护符位([12①②])[:：·]?([\u4e00-\u9fff]+)", s)
+                if m and item_catalog.is_charm(item_catalog.id_by_name(m[2])):
+                    equipped[m[1].translate(str.maketrans("①②","12"))] = m[2]
+            verified = set(equipped.values())
+            if markers and (len(verified) != len(markers) or not set(charms) <= verified):
+                complete = False
+            elif verified and verified != set(charms):
+                # 卡片标题可能只剩一个字。须具备两条不同槽位、顶部卡片和对应库存三方证据。
+                missing = verified - set(charms)
+                complete = False
+                if (len(verified) == 2 and len(missing) == 1 and len(names)+1 == int(header[1])
+                        and len(slots) <= 2 and seg.count("永久生效") == 2):
+                    name = next(iter(missing))
+                    stock = [r for r in items or [] if r.get("id") == item_catalog.id_by_name(name)]
+                    if (len(stock) == 1 and stock[0].get("ocr_name") == name and not stock[0].get("name_only")
+                            and stock[0].get("section") == "护符"
+                            and stock[0].get("held") == stock[0].get("total") == 1
+                            and name[0] in seg.split()):
+                        names.append(name)
+                        complete = True
+            elif verified and len(verified) == 2 and len(slots) <= 2:
+                complete = len(names) == int(header[1])
     return names, left, complete
 
 
@@ -913,13 +978,16 @@ def parse_bag(boxes: list[dict[str, Any]] | str) -> list[dict[str, Any]]:
     headers = section_headers(boxes)
     headers.sort(key=lambda x: x[0])
 
-    def section_of(y: float) -> str:
+    def section_of(y: float, iid) -> str:
         name = "其他"
         for hy, label in headers:
             if hy <= y + 5:
                 name = label
             else:
                 break
+        if name == "生效中" or not headers:
+            from . import item_catalog
+            return item_catalog.category_label(iid)
         return name
 
     for anchor in anchors:
@@ -970,7 +1038,7 @@ def parse_bag(boxes: list[dict[str, Any]] | str) -> list[dict[str, Any]]:
                 "effect": row["effect"],
                 "held": held,
                 "total": total,
-                "section": section_of(float(anchor["y0"])),
+                "section": section_of(float(anchor["y0"]), item_id),
                 "tags": info["tags"],
                 "values": info["values"],
                 "catalog": row["catalog"],
@@ -1015,7 +1083,7 @@ def parse_bag(boxes: list[dict[str, Any]] | str) -> list[dict[str, Any]]:
                     "effect": row["effect"],
                     "held": _to_int(stock.group(1)),
                     "total": _to_int(stock.group(2)),
-                    "section": section_of(float(b["y0"])),
+                    "section": section_of(float(b["y0"]), iid),
                     "tags": [],
                     "values": {},
                     "catalog": row["catalog"],
@@ -1084,7 +1152,7 @@ def _parse_bag_by_text(text: str) -> list[dict[str, Any]]:
     # 分栏标题只认行首，避免把效果描述里的「鱼饵」当成标题
     headers: list[tuple[int, str]] = []
     for hm in re.finditer(
-        r"(?m)^\s*(消耗品|鱼饵|护符|材料|其他|生效中)\s*\d*\s*[件项个]?", text
+        rf"(?m)(?<![\u4e00-\u9fff])({_STOCK_SECTION}|生效中)(?=\s*(?:{_COUNT}|\n|$))", text
     ):
         headers.append((hm.start(), hm.group(1)))
     headers.sort()
@@ -1096,7 +1164,7 @@ def _parse_bag_by_text(text: str) -> list[dict[str, Any]]:
                 name = label
             else:
                 break
-        return name
+        return "其他" if name == "生效中" else name
 
     matches = list(RE_ITEM_ID.finditer(text))
     items: list[dict[str, Any]] = []
@@ -1106,7 +1174,7 @@ def _parse_bag_by_text(text: str) -> list[dict[str, Any]]:
         name_match = re.search(r"([\u4e00-\u9fa5A-Za-z]{1,8})\s*$", before)
         effect_match = re.match(r"\s*(.*?[。）])", after, re.S)
         effect = re.sub(r"\s+", "", (effect_match.group(1) if effect_match else after).strip())
-        stock = RE_ITEM_STOCK.search(before[-60:] + after)
+        stock = RE_ITEM_STOCK.search(after)
         info = classify_effect(effect)
         item_id = _to_int(m.group(1))
         row = _enrich_from_catalog(item_id, name_match.group(1) if name_match else "", effect)

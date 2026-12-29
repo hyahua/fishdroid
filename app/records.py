@@ -365,6 +365,10 @@ class RecordsMixin:
                 self._state["inventory_event_ts"] = bag_ts
             self._items = items
             self._state["items"] = items
+            page = parser.bag_page(text)
+            self._state["bag_page"] = page
+            if page["partial"]:
+                self._log_event(f"[背包] 第 {page['current'] or '?'}/{page['total'] or '?'} 页，只核对本页可见库存")
             self._state["last_bag_ts"] = time.time()
             self._state["bag_retry_at"] = 0
             shop = getattr(self,"_shop",None)
@@ -389,10 +393,12 @@ class RecordsMixin:
                 self._state["harvest_bag_pending"] = False
                 self._state["harvest_bag_ts"] = time.time()
             # 「生效中」的条目没有 ID，parse_bag 抓不到，单独认一下名字
+            effect_text = ""
             try:
-                active, counts, complete = parser.active_snapshot(text)
-                active_found = parser.has_active_section(text)
-                active_layers = parser.active_effect_layers(text)
+                effect_text = parser.bag_effect_text(text, boxes)
+                active, counts, complete = parser.active_snapshot(effect_text, boxes, items)
+                active_found = parser.has_active_section(effect_text)
+                active_layers = parser.active_effect_layers(effect_text)
             except Exception:  # noqa: BLE001
                 active, active_found, active_layers, counts, complete = [], False, {}, {}, False
             self._state["discard_bag_verified"] = bool(
@@ -414,7 +420,7 @@ class RecordsMixin:
             if active_found and (complete or "巨浪" in active_layers):
                 self._state["active_effect_layers"] = active_layers
                 # 传入原始效果段，排除 OCR 中出现的「手感火热已结束」。
-                if parser.hot_effect_ended(parser.split_active_section(text)):
+                if parser.hot_effect_ended(parser.split_active_section(effect_text)):
                     active = [name for name in active if name != "手感火热"]
                 self._rare_bag(active, active_layers, snapshot_ts=snapshot_ts)
             # 「生效中」是权威快照：没有免消耗效果就清掉所有免消耗药残留次数，
@@ -425,7 +431,7 @@ class RecordsMixin:
                 self._log_event(f"[道具] 免消耗次数清理失败: {type(e).__name__}: {e}")
             # 背包「生效中」/文本里出现免体力道具时，补回具体 ID，
             # 避免重启后只有 free_cast=True 但没有当前件。
-            self._bind_active_free_cast(text)
+            self._bind_active_free_cast(effect_text)
             self._save_state()
             snapshots.save_snapshot(self, "bag", img_path, text, items)
             names = ", ".join(f"{i['name']}({i['id']})" for i in items)
@@ -482,6 +488,7 @@ class RecordsMixin:
                             ready = False
                             # 旧背包还有药，新背包已耗尽，按星孔原规则切换。
                             if (refresh_reason == "starhole_items" and not used and items
+                                    and parser.whole_section(page, "消耗品", items)
                                     and self.fishing_mode() == "starhole" and self.enabled
                                     and not self.dry_run and not self._has_usable_stamina_items()):
                                 await self.starhole_to_rotate()
