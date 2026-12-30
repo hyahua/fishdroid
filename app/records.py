@@ -112,6 +112,11 @@ class RecordsMixin:
         与现值偏差 <20s 不写（防 OCR 抖动回退排期）。"""
         if not cds:
             return
+        ticket = self._state.get("item_cast_pending")
+        if ticket and ticket.get("instant") and (
+                (ticket["kind"] == "rotate" and "丰收" in cds)
+                or (ticket["kind"] == "weave" and "双生" in cds)):
+            ticket["calibrated"] = True
         ready_map = self._state.setdefault("cd_ready", {})
         now = time.time()
         changed = []
@@ -141,6 +146,8 @@ class RecordsMixin:
                 if k in ("丰收", "编织", "双生")
             ]
             self._state["weave_ready_until"] = max(values or [0.0])
+            if "双生" in cds:
+                self._state["weave_fallback_cd"] = 0
             if self.weave_phase() == "rest":
                 target = self._weave_ready_at(now)
                 self._state["next_weave_at"] = target

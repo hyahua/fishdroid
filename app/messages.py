@@ -926,6 +926,9 @@ class MessagesMixin:
         # 图片：只有「我们主动要的」且「@了我」才处理；_expect 已被消费时，
         # 180 秒内有过背包/记录请求的仍按其解析（回执晚到的竞态兜底）
         images = [c for c in event.get_messages() if isinstance(c, Image)]
+        if (at_me and group_id == self.group_b and self._state.get("item_cast_pending")
+                and not harvest_cd_from_text(text)):
+            self._settle_cast_cd(event, text, bool(images))
         if images and not (at_me and parser.is_cast_notice(text)):
             expect = self._expect
             if expect not in ("record", "bag", "auto") and at_me:
@@ -987,6 +990,8 @@ class MessagesMixin:
         # 钓组状态提示：饵仓空了 / 装上了饵
         empty_slots = parser.parse_bait_empty_slots(text)
         if at_me and empty_slots is not None:
+            if group_id == self.group_b:
+                self._reject_item_cast()
             self._mark_bait_slots_empty(empty_slots)
             # 游戏这句是「这竿没抛出去」的拒绝回执。轮转/星孔轮转在发完丰收时
             # 会先把 harvest_ready_until 记成 20~30 分钟后——不清掉它，补完饵
@@ -1084,7 +1089,7 @@ class MessagesMixin:
                 self._log_event("[CD校准] 非@我，忽略（可能是别人的丰收）")
                 return
             if group_id == self.group_b:
-                self._state.pop("item_cast_pending", None)
+                self._reject_item_cast()
             variant, wait = cd_hit
             now = time.time()
             ready = now + wait + 2   # +2s 缓冲，避免到点立刻抛又被拒
@@ -1101,6 +1106,7 @@ class MessagesMixin:
                     for k in ("丰收", "编织", "双生")
                 ]
                 self._state["weave_ready_until"] = max(values)
+                self._state["weave_fallback_cd"] = 0
                 if self.weave_phase() == "rest":
                     target = self._weave_ready_at()
                     self._state["next_weave_at"] = target
@@ -1171,7 +1177,8 @@ class MessagesMixin:
                     reason="shortage_duplicate",
                 )
                 return
-            self._state.pop("item_cast_pending", None)
+            if group_id == self.group_b:
+                self._reject_item_cast()
             await self._handle_shortage(shortage)
             return
 
@@ -1190,6 +1197,8 @@ class MessagesMixin:
                 self._save_state()
                 self._log_event("[阻塞] 游戏说正在钓鱼，视为已开局，等咬钩")
                 return
+            if at_me and group_id == self.group_b:
+                self._reject_item_cast()
             if at_me and self._start_refresh_chain(
                 "blocked",
                 key=f"blocked:{blocked_kind}:{int(time.time() // 600)}",

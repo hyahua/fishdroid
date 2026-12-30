@@ -477,7 +477,8 @@ class RareEffectsMixin:
         if not failed:
             if item:
                 item["held"] = max(0, int(item.get("held") or 0) - 1)
-            state["active_effects"] = [x for x in state.get("active_effects", []) if x != "巨浪"]
+            state["active_effects"] = [x for x in state.get("active_effects", []) if x not in ("巨浪", "锈蚀")]
+            self._item_uses_table().pop("85", None)
             state.setdefault("active_effect_layers", {}).pop("巨浪", None)
             state.update(rare_effect_layers=0, rare_effect_notified=False,
                          giant_wave_cleanse_pending=False, giant_wave_cleanse_attempted=False,

@@ -498,7 +498,7 @@ class StaminaMixin:
         """下一次编织时间 = max(双生/编织/丰收 CD, 体力恢复到编织成本)。"""
         now = time.time() if now is None else now
         cd = float(self._state.get("weave_ready_until") or 0)
-        fallback = self.weave_cd_fallback_seconds()
+        fallback = self._state.get("weave_fallback_cd", self.weave_cd_fallback_seconds())
         last = float(self._state.get("weave_last_cast_ts") or 0)
         if fallback > 0 and last > 0:
             cd = max(cd, last + fallback)

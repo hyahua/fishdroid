@@ -15,7 +15,6 @@ from datetime import datetime, timedelta
 
 from .config import PLUGIN_NAME
 from .logutil import diag, logger
-from .modes import HARVEST_MIN_GAP
 from .state import PHASE_COOLDOWN, PHASE_IDLE, PHASE_WAIT_BITE
 
 
@@ -414,6 +413,11 @@ class LoopMixin:
     async def _tick_one(self):
         if not self.enabled:
             return  # 总开关关闭时完全不动作（连干跑日志都不产生）
+        ticket = self._state.get("item_cast_pending")
+        if ticket and ticket.get("instant") and ticket.get("sent") and not self.dry_run:
+            # 无 @ 的丰收图不能归属到个人。留出拒绝回执窗口后按自动收竿估算。
+            if time.time() - ticket["sent"] >= 10:
+                self._finish_cast_cd(ticket, ticket["sent"], "自动收竿估算")
         # 跳过幽影只暂停命中 hold 的群；群 B 是主要钓鱼群，群 B 被 hold 时
         # 整个账号 tick 先停。群 A 被 hold 时仍允许群 B 继续抛竿/收竿。
         if self._shade_hold_active(group_id=self.group_b):
@@ -885,11 +889,13 @@ class LoopMixin:
         shortage_before = self._state.get("last_shortage_ts")
         # 同一个系统时钟刻度内也可能收到两次拒绝，不能以时间戳判断是否有新回执。
         rejection_before = self._state.get("twin_reject_seq", 0)
+        cast_reject_before = self._state.get("cast_reject_seq", 0)
         cast_ok = await self.cmd_cast(reason="auto.cast", action=action)
         # 补发时拒绝可能先于发送结果到达。即使追加任务已经结束，也不能再进入等咬钩。
-        if self._state.get("twin_reject_seq", 0) != rejection_before:
+        if (self._state.get("twin_reject_seq", 0) != rejection_before or
+                self._state.get("cast_reject_seq", 0) != cast_reject_before):
             return
-        if self.effective_mode() == "invert" and self._state.get("last_shortage_ts") != shortage_before:
+        if self._state.get("last_shortage_ts") != shortage_before:
             return
         if cast_ok and self._item_hook("twin_wait"):
             return
@@ -930,13 +936,8 @@ class LoopMixin:
         self._item_hook("twin_counted")
         if harvest:
             self._state["phase"] = PHASE_COOLDOWN
+            self._save_state()
             if action == "weave":
-                now_ts = time.time()
-                self._state["weave_phase"] = "drain"
-                self._state["weave_last_cast_ts"] = now_ts
-                self._state["next_weave_at"] = 0.0
-                self._state["next_cast_at"] = now_ts + self.cast_interval
-                self._save_state()
                 self._log_event(
                     "[编织] 丰收编织已抛出，转入普通抛竿消耗体力；"
                     "体力/药耗尽后按双生CD与恢复时间排下一次编织"
@@ -944,13 +945,8 @@ class LoopMixin:
             elif self.fishing_mode() == "rotate" or (
                 self.fishing_mode() == "starhole" and self.starhole_phase() == "rotate"
             ):
-                cd = max(self._effective_cooldown_seconds(self.rotate_cd_seconds()), HARVEST_MIN_GAP)
-                ready_at = time.time() + cd
-                self._state["harvest_ready_until"] = ready_at
-                self._state["next_cast_at"] = ready_at
-                self._item_hook("twin_counted")
-                self._save_state()
-                self._log_event(f"[轮转] 丰收已抛出，{int(cd // 60)} 分钟 CD 后再抛")
+                cd = max(0, float(self._state.get("harvest_ready_until") or 0) - time.time())
+                self._log_event(f"[轮转] 丰收已抛出，预计 CD {cd:.1f}s")
             else:
                 # 自定义按时间发用专属间隔
                 if mode == "custom" and not self.custom_trigger_stamina():

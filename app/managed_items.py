@@ -101,7 +101,7 @@ CAST_TRACK = ("karma", "karma_changed_ts", "item_uses", "free_cast", "free_cast_
               "free_cast_scope", "free_cast_exhausted_ts", "free_try_ts",
               "last_cast_group", "last_cast_ts", "cast_started_ts", "last_harvest_send_ts",
               "rotate_harvests_since_record", "harvest_ready_until", "harvest_bag_pending",
-              "harvest_bag_ts", "weave_last_cast_ts", "weave_phase", "next_weave_at",
+              "harvest_bag_ts", "weave_last_cast_ts", "weave_fallback_cd", "weave_phase", "next_weave_at",
               "casts", "casts_since_refresh")
 
 

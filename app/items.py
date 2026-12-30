@@ -21,6 +21,11 @@ from .state import PHASE_COOLDOWN, PHASE_WAIT_BITE
 CATALOG_USABLE_ACTIONS = {"buff", "transform", "cooldown", "free_cast", "restore"}
 
 
+# 以速度为正方向，减速记负值。护符仅取生效区，不消耗次数。
+CD_USES = {"32": 20, "90": 35, "85": -15}
+CD_CHARMS = {"沙漏": 8, "重铅": -8, "水囊": -8}
+
+
 class ItemsMixin:
     """Main 的道具部分；依赖配置/状态/发送。"""
 
@@ -149,7 +154,7 @@ class ItemsMixin:
     def _sync_effect_counts(self, active, counts, complete):
         uses = self._item_uses_table()
         for iid, (name, cat, action, _) in item_catalog.CATALOG.items():
-            if cat != "consumable" or action not in ("buff","transform","cooldown","free_cast"):
+            if str(iid) not in CD_USES and (cat != "consumable" or action not in ("buff","transform","cooldown","free_cast")):
                 continue
             if name in counts:
                 uses[str(iid)] = counts[name]
@@ -167,7 +172,9 @@ class ItemsMixin:
         stamp = self._rare_time(event)
         if not int(pending["ts"]) <= stamp <= time.time()+5 or time.time()-pending["ts"] > 180:
             return
-        self._state.pop("item_cast_pending", None)
+        if pending.get("confirmed"):
+            return
+        pending["confirmed"] = True
         if self._state.get("last_bag_ts") == pending["bag"]:
             self._consume_item_uses(pending["action"])
             self._consume_bait_uses()
@@ -194,6 +201,8 @@ class ItemsMixin:
                 row = item_catalog.get(int(key))
             except (TypeError, ValueError):
                 row = None
+            if str(key) in CD_USES:
+                continue  # 冷却效果按收竿结果结算。
             if str(key) == "61":  # 复眼由实际掉落或下一份完整生效区校准。
                 continue
             is_free = bool(row and row[2] == "free_cast")
@@ -741,37 +750,88 @@ class ItemsMixin:
             return ""
         return current
 
+    def _cooldown_snapshot(self):
+        """冻结本竿效果，后到的背包不能改变最后一次加速。库存不代表装备。"""
+        counts = {key: self._item_uses_remaining(key) for key in CD_USES}
+        active = set(self._state.get("active_effects") or [])
+        uses = {k: v for k, v in counts.items() if v > 0}
+        speed = sum(CD_USES[k] for k in uses)
+        speed += sum(v for name, v in CD_CHARMS.items() if name in active)
+        return dict(uses=uses, speed=speed)
+
     def _cooldown_speed_pct(self) -> float:
-        """当前生效的「技能冷却速度 +X%」总加成。
+        return self._cooldown_snapshot()["speed"]
 
-        只统计仍在使用次数内的 cooldown 类消耗品（静息/潮汐沙漏）；
-        护符的冷却加减属于装备被动，暂不在自动排期里重复计算。
-        """
-        total = 0.0
-        for raw_id, value in (self._state.get("item_uses") or {}).items():
-            try:
-                left = int(value or 0)
-            except (TypeError, ValueError):
-                continue
-            if left <= 0:
-                continue
-            row = item_catalog.get(raw_id)
-            if not row or row[2] != "cooldown":
-                continue
-            effect = str(row[3] or "")
-            if "冷却速度" not in effect:
-                continue
-            info = parser.parse_effect(effect)
-            total += float((info.get("values") or {}).get("cooldown") or 0)
-        return total
+    def _effective_cooldown_seconds(self, base_seconds, snapshot=None):
+        pct = snapshot["speed"] if snapshot is not None else self._cooldown_speed_pct()
+        return max(0.0, float(base_seconds or 0)) / (1.0 + pct / 100.0)
 
-    def _effective_cooldown_seconds(self, base_seconds: float) -> float:
-        """加速后 CD = 原 CD / (1 + 加速百分比)。"""
-        base = max(0.0, float(base_seconds or 0))
-        pct = self._cooldown_speed_pct()
-        if pct <= 0:
-            return base
-        return max(10.0, base / (1.0 + pct / 100.0))
+    def _settle_cast_cd(self, event, text, image):
+        """仅处理本账号本次收竿结果。丰收直接出结果，普通竿需先发收竿。"""
+        state = self._state
+        ticket = state.get("item_cast_pending")
+        if not ticket or "cd" not in ticket or self.dry_run:
+            return
+        if (str(event.get_sender_id()) != self.game_bot or
+                str(event.get_group_id()) != self.group_b or ticket["group"] != self.group_b or
+                self._all_mentioned(event) != [self._current_uin()]):
+            return
+        start = ticket["ts"] if ticket["instant"] else ticket.get("reel")
+        now = time.time()
+        stamp = self._rare_time(event)
+        if not start or not int(start) <= stamp <= now + 5 or not 0 <= now-start <= 45:
+            return
+        if (parser.is_cast_notice(text) or parser.parse_shortage(text) or
+                parser.parse_bait_empty_slots(text) is not None or parser.blocked_notice_kind(text)):
+            return
+        result = any(word in text for word in ("收竿成功", "收杆成功", "丰收成功", "钓到了", "钓获了"))
+        if not result:
+            # 纯图结算只认明确 @ 本人的图片，查询期间不能拿记录或背包图结算。
+            if (not image or self._expect or any((state.get(k) or 0) >= start
+                    for k in ("bag_asked_ts", "record_ask_ts")) or
+                    any(w in text for w in ("冷却", "CD", "背包", "记录", "使用了", "不足", "失败"))):
+                return
+        self._finish_cast_cd(ticket, max(start, min(now, float(stamp))), "游戏回执")
+
+    def _finish_cast_cd(self, ticket, settled, source):
+        state = self._state
+        if self.dry_run or state.get("item_cast_pending") is not ticket:
+            return
+        state.pop("item_cast_pending", None)
+        ticket["settled"] = settled
+        snap = ticket["cd"]
+        if (state.get("last_bag_ts") == ticket["bag"] or
+                0 < state.get("inventory_event_ts", 0) < int(ticket["ts"])):
+            for key, old in snap["uses"].items():
+                if self._item_uses_remaining(key) != old:
+                    continue
+                self._item_uses_table()[key] = old - 1
+                if old == 1:
+                    name = item_catalog.get(key)[0]
+                    state["active_effects"] = [x for x in state.get("active_effects", []) if x != name]
+        if ticket["kind"] == "rotate" and not ticket.get("calibrated"):
+            ready = settled + ticket["duration"]
+            state["harvest_ready_until"] = ready
+            if self.effective_mode() == "rotate":
+                state["next_cast_at"] = ready
+        elif ticket["kind"] == "weave":
+            state["weave_last_cast_ts"] = settled
+        if snap["uses"] or snap["speed"] or ticket["kind"] in ("rotate", "weave"):
+            self._log_event(f"[冷却结算] {ticket['kind']} 加速 {snap['speed']:+}% "
+                            f"{source}" + (f" 预计 CD {ticket['duration']:.1f}s"
+                            if ticket["duration"] and not ticket.get("calibrated") else ""),
+                            evt="cast.cd_settled", uin=self._current_uin())
+        self._save_state()
+
+    def _reject_item_cast(self):
+        ticket = self._state.pop("item_cast_pending", None)
+        if ticket and "cd" in ticket:
+            ticket["rejected"] = True
+            self._state["cast_reject_seq"] = self._state.get("cast_reject_seq", 0) + 1
+            if ticket["kind"] == "rotate" and not ticket.get("calibrated"):
+                if self._state.get("next_cast_at") == self._state.get("harvest_ready_until"):
+                    self._state["next_cast_at"] = 0.0
+                self._state["harvest_ready_until"] = 0.0
 
     def _cooldown_skip_needed(self) -> bool:
         """归元这类「立即前进 2 小时」是否值得用：有长 CD 或当前体力不够一竿。"""
@@ -800,6 +860,9 @@ class ItemsMixin:
         delta = max(0.0, float(seconds or 0))
         if delta <= 0:
             return
+        ticket = self._state.get("item_cast_pending")
+        if ticket and ticket.get("instant"):
+            ticket["calibrated"] = True  # 不让迟到的结算覆盖归元。
         changed: list[str] = []
         ready_map = self._state.get("cd_ready")
         if not isinstance(ready_map, dict):
@@ -816,6 +879,9 @@ class ItemsMixin:
                 ready_map[variant] = new
                 changed.append(f"{variant}-{int(old - new)}s")
         self._state["cd_ready"] = ready_map
+        if self._state.get("weave_last_cast_ts"):
+            cd = self._state.get("weave_fallback_cd", self.weave_cd_fallback_seconds())
+            self._state["weave_fallback_cd"] = max(0.0, cd - delta)
         for key in ("harvest_ready_until", "weave_ready_until",
                     "next_weave_at", "next_cast_at"):
             try:

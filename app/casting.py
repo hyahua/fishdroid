@@ -294,7 +294,18 @@ class CastingMixin:
         cmd, followup = self._item_hook("twin_before", cmd, act, reason, default=(cmd, None))
         if not cmd:
             return False
-        ticket = dict(ts=time.time(), action=act, group=self.group_b, bag=self._state.get("last_bag_ts"))
+        kind = self.effective_mode()
+        if kind == "weave" and act != "weave":
+            kind = "plain"
+        instant = kind in ("rotate", "weave") or (kind == "custom" and "丰收" in cmd)
+        snapshot = self._cooldown_snapshot()
+        base = (self.rotate_cd_seconds() if kind == "rotate" else
+                self.weave_cd_fallback_seconds() if kind == "weave" else 0)
+        duration = self._effective_cooldown_seconds(base, snapshot)
+        if kind == "rotate":
+            duration = max(duration, HARVEST_MIN_GAP)
+        ticket = dict(ts=time.time(), action=act, group=self.group_b, bag=self._state.get("last_bag_ts"),
+                      kind=kind, instant=instant, cd=snapshot, duration=duration)
         if not self.dry_run:
             self._state["item_cast_pending"] = ticket
         try:
@@ -305,7 +316,11 @@ class CastingMixin:
             raise
         if not ok and self._state.get("item_cast_pending") is ticket:
             self._state.pop("item_cast_pending", None)
+        if ticket.get("rejected"):
+            self._item_hook("twin_sent", followup, False)
+            return False
         if ok:
+            ticket["sent"] = time.time()
             # 记下这一竿发在哪个群/什么时间：献祭提示偶尔只 @ 占位号（@227），
             # 采集层要靠「刚在哪个群抛过竿」反推是哪个本地号。
             # 轮转/星孔轮转的丰收竿以前不写 last_cast_ts，导致火精灵无法按
@@ -325,7 +340,8 @@ class CastingMixin:
         if ok and mode == "weave" and act == "weave":
             now = time.time()
             self._state["last_harvest_send_ts"] = now
-            self._state["weave_last_cast_ts"] = now
+            self._state["weave_last_cast_ts"] = ticket.get("settled", now)
+            self._state["weave_fallback_cd"] = duration if not ticket.get("calibrated") else 0
             self._state["weave_phase"] = "drain"
             self._state["next_weave_at"] = 0.0
             self._state["last_cast_kind"] = "weave"
@@ -341,10 +357,12 @@ class CastingMixin:
                 self._state.get("rotate_harvests_since_record") or 0
             ) + 1
             self._state["last_harvest_send_ts"] = now
-            ready = now + max(self._effective_cooldown_seconds(self.rotate_cd_seconds()), HARVEST_MIN_GAP)
-            self._state["harvest_ready_until"] = ready
+            # 丰收自动收竿。无归属图片不能作为回执，先用一次快照预排。
+            if not ticket.get("calibrated"):
+                ready = ticket.get("settled", now) + duration
+                self._state["harvest_ready_until"] = ready
+                self._state["next_cast_at"] = ready
             self._state["phase"] = PHASE_COOLDOWN
-            self._state["next_cast_at"] = ready
             # 轮转只按指定次数刷新，0 使用普通周期。
             self._state["harvest_bag_pending"] = False
             self._save_state()
@@ -367,11 +385,21 @@ class CastingMixin:
         word = pick_reel_word(self)
         text = word if word else "收竿"
         uid = self._current_uin()
+        ticket = self._state.get("item_cast_pending")
+        if (ticket and "cd" in ticket and not ticket["instant"] and not self.dry_run
+                and ticket["group"] == self.group_b and 0 <= time.time()-ticket["ts"] <= 420
+                and reason not in ("auto.shortage_clean", "auto.cast_ack")):
+            ticket["reel"] = time.time()
+        else:
+            ticket = None
         self._reeling.add(uid)
+        ok = False
         try:
             ok = await self._send(self.group_b, text, with_at=False, reason="reel." + reason)
         finally:
             self._reeling.discard(uid)
+            if ticket and not ok:
+                ticket.pop("reel", None)
         if not ok and reason in {"auto.cast_ack", "auto.timeout"}:
             self._state["reel_retry_at"] = time.time() + max(3, min(15, self._state.get("reply_seconds", 0)))
         if ok:
@@ -387,6 +415,10 @@ class CastingMixin:
                         "体力不足清线" if reason == "auto.shortage_clean" else "其他收竿",
                         cycle=self._state.get("cycle", 0), seconds=seconds)
             self._state["last_reel_ts"] = now
+            if ticket and (reason in ("auto.bite", "auto.bite_recover") or
+                           (ticket.get("confirmed") and reason != "auto.timeout")):
+                # 鱼获常为无 @ 图片。仅用本号已确认的咬钩/开竿与成功发送记录。
+                self._finish_cast_cd(ticket, now, "收竿发送成功")
             self._state["last_reel_group"] = str(self.group_b or "")
             if self.forward_rare_catch_images and not self.dry_run:
                 uin = self._current_uin()
