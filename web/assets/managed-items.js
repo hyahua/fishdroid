@@ -83,18 +83,24 @@
     }
 
 var better = false;
-    var modes = {"":"无", invert:"倒转", rotate:"轮转", weave:"编织", starhole:"星孔", custom:"自定义"};
+    var modes = {weave_first:"编织·第一竿", weave_drain:"编织·倒转阶段", starhole_invert:"星孔倒转", starhole_rotate:"星孔轮转", invert:"倒转", rotate:"轮转", weave:"编织", starhole:"星孔", custom:"自定义"};
     if (!document.getElementById("better-items-style")) {
       var styleBetter = document.createElement("style");
       styleBetter.id = "better-items-style";
       styleBetter.textContent = [
+        ".bi-picker .bi-sub[hidden]{display:none}",
         ".better-items .il-dialog{width:min(1280px,100%);max-height:94dvh}",
         ".better-items .il-table{min-width:940px}",
         ".better-items .il-table td{vertical-align:middle}",
         ".better-items .bi-twin{display:flex;align-items:center;gap:4px;font-size:12px;font-weight:500;margin-top:5px;cursor:pointer}",
         ".better-items .il-table tbody tr:hover{background:rgba(95,140,145,.07)}",
         ".better-items [data-bi]:not([type=checkbox]){box-sizing:border-box;min-height:32px;width:82px;font:inherit;color:inherit;background:transparent;border:1px solid var(--il-rule);border-radius:6px;padding:4px 6px}",
-        ".better-items [data-bi] option{color:CanvasText;background:Canvas}",
+        ".better-items .bi-choose{white-space:normal;overflow-wrap:anywhere;min-width:78px;max-width:170px;line-height:1.45}",
+        ".bi-picker{position:fixed;inset:0;margin:auto;width:min(360px,92vw);box-sizing:border-box;max-height:88vh;max-height:88dvh;overflow:auto;background:var(--fd-card,var(--ef-panel,#f7f7f4));color:inherit;border:1px solid var(--il-rule);border-radius:16px;padding:18px;z-index:10000}",
+        ".bi-picker::backdrop{background:rgba(10,18,28,.46)}.bi-picker p{font-size:13px;line-height:1.5;opacity:.8;margin:6px 0 12px}",
+        ".bi-picker label{display:flex;align-items:center;gap:8px;cursor:pointer;min-height:42px;font-size:15px}.bi-picker input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:var(--il-accent)}",
+        ".bi-picker .bi-sub:not([hidden]){display:flex;flex-wrap:wrap;gap:0 16px;padding-left:24px;background:rgba(100,130,145,.08);border-radius:8px}.bi-sub label{font-size:14px}",
+        ".bi-actions{display:flex;gap:8px;border-top:1px solid var(--il-rule);padding-top:14px;margin-top:10px}.bi-actions button:first-child{margin-right:auto}",
         ".better-items [data-bi]:focus-visible{outline:2px solid var(--il-accent);outline-offset:2px}",
         ".better-items .bi-help{font-size:12px;line-height:1.6;padding:7px 16px;background:rgba(95,140,145,.09);border-bottom:1px solid var(--il-rule)}",
         ".better-items .bi-stock{font-variant-numeric:tabular-nums}.better-items .bi-low{color:#bd611b;font-weight:600}",
@@ -152,31 +158,115 @@ var better = false;
       if (!better || Number(r.id)!==48) return "";
       return '<label class="bi-twin" title="需授权群 B。使用归元成功后，下一竿追加双生。遇双生冷却，等到期后补发一次。"><input type="checkbox"'+attrs(r,"twin","追加双生")+(r.better.twin?' checked':'')+'>追加双生</label>';
     }
+    var groups = {weave:["weave_first","weave_drain"], starhole:["starhole_invert","starhole_rotate"]};
+    var order = ["invert","rotate","weave","starhole","custom"];
+    function selection(only) {
+      return Array.isArray(only) ? only : only ? [only] : [];
+    }
+    function modeText(only) {
+      return selection(only).map(function(k){return modes[k];}).join("、") || "不限";
+    }
+    function chooseModes(row, button) {
+      var dlg = document.createElement("dialog");
+      dlg.className = "bi-picker";
+      dlg.setAttribute("aria-label", row.name+" 模式限制");
+      dlg.innerHTML = '<strong>'+esc(row.name)+' · 模式限制</strong><p>可多选，满足任一项即可。清空后不限模式。</p>';
+      var boxes = {}, sections = {}, initial = selection(row.better.only);
+      function add(parent,key,label) {
+        var el=document.createElement("label"), box=document.createElement("input");
+        box.type="checkbox";
+        box.value=key;
+        box.checked=initial.includes(key);
+        el.append(box, label);
+        parent.appendChild(el);
+        boxes[key]=box;
+      }
+      function summary(key) {
+        var count=groups[key].filter(function(k){return boxes[k].checked;}).length;
+        boxes[key].checked=count>0;
+        boxes[key].indeterminate=count===1;
+        sections[key].hidden=count===0;
+      }
+      order.forEach(function(key){
+        add(dlg,key,modes[key]);
+        if(!groups[key])return;
+        var sub=document.createElement("div");
+        sub.className="bi-sub";
+        sections[key]=sub;
+        dlg.appendChild(sub);
+        groups[key].forEach(function(k){
+          add(sub,k,key==="weave" ? (k==="weave_first"?"第一竿":"倒转阶段") : modes[k]);
+          if(boxes[key].checked)boxes[k].checked=true;
+          boxes[k].onchange=function(){summary(key);};
+        });
+        boxes[key].onchange=function(){
+          groups[key].forEach(function(k){boxes[k].checked=boxes[key].checked;});
+          summary(key);
+        };
+        summary(key);
+      });
+      var foot=document.createElement("div");
+      foot.className="bi-actions";
+      dlg.appendChild(foot);
+      function action(label,fn,primary) {
+        var btn=document.createElement("button");
+        btn.type="button";
+        btn.className="il-btn"+(primary?" il-btn-primary":"");
+        btn.textContent=label;
+        btn.onclick=fn;
+        foot.appendChild(btn);
+      }
+      function dismiss(){
+        if(dlg.close)dlg.close();
+        dlg.remove();
+        button.focus();
+      }
+      action("清空",function(){
+        Object.values(boxes).forEach(function(b){b.checked=b.indeterminate=false;});
+        Object.keys(groups).forEach(summary);
+      });
+      action("取消",dismiss);
+      action("确定",function(){
+        var picked=[];
+        order.forEach(function(key){
+          if(boxes[key].checked && !boxes[key].indeterminate)picked.push(key);
+          else if(groups[key])groups[key].forEach(function(k){if(boxes[k].checked)picked.push(k);});
+        });
+        var value=picked.length===0?"":picked.length===1 && order.includes(picked[0])?picked[0]:picked;
+        updateRule(row,"only",value);
+        button.textContent=button.title=modeText(value);
+        dismiss();
+      },true);
+      dlg.oncancel=function(e){e.preventDefault();dismiss();};
+      mask.querySelector(".il-dialog").appendChild(dlg);
+      if(dlg.showModal)dlg.showModal();else dlg.setAttribute("open","");
+    }
+    function updateRule(r,key,value) {
+      r.better[key]=value;
+      var patch=changed[r.id] || {};
+      if(patch.mode==="inherit")patch.mode=r.mode;
+      patch.better=r.better;
+      changed[r.id]=patch;
+    }
     function columns(r) {
       if (!better) return "";
       var stock = scope === "account" && Number.isInteger(r.held) ? r.held : "—";
       var cells = '<td class="bi-stock'+(stock<=r.better.reserve?' bi-low':'')+'">'+stock+'</td>';
       if (r.category === "charm") return cells+'<td class="bi-na" colspan="3">—</td>';
-      var options = Object.keys(modes).map(function(k){
-        return '<option value="'+k+'"'+(k===r.better.only?' selected':'')+'>'+modes[k]+'</option>';
-      }).join("");
+      var label=esc(modeText(r.better.only));
       var overflow = r.action === "restore_stamina" ? '<input type="checkbox"'+attrs(r,"overflow","允许溢出")+(r.better.overflow?' checked':'')+'>' : "—";
-      return cells+'<td class="bi-only" data-label="模式限制"><select'+attrs(r,"only","模式限制")+'>'+options+'</select></td><td class="bi-reserve" data-label="保留数量">'+number(r,"reserve","保留数量",99999)+'</td><td '+(overflow==="—"?'class="bi-na"':'class="il-check bi-overflow" data-label="允许溢出"')+'>'+overflow+'</td>';
+      return cells+'<td class="bi-only" data-label="模式限制"><button type="button" class="il-btn bi-choose" data-modes="'+r.id+'" aria-haspopup="dialog" title="'+label+'">'+label+'</button></td><td class="bi-reserve" data-label="保留数量">'+number(r,"reserve","保留数量",99999)+'</td><td '+(overflow==="—"?'class="bi-na"':'class="il-check bi-overflow" data-label="允许溢出"')+'>'+overflow+'</td>';
     }
     mask.addEventListener("input", function(e){
       var t=e.target, key=t.dataset.bi;
       if(!key || !better) return;
       var id=t.dataset.id, r=rows.find(x=>String(x.id)===id);
       if (!r) return;
-      var value=t.type==="checkbox"?t.checked:key==="only"?t.value:Number(t.value);
+      var value=t.type==="checkbox"?t.checked:Number(t.value);
       if(t.type==="number" && (!t.validity.valid || !Number.isSafeInteger(value))){
         t.value=r.better[key]; toast("请输入 0 到 "+t.max+" 之间的整数"); return;
       }
-      r.better[key]=value;
-      var patch=changed[id] || {};
-      if(patch.mode==="inherit") patch.mode=r.mode;
-      patch.better=r.better;
-      changed[id]=patch;
+      updateRule(r,key,value);
       var tr=t.closest("tr");
       if(key==="reserve")tr.querySelector(".bi-stock").classList.toggle("bi-low",Number.isInteger(r.held)&&r.held<=value);
     });
@@ -364,6 +454,11 @@ var better = false;
 
     mask.addEventListener("click", function (e) {
       var t = e.target;
+      if (t.dataset.modes) {
+        var chosen=rows.find(function(r){return String(r.id)===t.dataset.modes;});
+        if(chosen)chooseModes(chosen,t);
+        return;
+      }
       if (t === mask || t.getAttribute("data-close")) { close(); return; }
       if (t.getAttribute("data-scope")) {
         var next = t.getAttribute("data-scope");

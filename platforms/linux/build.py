@@ -30,7 +30,7 @@ add(local/'base.zip')
 rel=args.hotfix or local/'hotfix'
 raw=(rel/'update.json').read_bytes()
 verify_signature(raw,(rel/'update.sig').read_bytes())
-spec=select_package(raw,'android','7.0.4','v7.1.12',47)
+spec=select_package(raw,'android','7.0.4','v7.1.13',47)
 pack=rel/spec['name']
 assert hashlib.sha256(pack.read_bytes()).hexdigest()==spec['sha256']
 add(pack)
@@ -74,27 +74,27 @@ integrate(files,base,patch)
 sys.path.insert(0,str(repo/'tools'))
 from build_release import signing_key,signature
 key=signing_key(args.key_file)
-core=args.out/'fishauto-linux-core-7.1.12.zip'
+core=args.out/'fishauto-linux-core-7.1.13.zip'
 with zipfile.ZipFile(core,'w',zipfile.ZIP_DEFLATED) as z:
  for k,v in files.items():
   if k.startswith(('app/','web/')) or k=='linux.py':
    z.writestr(zipfile.ZipInfo(k,(2026,1,1,0,0,0)),v,compress_type=zipfile.ZIP_DEFLATED)
 spec=dict(environment="ubuntu22-amd64-v1",name=core.name,size=core.stat().st_size,sha256=hashlib.sha256(core.read_bytes()).hexdigest())
-manifest=json.dumps(dict(schema=1,version="7.1.12",assets=dict(linux=spec)),sort_keys=True).encode()
+manifest=json.dumps(dict(schema=1,version="7.1.13",assets=dict(linux=spec)),sort_keys=True).encode()
 (args.out/'linux.json').write_bytes(manifest)
 (args.out/'linux.sig').write_bytes(signature(key,manifest))
 verify_signature(manifest,(args.out/'linux.sig').read_bytes())
 if args.cloud_only:sys.exit(0)
-with zipfile.ZipFile(args.out/'fishauto-linux-7.1.12.zip','w',zipfile.ZIP_DEFLATED) as z:
+with zipfile.ZipFile(args.out/'fishauto-linux-7.1.13.zip','w',zipfile.ZIP_DEFLATED) as z:
  for k,v in files.items():
   if not k.startswith(('app/','web/','anchor-runtime/')) and '/' in k:raise ValueError(k)
   if Path(k).name in ('standalone.json','plugin.json','config.json','state.json') or k.endswith(('.log','.pem','.key','.deb')):raise ValueError(k)
   assert '..' not in Path(k).parts and not k.startswith('/')
   if k.endswith('.py'):compile(v,k,'exec')
   z.writestr(k,v)
-print(len(files),hashlib.sha256((args.out/'fishauto-linux-7.1.12.zip').read_bytes()).hexdigest())
-bundle=args.out/'FishAuto-7.1.12-Linux-x86_64.zip'
-parts=[args.out/'fishauto-linux-7.1.12.zip',base/'python-linux.lock',base/'setup.sh',base/'upgrade.sh',base/'README.md']
+print(len(files),hashlib.sha256((args.out/'fishauto-linux-7.1.13.zip').read_bytes()).hexdigest())
+bundle=args.out/'FishAuto-7.1.13-Linux-x86_64.zip'
+parts=[args.out/'fishauto-linux-7.1.13.zip',base/'python-linux.lock',base/'setup.sh',base/'upgrade.sh',base/'README.md']
 def checksum(f):
  return hashlib.sha256(f.read_bytes()).hexdigest()+'  '+f.name+'\n'
 with zipfile.ZipFile(bundle,'w',zipfile.ZIP_DEFLATED) as z:

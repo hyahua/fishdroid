@@ -251,7 +251,8 @@ class ItemBindings:
             name = row["manifest"]["id"]
             if name in self.item_status:
                 row["item_status"] = self.item_status[name]
-        result["item_api"] = {"version": 2, "fields": [*BOUNDS, "only", "overflow"]}
+        result["item_api"] = {"version": 2, "fields": [*BOUNDS, "only", "overflow"],
+                              "mode_options": sorted(managed_items.OPTIONS)}
         result["capabilities"] = dict(CAPABILITIES)
         return result
 

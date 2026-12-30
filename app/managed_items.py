@@ -9,8 +9,37 @@ MODES = {"": "无", "invert": "倒转", "rotate": "轮转", "weave": "编织",
 LIMITS = dict(reserve=99999, wave=20, energy=99999, daily=99999, cooldown=86400, age=1440)
 
 
-def passes(rule, mode, held):
-    if rule.get("only") and rule["only"] != mode:
+OPTIONS = (set(MODES) - {""}) | {"weave_first", "weave_drain", "starhole_invert", "starhole_rotate"}
+
+
+def valid_modes(value):
+    if isinstance(value, str):
+        return value in MODES
+    return (isinstance(value, list) and len(value) <= len(OPTIONS)
+            and all(isinstance(k, str) and k in OPTIONS for k in value)
+            and len(set(value)) == len(value))
+
+
+def current_stage(p, mode):
+    if mode == "weave":
+        phase = p.weave_phase() if hasattr(p, "weave_phase") else p._state.get("weave_phase", "weave")
+        return {"weave":"weave_first", "drain":"weave_drain"}.get(phase)
+    if mode == "starhole":
+        phase = p.starhole_phase() if hasattr(p, "starhole_phase") else p._state.get("starhole_phase", "invert")
+        return {"invert":"starhole_invert", "rotate":"starhole_rotate"}.get(phase)
+    return None
+
+
+def mode_matches(only, mode, stage):
+    if not valid_modes(only):
+        return False
+    if isinstance(only, str):
+        return not only or only == mode
+    return not only or mode in only or stage in only
+
+
+def passes(rule, mode, held, stage=None):
+    if not mode_matches(rule.get("only", ""), mode, stage):
         return False
     return not rule.get("reserve") or (type(held) is int and held > rule["reserve"])
 
@@ -37,7 +66,7 @@ def validate(items):
         row = item_catalog.get(key)
         if (not row or row[1] == "charm" or not isinstance(r, dict)
                 or r.keys() != set(LIMITS) | {"only", "overflow"}
-                or not isinstance(r["only"], str) or r["only"] not in MODES
+                or not valid_modes(r["only"])
                 or type(r["overflow"]) is not bool or (r["overflow"] and row[2] != "restore_stamina")
                 or any(type(r[k]) is not int or not 0 <= r[k] <= lim for k, lim in LIMITS.items())):
             raise ValueError("请检查道具的模式、数量或溢出设置")
@@ -63,8 +92,21 @@ def panel(p, uid):
     try:
         store = get_item_policy(p)
         from . import item_catalog
-        return dict(fishing=p.fishing_mode(), names={str(i):item_catalog.get(i)[0] for i in UI_ITEM_IDS},
-                    better_rules={str(i):rule(store, uid, i) for i in UI_ITEM_IDS})
+        mode = p.fishing_mode()
+        stage = current_stage(p, mode)
+        rules = {}
+        for iid in UI_ITEM_IDS:
+            row = dict(rule(store, uid, iid))
+            only = row["only"]
+            if isinstance(only, list):
+                # Older panels index their label dictionary by a string.
+                row["only"] = ""
+                if only:
+                    row["mode_options"] = only
+                    row["mode_blocked"] = not mode_matches(only, mode, stage)
+            rules[str(iid)] = row
+        return dict(fishing=mode, stage=stage, names={str(i):item_catalog.get(i)[0] for i in UI_ITEM_IDS},
+                    better_rules=rules)
     finally:
         p._UIN.reset(token)
 
@@ -73,7 +115,8 @@ def allowed(p, iid, usage, now):
     from .item_policy import get_item_policy
     r = rule(get_item_policy(p), p._current_uin(), iid)
     item = p._find_item(str(iid)) or {}
-    if not passes(r, p.fishing_mode(), item.get("held")):
+    mode = p.fishing_mode()
+    if not passes(r, mode, item.get("held"), current_stage(p, mode)):
         return False
     s = p._state
     if any(r[k] for k in LIMITS):
