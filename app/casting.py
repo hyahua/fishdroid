@@ -9,7 +9,7 @@ import time
 
 from datetime import datetime
 
-from .state import PHASE_COOLDOWN, new_account_state
+from .state import PHASE_COOLDOWN, PHASE_WAIT_BITE, new_account_state
 from .modes import HARVEST_MIN_GAP
 
 
@@ -272,26 +272,37 @@ class CastingMixin:
             evt="blasphemy", cost=cost, karma=new,
         )
 
+    @staticmethod
+    def _console_cast(reason, text):
+        return (text.startswith("抛竿") and reason in (
+            "cast.manual.webui.cast", "cast.manual.console.cast", "manual.webui.send_message"
+        ))
+
     async def cmd_cast(self, reason: str = "cast", action: str | None = None) -> bool:
         """发送抛竿；编织按内部阶段发编织/普通竿，丰收变体成功后落 CD 排期。"""
         updater = getattr(self, "cloud_updater", None)
+        act = action or self.cast_action()
+        cmd = self.cast_command(act)
+        manual = self._console_cast("cast." + reason, cmd)
         if (self._pending_charm() or (updater and updater.draining)
-                or self._current_uin() in self._receipts or self._pause_reason()):
+                or self._current_uin() in self._receipts
+                or (self._shade_hold_active() if manual else self._pause_reason())):
             return False
         mode = self.fishing_mode()
         if self._current_uin() in self._using or await self._send_rare_effect_cleanse():
             return False
-        act = action or self.cast_action()
-        cmd = self.cast_command(act)
         if "渎神" in cmd and not self._can_pay_blasphemy():
             cmd = cmd.replace("渎神", "").strip()
             if not cmd:
                 return False
-        if self._state.get("better_wangji_pending"):
+        if not manual and self._state.get("better_wangji_pending"):
             use = getattr(self._item_extension(), "wangji_use", None)
             if not use or not await use(self, cmd, reason):
                 return False
-        cmd, followup = self._item_hook("twin_before", cmd, act, reason, default=(cmd, None))
+        # 控制台只发当前模式指令，不能借手动操作提前消耗忘机或执行双生补发。
+        followup = None
+        if not manual:
+            cmd, followup = self._item_hook("twin_before", cmd, act, reason, default=(cmd, None))
         if not cmd:
             return False
         kind = self.effective_mode()
@@ -306,16 +317,22 @@ class CastingMixin:
             duration = max(duration, HARVEST_MIN_GAP)
         ticket = dict(ts=time.time(), action=act, group=self.group_b, bag=self._state.get("last_bag_ts"),
                       kind=kind, instant=instant, cd=snapshot, duration=duration)
+        previous = self._state.get("item_cast_pending")
+        shortage = self._state.get("last_shortage_ts")
         if not self.dry_run:
             self._state["item_cast_pending"] = ticket
+        ok = False
         try:
             ok = await self._send(self.group_b, cmd, with_at=False, reason="cast." + reason)
         except BaseException:
-            self._state.pop("item_cast_pending", None)
             self._item_hook("twin_sent", followup, False)
             raise
-        if not ok and self._state.get("item_cast_pending") is ticket:
-            self._state.pop("item_cast_pending", None)
+        finally:
+            if not ok and self._state.get("item_cast_pending") is ticket:
+                if manual and previous:
+                    self._state["item_cast_pending"] = previous
+                else:
+                    self._state.pop("item_cast_pending", None)
         if ticket.get("rejected"):
             self._item_hook("twin_sent", followup, False)
             return False
@@ -365,6 +382,12 @@ class CastingMixin:
             self._state["phase"] = PHASE_COOLDOWN
             # 轮转只按指定次数刷新，0 使用普通周期。
             self._state["harvest_bag_pending"] = False
+            self._save_state()
+        elif (ok and manual and self._state.get("last_shortage_ts") == shortage
+              and self._state.get("item_cast_pending") is ticket
+              and not (mode == "custom" and not self.custom_wait_bite())):
+            # 回执到达前也要阻止下一轮自动重复抛竿。
+            self._state.update(phase=PHASE_WAIT_BITE, cast_pending=False, at_count=0, last_at_fp="")
             self._save_state()
         self._item_hook("twin_sent", followup, ok)
         return ok

@@ -166,7 +166,8 @@ class SenderMixin:
             return False
 
         # 排队期间状态可能变了（比如刚收到「体力不足」重新排期），别把过期的抛竿发出去
-        if text.startswith("抛竿") and time.time() < float(self._state.get("next_cast_at") or 0):
+        if (text.startswith("抛竿") and not self._console_cast(reason, text)
+                and time.time() < float(self._state.get("next_cast_at") or 0)):
             self._log_event(
                 "[拦截] 抛竿已过期（已重新排期），不发送",
                 evt="send.block",

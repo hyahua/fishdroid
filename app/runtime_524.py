@@ -474,16 +474,19 @@ class RuntimeMixin:
             if (reason in ("cast.auto.cast","pond") and host and hasattr(host,"hold_cast")
                     and (str(group_id) != str(self.group_b) or host.hold_cast(uid))):
                 return False
-            if priority == 3 and uid in self._potion_batches:
+            manual = priority == 3 and self._console_cast(reason, text)
+            if priority == 3 and (uid in self._potion_batches or uid in self._using
+                                  or self._shade_hold_active(uid, group_id=None if manual else group_id)):
                 return False
             if (uid != self._current_uin() or time.monotonic() > expiry or not self.enabled
                     or self.dry_run or (priority >= 2 and uid in self._receipts and reason != "item.retry25")
                     or (reason == "plugin.reply" and not self._profit_ready(group_id))
                     or (reason == "item.retry25" and not self._retry25_ready(uid, group_id, text))
-                    or (priority == 3 and (self._pause_reason() or self._rare_cleanse_blocks_cast()
-                                           or self._offering_hold_active(self.group_b)
-                                           or self._offering_hold_active(self.group_a)))
-                    or (priority >= 2 and group_id == self.group_b
+                    or (priority == 3 and self._rare_cleanse_blocks_cast())
+                    or (priority == 3 and not manual and (
+                        self._pause_reason() or self._offering_hold_active(self.group_b)
+                        or self._offering_hold_active(self.group_a)))
+                    or (priority >= 2 and not manual and group_id == self.group_b
                         and self._state.get("phase") == PHASE_WAIT_BITE)
                     or ("渎神" in text and priority == 3 and not self._can_pay_blasphemy())):
                 self._event("debug", "已拦截过期或失效指令", priority=priority)

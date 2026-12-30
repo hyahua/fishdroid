@@ -522,6 +522,36 @@ def wangji_cancel(p, reason):
         p._save_state()
 
 
+def _refresh_wangji_base(p, job):
+    """新记录达标后只提前体力预约，真实的双生冷却仍由 reschedule 合并。"""
+    s = p._state
+    record = float(s.get("last_record_ts") or 0)
+    now = time.time()
+    if not (max(job["event"], s.get("last_cast_ts") or 0) < record <= now < job["base"]):
+        return
+    # 晚到的记录可能只更新统计，未被采纳为体力基线。
+    if ((s.get("stamina_ts") or 0) < record
+            or float(s.get("accepted_record_ts") or record) <= job["event"]):
+        return
+    cost = p._cast_cost()
+    required = cost
+    if p.fishing_mode() == "invert" and not s.get("invert_burst"):
+        cap = p._effective_stamina_max()
+        gate = p.invert_min_cast_stamina
+        required = max(cost, min(gate, int(cap)) if cap else gate)
+    if p.fishing_mode() == "weave" and p.weave_phase() in ("weave", "rest"):
+        required = p.weave_gate_cost()
+        if max(s.get("next_weave_at") or 0, s.get("weave_ready_until") or 0) > now:
+            return
+    if s.get("stamina") is None or s["stamina"] < required:
+        return
+    job["base"] = now
+    wangji_reschedule(p)
+    p._log_event(f"[忘机] 新记录体力 {s['stamina']} 已达 {required}，取消旧体力等待，"
+                 f"双生剩余 {max(0, int(job['due']-now))} 秒")
+    p._save_state()
+
+
 def wangji_gate(p):
     s = p._state
     job = s.get(WJ_KEY)
@@ -533,6 +563,7 @@ def wangji_gate(p):
             or job["event"] != s.get("stamina_shortage_ts")):
         wangji_cancel(p,"预约条件已改变")
         return False
+    _refresh_wangji_base(p, job)
     if time.time() < job["due"]:
         s["next_cast_at"] = job["due"]
         return True
