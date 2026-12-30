@@ -240,6 +240,15 @@ class ItemBindings:
         src = self.item_source(uid)
         return src if isinstance(src, ModuleType) else None
 
+    def validate_item_changes(self, uid, items):
+        source = self.managed_source(uid)
+        if source is managed_items:
+            source.validate_rows(items, managed_items.predicates(self, uid))
+        elif source:
+            source.validate_rows(items)
+        else:
+            raise ValueError("账号未接管")
+
     def legacy_active(self, uid):
         if uid == "*":
             return any(self.legacy_active(u) for u in self.item_sources)
@@ -292,6 +301,9 @@ class ItemBindings:
                                 overflow_used=bool(state.get("stamina_overflow_used")),
                                 usage={str(k):{f:row.get(f) for f in ("last","day","count","blocked_until")}
                                        for k,row in used.items() if isinstance(row, dict) and str(k).isdigit()})
+                if manifest["requires_capabilities"]["item_context"] >= 2:
+                    snapshot.update(version=2, stage=managed_items.current_stage(self.p, snapshot["mode"]),
+                                    batch=self.p._batch_info())
                 payload = dict(payload, item_context=snapshot)
             finally:
                 self.p._UIN.reset(token)
@@ -332,11 +344,13 @@ class ItemBindings:
                         if not source or (uid == "*" and body.get("scope") != "default"):
                             return web.json_response(dict(ok=False, error="此账号未接管，请刷新页面"), status=409)
                         try:
-                            source.validate_rows(items)
+                            self.validate_item_changes(uid, items)
                         except (ValueError, TypeError, KeyError):
-                            return web.json_response(dict(ok=False, error="道具规则无效"), status=400)
-            source = self.managed_source("*")
-            marker = _VALIDATOR.set(source.validate_rows if source else None)
+                            return web.json_response(dict(ok=False, error="道具规则无效或含失效的模式，请刷新后重新选择"), status=400)
+            scope_uid = "*"
+            if request.method == "POST" and isinstance(body, dict) and body.get("scope") != "default":
+                scope_uid = str(body.get("uin") or self.p._default_uin or "")
+            marker = _VALIDATOR.set(lambda rows: self.validate_item_changes(scope_uid, rows))
             try:
                 response = await handler(request)
             finally:
@@ -351,6 +365,8 @@ class ItemBindings:
                         key = str(row["id"])
                         row.update(better=source.rule(store, uid, key), baseBetter=source.rule(store, "*", key),
                                    ownBetter=uid != "*" and "better" in store._account_items(uid).get(key, {}))
+                    if source is managed_items:
+                        data["mode_options"] = managed_items.catalog(self, uid)
                     data["better_active"] = True
                     response.text = json.dumps(data, ensure_ascii=False)
             return response
@@ -389,6 +405,16 @@ class ItemExtensionMixin:
             except Exception as exc:
                 self.plugins.fail_items(self._current_uin(), exc)
         return default
+
+    def _missing_item_mode(self, iid):
+        # A removed option must not silently become unrestricted on pause or rollback.
+        if str(iid) == "104" or self._item_extension() is managed_items:
+            return False
+        from .item_policy import get_item_policy
+        store, uid, key = get_item_policy(self), self._current_uin(), str(iid)
+        local = store._account_items(uid).get(key, {})
+        row = local.get("better", store.default_items().get(key, {}).get("better"))
+        return isinstance(row, dict) and not managed_items.valid_modes(row.get("only", ""))
 
     def _extension_allowed(self, iid, usage, now):
         if str(iid) == "104":

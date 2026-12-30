@@ -162,7 +162,7 @@ def custom_results(host, name, event, uid, data, settings, imports=None):
 
 
 # Scalar definitions operate only on already-authorized event snapshots.
-CAPABILITIES = {"snapshot_scheduler":1, "host_bindings":1, "query_identity":1,"item_rules":2, "item_context":1, "custom_api":1, "api_sharing":1,
+CAPABILITIES = {"snapshot_scheduler":1, "host_bindings":1, "query_identity":1,"item_rules":2, "item_mode_options":1, "item_context":2, "custom_api":1, "api_sharing":1,
                 "image_filter":1, "threshold_fallback":1, "group_reply_v2":2,
                 "report_targets_v3":3, "encounters":1, "group_switch":1, "shop_plan":1,
                 "api_definitions":1, "api_providers":1, "plugin_ui":1}
@@ -353,6 +353,12 @@ def register_bindings(m):
             if isinstance(rule, dict) and "version" in rule:
                 expected = {"version": 2, "source": "item_policy", "restore": "smallest_first",
                             "followups": ["guiyuan_twin", "wangji_weave_twin"]}
+                if "mode_options" in rule:
+                    from .managed_items import compile_options
+                    check(m["requires_capabilities"].get("item_mode_options") == 1,
+                          "自定义模式需要声明 item_mode_options 1")
+                    compile_options(rule["mode_options"])
+                    expected["mode_options"] = rule["mode_options"]
                 check(m["api_version"] == 5 and rev == 2 and type(rule["version"]) is int
                       and rule == expected and isinstance(m.get("host_bindings"), dict)
                       and m["host_bindings"].get("item_rules") == 2
@@ -367,6 +373,9 @@ def register_bindings(m):
             else:
                 check(rev == 1, "道具规则版本与声明不符")
                 native["item_rules"] = 1
+        if "item_mode_options" in m.get("requires_capabilities", {}):
+            check(native.get("item_rules") == 2 and "mode_options" in m["item_rules"],
+                  "模式选项只允许由道具接管插件声明")
         for spec in m.get("providers", {}).values():
             native["provider." + spec["feature"]] = 1
         for event in m["events"]:
@@ -679,6 +688,7 @@ class Extensions:
         p=self.p
         return (p._stats_ready(group) and (before_record or not p._state.get("refresh_stage"))
                 and not p._expect and uid not in p._receipts and uid not in p._reeling
+                and uid not in getattr(p, "_potion_batches", {})
                 and uid not in p._bite_sending and not p._pending_charm()
                 and not p._state.get("giant_wave_cleanse_inflight")
                 and time.time()-float(p._state.get("last_send_ts") or 0)>=p.min_interval)

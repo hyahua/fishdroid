@@ -36,7 +36,29 @@ from .auto_shop import ShopMixin
 from .plugin_api5 import Pipeline
 from .fast_events import Hubs
 
-VERSION = "7.1.13"
+VERSION = "7.1.14"
+
+# 旧安装器保留平台 schema，热更在内存中补上相同的账号字段。
+BATCH_SCHEMA = {
+    "stamina_batch_enable": {
+        "description": "批量补充体力",
+        "type": "bool",
+        "default": False,
+        "hint": "体力不足时，小药优先，逐瓶等待确认。只用允许自动使用的体力药。",
+        "account_label": "批量补充体力",
+        "account_widget": "bool",
+        "account_order": 43
+    },
+    "stamina_batch_target": {
+        "description": "补充到（1～999，含当前体力）",
+        "type": "int",
+        "default": 100,
+        "hint": "尽量接近目标，无法刚好补到时停在目标以内。超过实际体力上限仍需溢出许可。",
+        "account_label": "补充到（1～999，含当前体力）",
+        "account_widget": "int",
+        "account_order": 44
+    }
+}
 
 
 _qr_middleware = _qr_console = None
@@ -279,6 +301,8 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
             def wave_schema():
                 schema = original_schema()
                 schema.pop(retired, None)
+                for key, spec in BATCH_SCHEMA.items():
+                    schema.setdefault(key, spec.copy())
                 if "invert_min_cast_stamina" in schema:
                     schema["invert_min_cast_stamina"]["hint"] = (
                         "仅在每轮开始时检查。0 表示够一竿即可。开始后连续抛到体力不足，免消耗生效时可直接起抛。"
@@ -289,6 +313,15 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
                 return schema
             wave_schema._wave_labels = True
             config_api._schema = wave_schema
+        for key, spec in BATCH_SCHEMA.items():
+            if key not in config_api.ACCOUNT_KEYS:
+                config_api.ACCOUNT_FIELD_META.append(dict(key=key, label=spec["account_label"],
+                                                          type=spec["type"], modes=[]))
+                config_api.ACCOUNT_KEYS += (key,)
+                config_api.ACCOUNT_TYPES[key] = spec["type"]
+                for group, _, fields in config_api.GROUPS:
+                    if group == "account_template" and key not in fields:
+                        fields.append(key)
 
         last_exc: Exception | None = None
         for attempt in range(20):
@@ -309,6 +342,8 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
                     data = json.loads(response.body)
                     for row in data.get("accounts", []):
                         row.pop(retired, None)
+                        for key, spec in BATCH_SCHEMA.items():
+                            row[key] = self._acc_get_for(row["uin"], key, spec["default"])
                         row.get("overrides", {}).pop(retired, None)
                     response.text = json.dumps(data, ensure_ascii=False)
                 return response

@@ -170,6 +170,8 @@ async def handle_config(request: web.Request) -> web.Response:
                     "auto_cleanse_giant_wave": plugin.auto_cleanse_giant_wave,
                     "forward_rare_catch_images": plugin.forward_rare_catch_images,
                     "offering_custom_word": str(plugin._acc_get("offering_custom_word", "") or ""),
+                    "stamina_batch_enable": plugin.stamina_batch_enable,
+                    "stamina_batch_target": plugin.stamina_batch_target,
                     "stamina_overflow_enable": plugin.stamina_overflow_enable,
                     "stamina_overflow_max": plugin.stamina_overflow_max,
                     "reel_use_library": bool(plugin._acc_get("reel_use_library", False)),

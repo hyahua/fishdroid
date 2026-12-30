@@ -182,6 +182,20 @@ def inherit(old,new):
     if any(not set(new.get(k,()))<=set(old.get(k,())) for k in ("permissions","commands","events","requires")):
         return False
     # A package digest identifies one release. The project verification key identifies the signer.
+    # A validated v2 choice list adds no operations. Predicate changes to existing
+    # options still need approval, as do new permissions or an expanded context.
+    if (old.get("bindings", {}).get("item_rules") == new.get("bindings", {}).get("item_rules") == 2
+            and "mode_options" in new.get("item_rules", {})):
+        from .managed_items import compile_options, DEFAULT_OPTIONS
+        previous = compile_options(old["item_rules"].get("mode_options", DEFAULT_OPTIONS))
+        updated = compile_options(new["item_rules"]["mode_options"])
+        if any(updated.get(k) != v for k, v in previous.items()):
+            return False
+        def stripped(m):
+            return dict(m, item_rules={k:v for k,v in m["item_rules"].items() if k != "mode_options"},
+                        requires_capabilities={k:v for k,v in m["requires_capabilities"].items()
+                                               if k != "item_mode_options"})
+        old, new = stripped(old), stripped(new)
     if any(new.get("requires_capabilities",{}).get(k,0)>old.get("requires_capabilities",{}).get(k,0)
            for k in new.get("requires_capabilities",{})):
         return False
@@ -277,7 +291,7 @@ class Runtime:
                 or h.scan_window or getattr(h.p.cloud_updater,"draining",False) or self.doc["pending"]
                 or self.doc["jobs"] or any(self.locked(u) for u in h.p._all_uins())):
             return False
-        return not h.p._receipts and not h.p._reeling and not h.p._bite_sending and not h.runners and not h.jobs and all(
+        return not getattr(h.p, "_potion_batches", {}) and not h.p._receipts and not h.p._reeling and not h.p._bite_sending and not h.runners and not h.jobs and all(
             s.get("phase") in ("idle","cooldown") and not s.get("refresh_stage")
             and not s.get("pond_upgrade_pending") for s in h.p._accounts.values())
 

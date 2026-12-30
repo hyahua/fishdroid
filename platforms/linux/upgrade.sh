@@ -17,10 +17,10 @@ for path in app web linux.py config data plugins logs anchor-homes plugin-data; 
 done
 tmp=$(mktemp -d /opt/.fishauto-migrate.XXXXXXXX)
 chmod 755 "$tmp"
-python3 -m zipfile -e fishauto-linux-7.1.13.zip "$tmp"
+python3 -m zipfile -e fishauto-linux-7.1.14.zip "$tmp"
 ln -s /opt/fishauto/qq "$tmp/qq"
 ln -s /opt/fishauto/anchor-runtime/node "$tmp/anchor-runtime/node"
-(cd "$tmp" && runuser -u fishauto -- /opt/fishauto/venv/bin/python -B -c 'import linux, app.main, app.linux_ops;assert app.main.VERSION=="7.1.13"')
+(cd "$tmp" && runuser -u fishauto -- /opt/fishauto/venv/bin/python -B -c 'import linux, app.main, app.linux_ops;assert app.main.VERSION=="7.1.14"')
 backup=$(mktemp -d /opt/fishauto-backup.XXXXXXXX)
 echo "原程序备份 $backup"
 restore(){
@@ -54,14 +54,14 @@ try:
  c=http.client.HTTPConnection('127.0.0.1',6191,timeout=2)
  c.request('GET','/api/status?light=1',headers={'X-Token':token})
  r=c.getresponse()
- if r.status==200 and json.loads(r.read())['version']=='7.1.13':raise SystemExit(0)
+ if r.status==200 and json.loads(r.read())['version']=='7.1.14':raise SystemExit(0)
 except (ValueError,OSError,KeyError,http.client.HTTPException):pass
 raise SystemExit(1)
 PY
  then
   trap - ERR
   if [[ "$tmp" == /opt/.fishauto-migrate.???????? ]]; then rm -rf -- "$tmp"; fi
-  echo 'Linux 7.1.13 控制台已就绪，请检查账号登录状态。'
+  echo 'Linux 7.1.14 控制台已就绪，请检查账号登录状态。'
   exit 0
  fi
  sleep 1

@@ -160,18 +160,33 @@ var better = false;
     }
     var groups = {weave:["weave_first","weave_drain"], starhole:["starhole_invert","starhole_rotate"]};
     var order = ["invert","rotate","weave","starhole","custom"];
+    const legacyModes=modes, legacyGroups=groups, legacyOrder=order;
+    function loadModes(options) {
+      modes=legacyModes; groups=legacyGroups; order=legacyOrder;
+      if(!Array.isArray(options))return;
+      modes=Object.create(null); groups=Object.create(null); order=[];
+      options.forEach(function(row){
+        modes[row.id]=row.label;
+        order.push(row.id);
+        if(row.children)groups[row.id]=row.children.map(function(child){
+          modes[child.id]=child.label;
+          return child.id;
+        });
+      });
+    }
     function selection(only) {
       return Array.isArray(only) ? only : only ? [only] : [];
     }
     function modeText(only) {
-      return selection(only).map(function(k){return modes[k];}).join("、") || "不限";
+      return selection(only).map(function(k){return Object.hasOwn(modes,k)?modes[k]:"⚠ 已失效 "+k+"（禁用）";}).join("、") || "不限";
     }
     function chooseModes(row, button) {
       var dlg = document.createElement("dialog");
       dlg.className = "bi-picker";
       dlg.setAttribute("aria-label", row.name+" 模式限制");
       dlg.innerHTML = '<strong>'+esc(row.name)+' · 模式限制</strong><p>可多选，满足任一项即可。清空后不限模式。</p>';
-      var boxes = {}, sections = {}, initial = selection(row.better.only);
+      var boxes=Object.create(null), sections=Object.create(null), initial=selection(row.better.only);
+      var missing=initial.filter(function(k){return !Object.hasOwn(modes,k);});
       function add(parent,key,label) {
         var el=document.createElement("label"), box=document.createElement("input");
         box.type="checkbox";
@@ -184,7 +199,7 @@ var better = false;
       function summary(key) {
         var count=groups[key].filter(function(k){return boxes[k].checked;}).length;
         boxes[key].checked=count>0;
-        boxes[key].indeterminate=count===1;
+        boxes[key].indeterminate=count>0 && count<groups[key].length;
         sections[key].hidden=count===0;
       }
       order.forEach(function(key){
@@ -195,7 +210,7 @@ var better = false;
         sections[key]=sub;
         dlg.appendChild(sub);
         groups[key].forEach(function(k){
-          add(sub,k,key==="weave" ? (k==="weave_first"?"第一竿":"倒转阶段") : modes[k]);
+          add(sub,k,modes[k]);
           if(boxes[key].checked)boxes[k].checked=true;
           boxes[k].onchange=function(){summary(key);};
         });
@@ -205,6 +220,7 @@ var better = false;
         };
         summary(key);
       });
+      missing.forEach(function(k){add(dlg,k,"⚠ 已失效 "+k+"，取消勾选后可保存");});
       var foot=document.createElement("div");
       foot.className="bi-actions";
       dlg.appendChild(foot);
@@ -227,6 +243,9 @@ var better = false;
       });
       action("取消",dismiss);
       action("确定",function(){
+        if(missing.some(function(k){return boxes[k].checked;})){
+          toast("请先取消失效选项，或取消编辑保留原设置");return;
+        }
         var picked=[];
         order.forEach(function(key){
           if(boxes[key].checked && !boxes[key].indeterminate)picked.push(key);
@@ -361,7 +380,7 @@ var better = false;
       if (better) {
         var hint = document.createElement("div");
         hint.className = "bi-help";
-        hint.textContent = "库存高于保留数才用，限制不影响丢弃。体力药按原版时机使用，回满或超出上限需允许溢出。追加双生需授权群 B。";
+        hint.textContent = "库存高于保留数才用，限制不影响丢弃。批量补药可在账号设置中开启，超过体力上限需允许溢出。追加双生需授权群 B。";
         mask.querySelector(".il-rows").before(hint);
       }
       render();
@@ -373,6 +392,7 @@ var better = false;
         var data = await res.json();
         if (!data || !data.ok) throw new Error((data && data.error) || "加载失败");
         better = data.better_active === true;
+        loadModes(data.mode_options);
         mask.classList.toggle("better-items",better);
         rows = data.items || [];
         masterUse = data.master_use !== false;

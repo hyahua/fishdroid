@@ -107,7 +107,7 @@ class Items(unittest.IsolatedAsyncioTestCase):
         for need in ({"future":1}, {"item_rules":2}, {"item_context":True}):
             with self.assertRaises(ValueError):
                 self.h.inspect(self.raw(requires_capabilities=need))
-        self.assertEqual(self.h.view()["capabilities"]["item_context"], 1)
+        self.assertEqual(self.h.view()["capabilities"]["item_context"], 2)
         self.p._state["usage_524"] = {"2":{"count":3,"secret":"ignored"}}
         await self.install(self.raw(events=["before_item_use"], requires_capabilities={"item_context":1}))
         with patch.object(self.h,"rpc",new_callable=AsyncMock) as rpc:

@@ -26,13 +26,17 @@ CD_USES = {"32": 20, "90": 35, "85": -15}
 CD_CHARMS = {"沙漏": 8, "重铅": -8, "水囊": -8}
 
 
-class ItemsMixin:
+from .potion_batch import PotionBatchMixin
+
+
+class ItemsMixin(PotionBatchMixin):
     """Main 的道具部分；依赖配置/状态/发送。"""
 
     def _init_items(self) -> None:
         self._item_locks: dict[str, asyncio.Lock] = {}  # 按账号串行化道具使用
         self._use_failed: dict[str, bool] = {}  # 按账号记录「使用道具是否失败」
         self._item_policy = get_item_policy(self)
+        self._active_batches = {}
 
     def _item_mode(self, item_id) -> str:
         return self._item_policy.mode(self._current_uin(), item_id)
@@ -51,6 +55,7 @@ class ItemsMixin:
         return (
             item_catalog.is_bait(item.get("id"))
             and self._item_mode(item.get("id")) == "bait"
+            and not self._missing_item_mode(item.get("id"))
             and (self._item_extension() is None or self._item_allowed(item.get("id")))
         )
 
@@ -1243,6 +1248,10 @@ class ItemsMixin:
             if value > cap:
                 s["stamina_overflow_used"] = True
             self._mark_stamina(value, cap, source="item")
+            if self._potion_batches.get(self._current_uin()) and before[4] and value < cap:
+                # Doses do not restart the game's natural regeneration clock.
+                ticks = max(0, (s["stamina_ts"] - before[4]) // self.stamina_regen)
+                s["stamina_ts"] = before[4] + ticks * self.stamina_regen
             self._log_event(f"[道具] 体力 {stamina} -> {value}（+{gain}）")
         else:
             value = s.get("stamina")
@@ -1279,6 +1288,13 @@ class ItemsMixin:
         cost = int(cost)
         if stamina >= cost:
             return None
+
+        if self.stamina_batch_enable:
+            rows = {str(row["id"]):row for row in items if "id" in row}
+            choices = self._batch_choices(rows, stamina, stamina_max)
+            from .potion_batch import first_potion
+            key = first_potion(choices, stamina, stamina_max, self.stamina_batch_target)
+            return (rows[key], choices[key][0]) if key else None
 
         allow_overflow = (
             self.stamina_overflow_enable
@@ -1413,6 +1429,23 @@ class ItemsMixin:
                 self._log_event("[体力药] 从未获取到背包快照，本轮放弃（等回执）")
                 return False
             self._log_event("[体力药] 背包查询发送失败，用过期快照继续决策")
+
+        if self.stamina_batch_enable:
+            if self._active_free_cast_id() or self._bag_is_stale():
+                return False
+            rows = {str(row["id"]):row for row in items if "id" in row}
+            choices = self._batch_choices(rows, int(stamina), stamina_max)
+            identity = self._batch_identity()
+            used, _ = await self._run_batch({k:rows[k] for k in choices}, identity,
+                                            self._item_extension(), direct=True)
+            if (used and self._batch_identity() == identity._replace(context=identity.context[:3] + (0.0,))
+                    and self._state.get("phase") != PHASE_WAIT_BITE
+                    and (self._estimated_stamina() or 0) >= self._cast_cost()):
+                self._state.update(cast_pending=True, phase=PHASE_COOLDOWN,
+                                   next_cast_at=time.time() + self.cast_interval)
+                self._save_state()
+                return True
+            return False
 
         host=getattr(self,"plugins",None)
         uid=self._current_uin()
@@ -1596,7 +1629,9 @@ class ItemsMixin:
                 if self._cooldown_skip_needed():
                     return True
             elif info.get("kind") == "restore" and "stamina" in (info.get("targets") or []):
-                return True
+                if not self.stamina_batch_enable or self._dose(item, self._estimated_stamina(),
+                                                               self._effective_stamina_max()):
+                    return True
         return False
 
     async def _maybe_decide_items(self) -> bool:
@@ -1792,6 +1827,11 @@ class ItemsMixin:
             list(items.values()), stamina, stamina_max, cost
         )
 
+        batch = self.stamina_batch_enable and best_stamina is not None
+        if batch:
+            batch_identity = self._batch_identity()
+            batch_choices = self._batch_choices({str(i):row for i,row in items.items()}, int(stamina), stamina_max)
+
         # 通用语义解析：不依赖固定说法，按 kind/targets/values/duration 决策
         for item in sorted(items.values(), key=lambda x: x["id"]):
             item_id = item["id"]
@@ -1890,9 +1930,14 @@ class ItemsMixin:
             if kind == "restore" and "stamina" in targets:
                 if stamina is None or not stamina_max:
                     continue
-                if best_stamina is None or item_id != best_stamina[0]["id"]:
+                if batch:
+                    if str(item_id) not in batch_choices:
+                        continue
+                    gain = batch_choices[str(item_id)][0]
+                elif best_stamina is not None and item_id == best_stamina[0]["id"]:
+                    gain = int(best_stamina[1])
+                else:
                     continue
-                gain = int(best_stamina[1])
                 plans.append((item_id, f"体力 {stamina} 不足 {cost}，{name} 补 {gain}"))
                 continue
 
@@ -1965,7 +2010,19 @@ class ItemsMixin:
                                 key=lambda row: (restores[row[0]][1], int(row[0])))
                 for n, row in zip(slots, ranked):
                     plans[n] = row
+        batch_rows = {str(i):items[i] for i,_ in plans if batch and str(i) in batch_choices}
+        batch_done = False
         for item_id, reason in plans:
+            if str(item_id) in batch_rows:
+                if batch_done:
+                    continue
+                batch_done = True
+                used_stamina, proceed = await self._run_batch(batch_rows, batch_identity, owner)
+                if used_stamina:
+                    rec["stamina"] = self._state.get("stamina")
+                if not proceed:
+                    break
+                continue
             if item_id in restores:
                 if not await self._use_restore_stack(owner, items[item_id], *restores[item_id]):
                     break

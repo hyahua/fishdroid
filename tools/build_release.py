@@ -167,6 +167,7 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         "app/fast_events.py",
         "app/item_extensions.py",
         "app/managed_items.py",
+        "app/potion_batch.py",
         "web/assets/managed-items.js",
         "app/reel_words.py",
         "app/send_text.py",
@@ -254,6 +255,22 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
     bootstrap = (f"import sys as _sys\nfrom . import {parser_name} as parser\n"
                  '_sys.modules[__package__ + ".parser"] = parser\n'
                  '_sys.modules[__package__].parser = parser\n\n').encode()
+    # Existing installations can copy previous rule modules and UI back over
+    # the archive. Bind the signed rules before plugin inspection and planning.
+    suffix = version.replace(".", "_")
+    for stem in ("managed_items", "potion_batch"):
+        module = stem + "_" + suffix
+        filename = f"app/{module}.py"
+        pc[filename] = pc[f"app/{stem}.py"]
+        shared.add(filename)
+        bootstrap += (f"from . import {module} as {stem}\n"
+                      f'_sys.modules[__package__ + ".{stem}"] = {stem}\n'
+                      f'_sys.modules[__package__].{stem} = {stem}\n').encode()
+    script = f"web/assets/managed-items-{version}.js"
+    pc[script] = pc["web/assets/managed-items.js"]
+    shared.add(script)
+    binding = f"app/item_extensions_{suffix}.py"
+    pc[binding] = pc[binding].replace(b"web/assets/managed-items.js", script.encode())
     assert marker in pc["app/main.py"]
     pc["app/main.py"] = pc["app/main.py"].replace(marker, bootstrap + marker, 1)
     android = {"fish-new/" + n: pc[n] for n in sorted(shared)}

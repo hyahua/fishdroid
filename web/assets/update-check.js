@@ -275,7 +275,7 @@
     ["自动渎神","blasphemy_enable blasphemy_threshold blasphemy_discount karma_cap"],
     ["出红处理 · 巨浪 ≥ 4 层","auto_cleanse_giant_wave forward_rare_catch_images"],
     ["献祭与鱼塘","offering_stats_enabled offering_skip_shade offering_custom_word spirit_cap pond_upgrade_enable pond_upgrade_amount"],
-    ["道具与鱼饵","item_use_enabled item_discard_enabled bait_dual_enabled stamina_overflow_enable stamina_overflow_max"],
+    ["道具与鱼饵","item_use_enabled item_discard_enabled bait_dual_enabled stamina_batch_enable stamina_batch_target stamina_overflow_enable stamina_overflow_max"],
     ["高级设置","refresh_every_casts"]
   ];
   function groupFields(root,groups,account=false){
@@ -314,6 +314,20 @@
     }
     bindPair("reel_use_library","reel_use_random","收竿方式",["默认收竿","自定义词库","随机钓鱼词","词库与随机各 50%"],
       (a,b)=>Number(a.checked)+2*Number(b.checked),(a,b,n)=>{a.checked=!!(n&1);b.checked=!!(n&2);});
+    const batch=get("stamina_batch_enable"), target=get("stamina_batch_target");
+    if(batch && target){
+      target.min=1;target.max=999;target.step=1;
+      const showTarget=()=>{fields.get("stamina_batch_target").hidden=!batch.checked;};
+      batch.addEventListener("change",showTarget);
+      if(account)inherit("stamina_batch_enable")?.addEventListener("change",()=>queueMicrotask(showTarget));
+      target.addEventListener("change",()=>{
+        if(!Number.isInteger(Number(target.value))||Number(target.value)<1||Number(target.value)>999){
+          target.value=target.defaultValue||"100";
+          target.dispatchEvent(new Event("input",{bubbles:true}));
+        }
+      });
+      showTarget();
+    }
     bindPair("stamina_overflow_enable","stamina_overflow_max","体力药最大溢出点数（0 禁止）",null,
       (a,b)=>a.checked?b.value:0,(a,b,n)=>{a.checked=n>0;b.value=n;});
     for(const [toggle,dependent] of [["qq_media_cleanup_delete_nt_data","qq_media_cleanup_keep_hours qq_media_cleanup_pic qq_media_cleanup_emoji qq_media_cleanup_video qq_media_cleanup_ptt qq_media_cleanup_log"]]){

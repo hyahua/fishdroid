@@ -12,11 +12,83 @@ LIMITS = dict(reserve=99999, wave=20, energy=99999, daily=99999, cooldown=86400,
 OPTIONS = (set(MODES) - {""}) | {"weave_first", "weave_drain", "starhole_invert", "starhole_rotate"}
 
 
-def valid_modes(value):
+DEFAULT_OPTIONS = [
+    {"id":"invert", "label":"倒转"}, {"id":"rotate", "label":"轮转"},
+    {"id":"weave", "label":"编织", "children":[
+        {"id":"weave_first", "label":"编织·第一竿"}, {"id":"weave_drain", "label":"编织·倒转阶段"}]},
+    {"id":"starhole", "label":"星孔", "children":[
+        {"id":"starhole_invert", "label":"星孔倒转"}, {"id":"starhole_rotate", "label":"星孔轮转"}]},
+    {"id":"custom", "label":"自定义"},
+]
+
+
+def compile_options(options):
+    """Only primitive mode/stage predicates. No expressions or recursive references."""
+    invalid = ValueError("道具模式声明无效，请检查 ID、名称、分组与匹配条件")
+    if not isinstance(options, list) or not 1 <= len(options) <= 32:
+        raise invalid
+    matches = {}
+
+    def visit(row, nested=False):
+        if not isinstance(row, dict) or row.keys() - {"id", "label", "children", "any_of"}:
+            raise invalid
+        key, label = row.get("id"), row.get("label")
+        if (not isinstance(key, str) or not re.fullmatch("[a-z][a-z0-9_]{0,39}", key)
+                or key in matches or key in ("constructor", "prototype") or len(matches) >= 64
+                or not isinstance(label, str) or not label.strip() or len(label) > 32
+                or not label.isprintable() or label.strip() == "不限"):
+            raise invalid
+        matches[key] = None
+        if "children" in row:
+            children = row["children"]
+            if nested or "any_of" in row or not isinstance(children, list) or not 1 <= len(children) <= 16:
+                raise invalid
+            values = frozenset().union(*(visit(child, True) for child in children))
+            if key in OPTIONS and (key not in ("weave","starhole") or
+                    values != {v for v in OPTIONS if v.startswith(key + "_")}):
+                raise invalid
+        else:
+            atoms = row.get("any_of", [key])
+            if (not isinstance(atoms, list) or not 1 <= len(atoms) <= len(OPTIONS)
+                    or not all(isinstance(a, str) and a in OPTIONS for a in atoms)
+                    or len(set(atoms)) != len(atoms) or key in OPTIONS and atoms != [key]):
+                raise invalid
+            values = frozenset(atoms)
+        if key in ("weave", "starhole"):
+            values = frozenset([key])  # Preserve whole-mode matching in a rest phase.
+        matches[key] = values
+        return values
+
+    for entry in options:
+        visit(entry)
+    return matches
+
+
+DEFAULT_MATCHES = compile_options(DEFAULT_OPTIONS)
+
+
+def catalog(host, uid):
+    if uid == "*":
+        all_opts = [catalog(host, u) for u in host.item_sources
+                    if host.managed_source(u) is sys.modules[__name__]]
+        if all_opts and any(o != all_opts[0] for o in all_opts):
+            # Only identical rows across all owners can be set as a shared default.
+            return [r for r in all_opts[0] if all(r in opts for opts in all_opts[1:])]
+        return all_opts[0] if all_opts else DEFAULT_OPTIONS
+    name = host.item_sources.get(uid, ("",))[0]
+    return getattr(host, "entries", {}).get(name, {}).get("item_rules", {}).get("mode_options", DEFAULT_OPTIONS)
+
+
+def predicates(host, uid):
+    options = catalog(host, uid)
+    return DEFAULT_MATCHES if options is DEFAULT_OPTIONS else compile_options(options) if options else {}
+
+
+def valid_modes(value, matches=DEFAULT_MATCHES):
     if isinstance(value, str):
-        return value in MODES
-    return (isinstance(value, list) and len(value) <= len(OPTIONS)
-            and all(isinstance(k, str) and k in OPTIONS for k in value)
+        return not value or value in matches
+    return (isinstance(value, list) and len(value) <= len(matches)
+            and all(isinstance(k, str) and k in matches for k in value)
             and len(set(value)) == len(value))
 
 
@@ -30,16 +102,15 @@ def current_stage(p, mode):
     return None
 
 
-def mode_matches(only, mode, stage):
-    if not valid_modes(only):
+def mode_matches(only, mode, stage, matches=DEFAULT_MATCHES):
+    if not valid_modes(only, matches):
         return False
-    if isinstance(only, str):
-        return not only or only == mode
-    return not only or mode in only or stage in only
+    keys = [only] if isinstance(only, str) else only
+    return not only or any(mode in matches[k] or stage in matches[k] for k in keys)
 
 
-def passes(rule, mode, held, stage=None):
-    if not mode_matches(rule.get("only", ""), mode, stage):
+def passes(rule, mode, held, stage=None, matches=DEFAULT_MATCHES):
+    if not mode_matches(rule.get("only", ""), mode, stage, matches):
         return False
     return not rule.get("reserve") or (type(held) is int and held > rule["reserve"])
 
@@ -57,7 +128,7 @@ def can_cast(p, uid):
     return host.permitted(owner, uid, str(p.group_b))
 
 
-def validate(items):
+def validate(items, matches=DEFAULT_MATCHES):
     from . import item_catalog
     for key, change in items.items():
         if not isinstance(change, dict) or "better" not in change:
@@ -66,7 +137,7 @@ def validate(items):
         row = item_catalog.get(key)
         if (not row or row[1] == "charm" or not isinstance(r, dict)
                 or r.keys() != set(LIMITS) | {"only", "overflow"}
-                or not valid_modes(r["only"])
+                or not valid_modes(r["only"], matches)
                 or type(r["overflow"]) is not bool or (r["overflow"] and row[2] != "restore_stamina")
                 or any(type(r[k]) is not int or not 0 <= r[k] <= lim for k, lim in LIMITS.items())):
             raise ValueError("请检查道具的模式、数量或溢出设置")
@@ -94,19 +165,25 @@ def panel(p, uid):
         from . import item_catalog
         mode = p.fishing_mode()
         stage = current_stage(p, mode)
+        options = catalog(p.plugins, uid)
+        matches = predicates(p.plugins, uid)
+        labels = {node["id"]: node["label"] for root in options for node in [root, *root.get("children", [])]}
+        extended = options is not DEFAULT_OPTIONS
         rules = {}
         for iid in UI_ITEM_IDS:
             row = dict(rule(store, uid, iid))
             only = row["only"]
-            if isinstance(only, list):
-                # Older panels index their label dictionary by a string.
-                row["only"] = ""
-                if only:
-                    row["mode_options"] = only
-                    row["mode_blocked"] = not mode_matches(only, mode, stage)
+            if only or not valid_modes(only, matches):
+                keys = only if isinstance(only, list) else [only]
+                row["mode_blocked"] = not mode_matches(only, mode, stage, matches)
+                if extended or isinstance(only, list) or only not in MODES:
+                    row["only"] = ""
+                    row["mode_options"] = [k for k in keys if isinstance(k, str) and k in labels]
+                if not valid_modes(only, matches):
+                    row["mode_invalid"] = True
             rules[str(iid)] = row
         return dict(fishing=mode, stage=stage, names={str(i):item_catalog.get(i)[0] for i in UI_ITEM_IDS},
-                    better_rules=rules)
+                    better_rules=rules, mode_labels=labels, batch=p._batch_info())
     finally:
         p._UIN.reset(token)
 
@@ -116,7 +193,7 @@ def allowed(p, iid, usage, now):
     r = rule(get_item_policy(p), p._current_uin(), iid)
     item = p._find_item(str(iid)) or {}
     mode = p.fishing_mode()
-    if not passes(r, mode, item.get("held"), current_stage(p, mode)):
+    if not passes(r, mode, item.get("held"), current_stage(p, mode), predicates(p.plugins, p._current_uin())):
         return False
     s = p._state
     if any(r[k] for k in LIMITS):
@@ -148,7 +225,7 @@ CAST_TRACK = ("karma", "karma_changed_ts", "item_uses", "free_cast", "free_cast_
               "casts", "casts_since_refresh")
 
 
-def validate_rows(items):
+def validate_rows(items, matches=DEFAULT_MATCHES):
     plain = {}
     for key, entry in items.items():
         r = entry.get("better") if isinstance(entry, dict) else None
@@ -158,7 +235,7 @@ def validate_rows(items):
                     raise ValueError("请检查归元或忘机的追加设置")
             entry = dict(entry, better={k:v for k,v in r.items() if k not in ("twin","wangji")})
         plain[key] = entry
-    validate(plain)
+    validate(plain, matches)
 
 
 def twin_on(p):

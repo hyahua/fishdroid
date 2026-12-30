@@ -308,15 +308,21 @@ class RuntimeMixin:
         rule = self._policy()["items"].get(str(iid))
         usage = s.get("usage_524", {}).get(str(iid), {})
         now = time.time()
-        if now < usage.get("blocked_until", 0):
+        if now < usage.get("blocked_until", 0) or self._missing_item_mode(iid):
             return False
         stock = self._potion_stock(iid)
+        if item_catalog.action(iid) == "restore_stamina":
+            run = self._potion_batches.get(self._current_uin())
+            if run and (run["task"] is not asyncio.current_task() or
+                        run["pending"] and str(iid) != run["pending"]):
+                return False
+            if (stock is not None or self.stamina_batch_enable or run) and (
+                    s.get("potion_sent_cast") == (s.get("last_cast_ts") or 0)
+                    and not (run and run["count"] and self._batch_live(run))):
+                return False
         if stock is not None:
             held, reserve = stock
             if held <= reserve:
-                return False
-            # 直接补药与背包决策共用同一竿的发送记录，换一种药也不能重复补。
-            if s.get("potion_sent_cast") == (s.get("last_cast_ts") or 0):
                 return False
         decision = self._extension_allowed(iid, usage, now)
         if stock is not None and decision is None:
@@ -468,6 +474,8 @@ class RuntimeMixin:
             if (reason in ("cast.auto.cast","pond") and host and hasattr(host,"hold_cast")
                     and (str(group_id) != str(self.group_b) or host.hold_cast(uid))):
                 return False
+            if priority == 3 and uid in self._potion_batches:
+                return False
             if (uid != self._current_uin() or time.monotonic() > expiry or not self.enabled
                     or self.dry_run or (priority >= 2 and uid in self._receipts and reason != "item.retry25")
                     or (reason == "plugin.reply" and not self._profit_ready(group_id))
@@ -501,11 +509,16 @@ class RuntimeMixin:
                     or not parser.item_held_count(self._state.get("items"), 104)
                     or not self._item_allowed("104")):
                 return False
+            if reason == "item.bait" and any(self._missing_item_mode(k) for k in text.split()[1:]):
+                return False
             if reason == "item.bait" and self._item_extension() is not None:
                 if any(not self._item_allowed(key) for key in text.split()[1:]):
                     return False
             if reason == "item.use":
                 iid = text.split()[-1]
+                run = self._potion_batches.get(uid)
+                if run and not self._batch_send_ready(iid, run):
+                    return False
                 if self.group_a != group_id or not self._item_allowed(iid):
                     return False
                 stock = self._potion_stock(iid)
@@ -547,6 +560,8 @@ class RuntimeMixin:
             if key in self._receipt_ids:
                 return
             self._receipt_ids.append(key)
+        elif uid in self._potion_batches:
+            self._potion_batches[uid]["ambiguous_receipt"] = True
         self._receipt_delay(start)
         self._event("error" if failed else "run", "道具被拒绝" if failed else "道具已确认", item=int(iid))
         if not failed and item_catalog.action(iid) == "restore_stamina":
@@ -567,7 +582,7 @@ class RuntimeMixin:
             pending = self._receipts.get(uid)
             if self.dry_run or not pending:
                 return self.dry_run
-            if self._potion_stock(item_id) is not None:
+            if uid in self._potion_batches or self._potion_stock(item_id) is not None:
                 # 指令已发，回执迟到或超时时也不能在同一竿补发另一瓶。
                 self._state["potion_sent_cast"] = self._state.get("last_cast_ts") or 0
                 self._save_state()
@@ -869,7 +884,8 @@ class RuntimeMixin:
             if (retry > time.monotonic() and self._state.get("phase") != PHASE_WAIT_BITE
                     and not self._state.get("giant_wave_cleanse_inflight")):
                 return
-            if not self.enabled or self._managed_pause() or (uid in self._using and self._state.get("phase") != PHASE_WAIT_BITE):
+            if not self.enabled or self._managed_pause() or (
+                    (uid in self._using or uid in self._potion_batches) and self._state.get("phase") != PHASE_WAIT_BITE):
                 return
             if refresh_only:
                 updater = getattr(self, "cloud_updater", None)
