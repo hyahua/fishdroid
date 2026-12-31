@@ -455,6 +455,15 @@
     "account_widget": "bool",
     "account_order": 40
   },
+  "bag_auto_page": {
+    "description": "背包自动翻页",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后按需查询背包2、背包3。关闭后只查第一页，后续页的道具不会参与本次自动处理。",
+    "account_label": "背包自动翻页",
+    "account_widget": "bool",
+    "account_order": 45
+  },
   "stamina_batch_enable": {
     "description": "批量补充体力",
     "type": "bool",

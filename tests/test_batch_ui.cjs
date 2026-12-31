@@ -10,16 +10,20 @@ for(const width of [320,390,1280]){
     const {window:w}=new JSDOM("<body><form></form>",{runScripts:"outside-only"});
     w.innerWidth=width;
     const root=w.document.querySelector("form");
-    const keys=["stamina_batch_enable","stamina_batch_target"];
+    const keys=["stamina_batch_enable","stamina_batch_target","bag_auto_page"];
     root.innerHTML=keys.map((key,i)=>`<div class="fd-field" data-${account?"akey":"key"}="${key}">
       ${account?'<label class="fd-inherit"><input type="checkbox"></label>':""}
-      <input type="${i?"number":"checkbox"}" value="100" data-${account?"akey":"gkey"}="${key}">
+      <input type="${i===1?"number":"checkbox"}" value="100" data-${account?"akey":"gkey"}="${key}">
     </div>`).join("");
     w.eval("const one=(s,r)=>r.querySelector(s),all=(s,r)=>Array.from(r.querySelectorAll(s));"+
       section+editor+"groupFields(document.querySelector('form'),accountGroups,"+account+");");
     const box=[...root.querySelectorAll("details")].find(d=>d.querySelector("summary").textContent==="道具与鱼饵");
     assert(box);
     const toggle=box.querySelector('input[data-'+(account?"akey":"gkey")+'=stamina_batch_enable]');
+    const page=box.querySelector('input[data-'+(account?"akey":"gkey")+'=bag_auto_page]');
+    assert(page && !page.parentElement.hidden && page.type==="checkbox");
+    page.click();
+    assert(page.checked && !toggle.checked);
     const input=box.querySelector("input[type=number]");
     assert(input.parentElement.hidden);
     toggle.click();

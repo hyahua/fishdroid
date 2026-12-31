@@ -321,6 +321,10 @@ class ConfigMixin:
         return bool(self._acc_get("enabled", self._get("enabled", False)))
 
     @property
+    def bag_auto_page(self) -> bool:
+        return self._acc_get("bag_auto_page", True) is True
+
+    @property
     def item_use_enabled(self) -> bool:
         """账号级：是否允许自动使用道具（含鱼饵/体力药/免体力药/buff）。"""
         return bool(self._acc_get("item_use_enabled", True))

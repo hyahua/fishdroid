@@ -479,6 +479,7 @@ class RuntimeMixin:
                                   or self._shade_hold_active(uid, group_id=None if manual else group_id)):
                 return False
             if (uid != self._current_uin() or time.monotonic() > expiry or not self.enabled
+                    or (reason == "query.bag.page" and not self.bag_auto_page)
                     or self.dry_run or (priority >= 2 and uid in self._receipts and reason != "item.retry25")
                     or (reason == "plugin.reply" and not self._profit_ready(group_id))
                     or (reason == "item.retry25" and not self._retry25_ready(uid, group_id, text))

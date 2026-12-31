@@ -39,7 +39,16 @@ from .fast_events import Hubs
 VERSION = "7.1.17"
 
 # 旧安装器保留平台 schema，热更在内存中补上相同的账号字段。
-BATCH_SCHEMA = {
+ACCOUNT_SCHEMA_ADDITIONS = {
+    "bag_auto_page": {
+        "description": "背包自动翻页",
+        "type": "bool",
+        "default": True,
+        "hint": "开启后按需查询背包2、背包3。关闭后只查第一页，后续页的道具不会参与本次自动处理。",
+        "account_label": "背包自动翻页",
+        "account_widget": "bool",
+        "account_order": 45
+    },
     "stamina_batch_enable": {
         "description": "批量补充体力",
         "type": "bool",
@@ -301,7 +310,7 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
             def wave_schema():
                 schema = original_schema()
                 schema.pop(retired, None)
-                for key, spec in BATCH_SCHEMA.items():
+                for key, spec in ACCOUNT_SCHEMA_ADDITIONS.items():
                     schema.setdefault(key, spec.copy())
                 if "invert_min_cast_stamina" in schema:
                     schema["invert_min_cast_stamina"]["hint"] = (
@@ -313,7 +322,7 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
                 return schema
             wave_schema._wave_labels = True
             config_api._schema = wave_schema
-        for key, spec in BATCH_SCHEMA.items():
+        for key, spec in ACCOUNT_SCHEMA_ADDITIONS.items():
             if key not in config_api.ACCOUNT_KEYS:
                 config_api.ACCOUNT_FIELD_META.append(dict(key=key, label=spec["account_label"],
                                                           type=spec["type"], modes=[]))
@@ -342,7 +351,7 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
                     data = json.loads(response.body)
                     for row in data.get("accounts", []):
                         row.pop(retired, None)
-                        for key, spec in BATCH_SCHEMA.items():
+                        for key, spec in ACCOUNT_SCHEMA_ADDITIONS.items():
                             row[key] = self._acc_get_for(row["uin"], key, spec["default"])
                         row.get("overrides", {}).pop(retired, None)
                     response.text = json.dumps(data, ensure_ascii=False)

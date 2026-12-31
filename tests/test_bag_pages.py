@@ -102,6 +102,72 @@ class BagPages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(p._items), 30)
         self.assertFalse(p._state["bag_page"]["partial"])
 
+    async def test_first_page_only(self):
+        from app import managed_items
+        from app.auto_shop import bag_counts
+        p = self.p
+        self.assertTrue(p.bag_auto_page)
+        p.conf.update(bag_auto_page=False)
+        p._state["items"] = [dict(id=104, held=2)]
+        self.assertTrue(await p.send_bag_now(t.A))
+        await self.feed(1)
+        self.assertEqual([c.args[1] for c in p._send.await_args_list], ["背包"])
+        self.assertNotIn(t.A, p._bag_scans)
+        self.assertIsNone(p._expect)
+        self.assertEqual(len(p._items), 30)
+        self.assertIsNone(p._find_item("104"))
+        self.assertIsNone(p._find_item("3"))
+        info = p._state["bag_page"]
+        self.assertEqual((info["current"],info["total"],info["used"]), (1,3,79))
+        self.assertTrue(info["partial"])
+        self.assertFalse(managed_items.inventory(p._state)["complete"])
+        self.assertFalse(parser.whole_section(info,"消耗品",p._items))
+        self.assertEqual(bag_counts(page(1), [dict(id=3,cap=10)]), {})
+        p._decide.assert_awaited_once()
+        await self.feed(2)
+        self.assertEqual(len(p._items), 30)
+        p._decide.assert_not_awaited()
+
+    async def test_first_page_with_missing_header(self):
+        p=self.p
+        p.conf.update(bag_auto_page=False)
+        await p.cmd_bag()
+        boxes=page(1, numbered=False)
+        await self.feed_bag([b for b in boxes if b["y0"] >= 200])
+        info=p._state["bag_page"]
+        self.assertTrue(info["partial"])
+        self.assertIsNone(info["used"])
+        self.assertIsNone(info["total"])
+        self.assertEqual(len(p._items),30)
+        self.assertEqual(p._send.await_count,1)
+
+    async def test_disable_while_waiting_for_page_two(self):
+        p = self.p
+        await p.cmd_bag()
+        await self.feed(1)
+        p.conf.update(bag_auto_page=False)
+        await self.feed(2)
+        self.assertEqual([c.args[1] for c in p._send.await_args_list], ["背包","背包2"])
+        self.assertEqual(len(p._items), 60)
+        self.assertTrue(p._state["bag_page"]["partial"])
+        self.assertFalse(p._state["discard_bag_verified"])
+        self.assertNotIn(t.A,p._bag_scans)
+        self.assertIsNone(p._expect)
+        p._decide.assert_awaited_once()
+
+    async def test_queue_rechecks_switch(self):
+        p = self.p
+        await p.cmd_bag()
+        async def toggle(*args, **kwargs):
+            p.conf.update(bag_auto_page=False)
+            return await type(p)._send(p, *args, **kwargs)
+        p._send.side_effect=toggle
+        await self.feed(1)
+        self.hub.send_group_msg.assert_not_awaited()
+        self.assertNotIn(t.A,p._bag_scans)
+        self.assertEqual(len(p._items), 30)
+        self.assertIsNone(p._expect)
+
     async def test_three_pages_once(self):
         p = self.p
         await p.cmd_bag()
@@ -128,11 +194,23 @@ class BagPages(unittest.IsolatedAsyncioTestCase):
         p._decide.assert_not_awaited()
         self.assertEqual(len(p._items),79)
 
-    async def test_ring_without_page_label(self):
+    async def test_auto_page_with_section_ranges_only(self):
         p = self.p
         await p.cmd_bag()
         for i in range(1,4):
             await self.feed(i,numbered=False)
+        self.assertEqual(len(p._items),79)
+        self.assertEqual(p._send.await_count,3)
+
+    async def test_ring_without_page_label(self):
+        p = self.p
+        await p.cmd_bag()
+        for i in range(1,4):
+            boxes=page(i, numbered=False)
+            # 固定图像右边界，页码缺失时仍可通过标题中间的圆环判断总页数。
+            boxes.append(dict(x0=1100,x1=1150,y0=90,y1=106,text="双生"))
+            self.assertEqual(parser.bag_page("",boxes)["used"],79)
+            await self.feed_bag(boxes,t.event("",mid=100+i))
         self.assertEqual(len(p._items),79)
         self.assertEqual(p._send.await_count,3)
 

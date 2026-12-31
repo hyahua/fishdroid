@@ -312,30 +312,40 @@ class RecordsMixin:
         scan["rows"].extend(rows)
         scan["incomplete"] = (scan.get("incomplete", False) or bool(dropped)
                               or (number < total and len(rows) != size))
-        if number < total:
+        if number < total and self.bag_auto_page:
             if (state.get("phase") == PHASE_WAIT_BITE or self._shade_hold_active()
                     or getattr(getattr(self, "cloud_updater", None), "draining", False)):
                 return stop("暂停翻页")
             command = f"背包{number+1}"
             sent = time.time()
-            if not await self._send(self.group_a, command, with_at=True, reason="query.bag.page"):
+            if await self._send(self.group_a, command, with_at=True, reason="query.bag.page"):
+                scan.update(asked=sent, number=number+1, total=total)
+                state["bag_asked_ts"] = sent
+                self._expect = "bag"
+                self._save_state()
+                self._log_event(f"[背包] 已读第 {number}/{total} 页，继续查询{command}")
+                return None
+            if self.bag_auto_page:
                 return stop(command+" 发送失败")
-            scan.update(asked=sent, number=number+1, total=total)
-            state["bag_asked_ts"] = sent
-            self._expect = "bag"
-            self._save_state()
-            self._log_event(f"[背包] 已读第 {number}/{total} 页，继续查询{command}")
-            return None
+            # 翻页排队期间关闭开关时，仍然提交已经验证的页面。
 
         scans.pop(uid, None)
         rows = scan["rows"]
         ranges = scan["spans"]
-        count = scan.get("used") or sum(v[0] for v in ranges.values())
-        partial = (scan["incomplete"] or count != len(rows)
+        # 只读前几页时，已见分类的合计是下界，不能当作整个背包的种类数。
+        limited = number < total
+        count = scan.get("used")
+        if not limited and count is None:
+            count = sum(v[0] for v in ranges.values())
+        partial = (limited or scan["incomplete"] or count != len(rows)
                    or any(row.get("held") is None for row in rows)
                    or any(n != end or n != sum(r["section"] == k for r in rows)
                           for k,(n,_,end) in ranges.items()))
-        page.update(merged=True, current=number, total=total, ranges=ranges, partial=partial,
+        if limited:
+            page["paging_disabled"] = True
+            if scan.get("estimated"):
+                total = None
+        page.update(merged=number > 1, current=number, total=total, ranges=ranges, partial=partial,
                     used=count or None, capacity=scan.get("capacity"), recognized=len(rows),
                     started=scan["start"])
         return rows, page
@@ -497,7 +507,9 @@ class RecordsMixin:
             self._items = items
             self._state["items"] = items
             self._state["bag_page"] = page
-            if page.get("merged"):
+            if page.get("paging_disabled"):
+                self._log_event(f"[背包] 已关闭自动翻页，已读取 {page['current']} 页，只处理已识别的库存")
+            elif page.get("merged"):
                 self._log_event(f"[背包] 合并 {page['total']} 页，识别 {len(items)}/{page['used'] or '?'} 种"
                                 + ("，未完整核对，暂停丢弃" if page["partial"] else ""))
             elif page["partial"]:

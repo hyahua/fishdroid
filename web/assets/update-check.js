@@ -275,7 +275,7 @@
     ["自动渎神","blasphemy_enable blasphemy_threshold blasphemy_discount karma_cap"],
     ["出红处理 · 巨浪 ≥ 4 层","auto_cleanse_giant_wave forward_rare_catch_images"],
     ["献祭与鱼塘","offering_stats_enabled offering_skip_shade offering_custom_word spirit_cap pond_upgrade_enable pond_upgrade_amount"],
-    ["道具与鱼饵","item_use_enabled item_discard_enabled bait_dual_enabled stamina_batch_enable stamina_batch_target stamina_overflow_enable stamina_overflow_max"],
+    ["道具与鱼饵","bag_auto_page item_use_enabled item_discard_enabled bait_dual_enabled stamina_batch_enable stamina_batch_target stamina_overflow_enable stamina_overflow_max"],
     ["高级设置","refresh_every_casts"]
   ];
   function groupFields(root,groups,account=false){
