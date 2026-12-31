@@ -138,6 +138,7 @@ class RuntimeMixin:
         self._last_cleanup = 0
         self._offline = set()
         self._qq_online = {}
+        self._pause_timers = {}
         self._retrying_admins = set()
         self._recent_events = {}
         self._rare_cache = {}

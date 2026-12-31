@@ -2980,8 +2980,8 @@ class PluginMixin(v4.StrategyMixin):
         if self.plugins.subs:
             self.plugins.emit("after_reel", self._current_uin(), ok=bool(ok), dry_run=self.dry_run)
         if ok and self._state.get("pause_after_reel"):
-            from .flow8.controls import finish_pause
-            finish_pause(self, self._current_uin(), reeled=True)
+            from .flow8 import controls
+            controls.finish_pause(self, self._current_uin(), reeled=True)
         return ok
 
     async def cmd_use(self, item_id):

@@ -66,6 +66,28 @@ def integrate(files, base, patch, version):
 
 
 def integrate_storage(files, base, patch, version):
+    files['app/linux_media.py'] = (base / 'linux_media.py').read_bytes()
+    # Keep the existing POSIX retention scheduler, root selection and local data policy.
+    name = 'app/retention.py'
+    source = files[name].decode()
+    source = (source[:source.index('def qq_cache_usage(')]
+              + 'from .linux_media import qq_cache_usage, cleanup_qq_media\n\n'
+              + source[source.index('_STORAGE_CACHE:'):source.index('def _prune_qq_tree(')]
+              + source[source.index('def run_retention('):])
+    assert 'qq_media = cleanup_qq_media(' in source and 'def storage_usage(' in source
+    files[name] = source.encode()
+    patch('app/_conf_schema.json', '自动清理 QQ 内存/缓存', '自动清理 QQ 媒体缓存')
+    patch('app/_conf_schema.json', '直接删除整个 nt_data 文件夹', '清理全部媒体分类和日志')
+    patch('app/_conf_schema.json',
+          '开启后不再按分类/保留天数筛选，直接把 <QQ数据根>/<QQ号>/nt_qq/nt_data 里的文件全部删除；聊天库 nt_db 不动。',
+          '仅清理已核对账号的图片、表情、视频、语音和日志。保留近 10 分钟和检测到的在用文件，跳过数据库和登录数据。')
+    patch(f'web/assets/console-{version}.js',
+          '会直接清空每个账号的 nt_qq/nt_data（图片/表情/视频/语音/日志等缓存），',
+          '将按当前规则清理已核对账号的媒体缓存和日志，')
+    patch('web/assets/update-check.js', '清空全部账号的 nt_data，忽略保留时间和分类',
+          '清理已核对账号的媒体和日志，保留近 10 分钟和正在使用的文件')
+    patch('web/assets/update-check.js', '整目录清理会忽略分类和保留时间，清空所有账号的 nt_data 缓存。',
+          'Linux 会清理已核对账号的图片、表情、语音、视频和日志，保留近 10 分钟和正在使用的文件。')
     files['app/linux_storage.py'] = (base / 'linux_storage.py').read_bytes()
     name = 'app/storage_maintenance.py'
     source = files[name].decode()

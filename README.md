@@ -2,7 +2,7 @@
 
 Windows、Android 和 Linux 共用一套钓鱼核心，支持多账号调度、背包和钓鱼记录识别、道具管理、收益统计与插件扩展。
 
-**8.0.1** 恢复账号登录与重启操作，核对 QQ 在线状态，支持收竿后暂停，修复大药单瓶使用。[本次更新](docs/更新日志-8.0.1.md) · [历次更新](docs/releases/README.md) · [文档导航](docs/README.md)
+**8.0.2** 修复 Linux QQ 缓存清理，优化小内存服务器的 OCR 回收，快捷暂停等待精灵结算。[本次更新](docs/更新日志-8.0.2.md) · [历次更新](docs/releases/README.md) · [文档导航](docs/README.md)
 
 ## 安装与更新
 
@@ -10,7 +10,7 @@ Windows、Android 和 Linux 共用一套钓鱼核心，支持多账号调度、�
 | --- | --- | --- |
 | Windows · FishMeow | 使用带运行环境和账号接入组件的 Windows 完整版 | [Windows 热更](https://github.com/hyahua/fishdroid/releases/latest) |
 | Android · FishDroid | 使用原签名的 ARM64 APK，当前云更新要求启动器版本码至少为 46 | [Android 热更](https://github.com/hyahua/fishdroid/releases/latest) |
-| Linux · 测试版 | Ubuntu 22.04 x86_64，按 [Linux 安装与迁移指南](platforms/linux/README.md) 准备 7.1.2 启动器 | [Linux 8.0.1 热更](https://github.com/hyahua/fishdroid/releases/tag/linux-v8.0.1) |
+| Linux · 测试版 | Ubuntu 22.04 x86_64，按 [Linux 安装与迁移指南](platforms/linux/README.md) 准备 7.1.2 启动器 | [Linux 8.0.2 热更](https://github.com/hyahua/fishdroid/releases/tag/linux-v8.0.2) |
 
 在控制台点击「检测更新」，或访问本机控制台的 `/update`。打开或刷新控制台时，每台设备每小时最多自动检测一次。确认更新后，客户端会下载对应平台的包、校验签名并等待收竿后安装。访问公开更新无需 GitHub 凭据。
 

@@ -341,7 +341,7 @@ body.lake-ui{flex-direction:column}
   let lastOptions="";
   const update=(el,text)=>{if(el.textContent!==text)el.textContent=text;};
   view.replaceChildren(root);
-  const state=a=>a.qq_online===false?'QQ 已掉线':!a.hub_connected?'未连接':!a.enabled?'已暂停':a.pause_after_reel?'收竿后暂停':a.dry_run?'模拟运行':
+  const state=a=>a.qq_online===false?'QQ 已掉线':!a.hub_connected?'未连接':!a.enabled?'已暂停':a.pause_after_reel?(a.runtime?.task||'收竿后暂停'):a.dry_run?'模拟运行':
     a.shade_hold?.until>FD.S.status.now?'等幽影':a.phase==='wait_bite'?'等咬钩':a.phase==='cooldown'?'等待抛竿':a.phase==='stopped'?'已暂停':'已开启';
   const tone=a=>!a.hub_connected?'off':!a.enabled||a.phase==='stopped'?'pause':a.dry_run?'sim':a.phase==='wait_bite'?'bite':'on';
   const label=a=>String(a.display_name||a.nickname||a.uin);
@@ -388,7 +388,7 @@ body.lake-ui{flex-direction:column}
     const stopPhase=a.phase==='stopped';
     const message=!a.hub_connected?'请先登录，确认账号已连接。':missing?'打开「账号设置」，补全钓鱼群和机器人 QQ。':
       !a.enabled?'已暂停自动钓鱼，点击「开启钓鱼」继续。':a.dry_run?'模拟运行中，不发送真实指令。可在更多操作中关闭。':
-      stopPhase?'当前任务已停止，请查看最近动态或检查账号设置。':status==='等幽影'?'正在等待幽影结算，暂时不发指令。':waiting?'已抛竿，咬钩后会自动收竿。':
+      a.pause_after_reel?'本竿处理完后暂停，不再抛竿。':stopPhase?'当前任务已停止，请查看最近动态或检查账号设置。':status==='等幽影'?'正在等待幽影结算，暂时不发指令。':waiting?'已抛竿，咬钩后会自动收竿。':
       a.phase==='cooldown'?'正在等下一竿，满足条件后会自动抛竿。':'自动钓鱼已开启，请留意最近动态。';
     find('.lake-identity strong').textContent=label(a);
     const pill=find('.lake-pill');pill.textContent=status;pill.dataset.tone=tone(a);
@@ -398,7 +398,8 @@ body.lake-ui{flex-direction:column}
     if(inspector.open&&inspected!==String(a.uin))diagnose();
     find('.lake-bar i').style.width=Math.max(0,Math.min(100,100*(power(a)||0)/(a.stamina_max||Infinity)))+'%';
     expiry=0;
-    if(stopPhase||!a.enabled||!a.hub_connected||waiting||!a.next_cast_at)next.textContent=waiting&&a.enabled&&a.hub_connected?'收竿后':'—';
+    if(a.pause_after_reel)next.textContent='—';
+    else if(stopPhase||!a.enabled||!a.hub_connected||waiting||!a.next_cast_at)next.textContent=waiting&&a.enabled&&a.hub_connected?'收竿后':'—';
     else {expiry=Date.now()+1000*(a.next_cast_at-s.now);clock();}
     run.hidden=!a.hub_connected&&!a.enabled;
     run.disabled=false;

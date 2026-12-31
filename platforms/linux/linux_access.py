@@ -23,7 +23,7 @@ def secure(app):
   if request.path=='/':
    return web.Response(text="""<!doctype html><html lang="zh"><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>FishAuto Linux</title>
 <style>body{background:#edf4f8;font:16px system-ui;color:#123452;margin:0}main{background:white;max-width:340px;margin:16vh auto;padding:32px;border-radius:16px;box-shadow:0 12px 40px #17325d14}input,button{font:inherit;box-sizing:border-box;padding:12px;width:100%;border:1px solid #bdd1df;border-radius:8px;margin:8px 0}button{color:white;background:#1068ba;cursor:pointer}small{color:#546d88}</style>
-<main><small>FishAuto · Linux 8.0.1</small><h2>打开钓鱼控制台</h2><form><label>访问 Token<input type=password required autocomplete=current-password></label><button>进入控制台</button></form><p></p></main>
+<main><small>FishAuto · Linux 8.0.2</small><h2>打开钓鱼控制台</h2><form><label>访问 Token<input type=password required autocomplete=current-password></label><button>进入控制台</button></form><p></p></main>
 <script>const el=document.querySelector("input"),msg=document.querySelector("p");async function enter(t){try{let r=await fetch("/api/status?light=1",{headers:{"X-Token":t,"X-Console-Login":"1"}});if(!r.ok){msg.textContent=r.status===429?"尝试过多，请稍后重试":"请检查访问 Token";return}localStorage.setItem("fishing.token",t);location.replace("/ui-12.html#overview")}catch{msg.textContent="连接失败，请重试"}}document.querySelector("form").onsubmit=e=>{e.preventDefault();enter(el.value.trim())};let t=localStorage.getItem("fishing.token");if(t)enter(t)</script></html>""",content_type='text/html',headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer'})
   if request.path.startswith('/api/'):
    now=time.monotonic()

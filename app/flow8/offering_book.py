@@ -99,6 +99,12 @@ class OfferingBook(Ranking):
         if slot and slot["variant"] == variant and 0 <= time.time() - slot["prompt_ts"] < 5:
             slot["_ids"].add(mid)
 
+    def unique_pending_owner(self, group_id: str) -> str | None:
+        """无称呼的结算只能匹配本群唯一一条未过期提示。"""
+        self._expire(time.time())
+        owners = [u for g, u in self._pending if g == group_id]
+        return owners[0] if len(owners) == 1 else None
+
     def has_pending_for(self, group_id: str, target: str) -> bool:
         """该群里是否有一条还没走完的献祭提示正等着 target 上供。
 

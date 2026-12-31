@@ -34,6 +34,13 @@ def task(p, uid, s, now):
     if not p.enabled:
         return "已暂停", "开启钓鱼后继续"
     if s.get("pause_after_reel"):
+        wait = s.get("pause_wait") or {}
+        if wait.get("stage") == "grace":
+            return "等待精灵提示", "收竿后观察 5 秒，期间不再抛竿"
+        if wait.get("stage") == "skip":
+            return "等待幽影消散", "保护结束后暂停"
+        if wait.get("stage") in ("fire", "shade"):
+            return "等待献祭结算", "结算或超时后暂停"
         return "收竿后暂停", "本竿结束后不再抛竿"
     if uid in p._reeling or uid in p._bite_sending:
         return "收竿中", "等待结算"

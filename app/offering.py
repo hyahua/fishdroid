@@ -39,6 +39,7 @@ from .config import PLUGIN_NAME
 from .event import mention_text, numeric_mentions
 from .logutil import diag, logger
 from .state import DATA_ROOT, PHASE_COOLDOWN, PHASE_IDLE, new_account_state
+from .flow8 import controls
 
 from .flow8.offering_text import (
     CONTROL_ANSWER_PREFIXES,
@@ -192,6 +193,7 @@ class OfferingMixin:
             "source": source,
         }
         acc["shade_hold"] = hold
+        controls.offering_prompt(self, owner, group_id, "shade")
         self._save_state(force=True)
         active_before = bool(old and float(old.get("until") or 0) > time.time())
         if not active_before:
@@ -220,6 +222,7 @@ class OfferingMixin:
         if not isinstance(hold, dict):
             return False
         acc["shade_hold"] = None
+        controls.offering_end(self, target, hold.get("group"), "skip")
         self._save_state(force=True)
         elapsed = max(0.0, time.time() - float(hold.get("since") or 0))
         self._log_event_for(
@@ -1021,7 +1024,7 @@ class OfferingMixin:
         跳过幽影期间没有发出供奉词，所以普通结算消息（例如另一场火精灵）
         不能提前放行；必须等「什么也没有发生……幽影消散」后再继续抛竿。
         """
-        if reason != "timeout":
+        if reason != "timeout" or ("幽影" not in text and ("精灵" in text or "不再理你" in text)):
             return
         ids, _ = self._shade_identity(group_id, event, text)
         waiting = [u for u in self._local_uins()
@@ -1064,7 +1067,8 @@ class OfferingMixin:
 
         prompt_full = clean_answer(full or text)
         variant, variant_src = detect_variant_info(prompt_full or text)
-        is_end_text = bool(parse_settlement(text)) or any(
+        settlement = parse_settlement(text)
+        is_end_text = bool(settlement) or any(
             marker in text for marker in NO_RESPONSE_MARKERS
         )
         # 同一条提示可能先以原生 @ 到达，稍后又以昵称重放。
@@ -1145,6 +1149,35 @@ class OfferingMixin:
 
         if timeout and variant is None:
             self._clear_holds_on_offering_end(group_id, mentioned, event, text, "timeout")
+
+        # 快捷暂停与是否记录样本无关。避免把道具回执或接收号自己的旧
+        # pending 当成本次结算。没有 @ 时只接受本群唯一待结算的献祭。
+        if is_bot and variant and not is_end_text:
+            for target in local_targets:
+                controls.offering_prompt(self, target, group_id, variant)
+        elif is_bot and is_end_text and any(
+            wait and wait["group"] == group_id and wait["stage"] in ("fire", "shade")
+            for wait in (s.get("pause_wait") for s in self._accounts.values())
+        ):
+            owners, _ = self._shade_identity(group_id, event, text)
+            if not owners:
+                if mentioned or "@" in mention_text(raw_full + text):
+                    return
+                book = self._offering_book_obj
+                owner = book.unique_pending_owner(group_id) if book else None
+                if not owner:
+                    return
+                owners = [owner]
+            # 记录器也只能消耗同一条明确归属的 pending，避免后续真正的结算找不到人。
+            record_targets = owners
+            if timeout or settlement["tier"] != "其它" or any(k in text for k in OFFERING_NARRATIVE):
+                kind = ("shade" if "幽影" in text or "不可知的变化" in text else
+                        "fire" if "精灵" in text else None)
+                for target in owners:
+                    controls.offering_end(self, target, group_id, kind)
+            elif any((self._accounts.get(u, {}).get("pause_wait") or {}).get("group") == group_id
+                     for u in owners):
+                return
 
         if not bool(self._get("offering_record", True)):
             return
@@ -1642,6 +1675,8 @@ class OfferingMixin:
             )
             return
 
+        if variant and not settled and not timeout_hit:
+            controls.offering_prompt(self, target, group_id, variant)
         if not self.enabled:
             self._log_event(
                 "[献祭] 总开关关闭，未回复",

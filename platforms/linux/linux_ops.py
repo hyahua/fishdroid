@@ -18,6 +18,31 @@ handoff=False
 shutdown=None
 
 
+def limit_arenas():
+    """Limit glibc worker heap growth on small Linux hosts before loading OCR."""
+    try:
+        if memory()['MemTotal'] < 3072:
+            import ctypes
+            libc = ctypes.CDLL(None)
+            libc.mallopt(-8, 2)  # glibc M_ARENA_MAX
+    except (AttributeError, KeyError, OSError, ValueError):
+        pass
+
+
+def trim_idle():
+    try:
+        import ctypes
+        return bool(ctypes.CDLL(None).malloc_trim(0))
+    except (AttributeError, OSError):
+        return False
+
+
+def can_trim(ocr, now, last, runs):
+    return (stats.get('total', 4096) < 3072 and now - last >= 30
+            and ocr.metrics['runs'] != runs and not ocr._busy
+            and not ocr._INFLIGHT and not ocr._waiters and now - ocr._LAST_USE >= 3)
+
+
 def rpc(action,home):
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(36 if action!='status' else 3)
@@ -111,9 +136,11 @@ def cleanup():
 
 async def watch(plugin,stop):
     import logging
+    from . import ocr
     global shutdown
     shutdown=stop
     next_cleanup=0
+    last_trim = trimmed_runs = 0
     while not stop.is_set():
         try:
             if getattr(plugin,'_web_runner',None) and os.getenv('FISH_GUARD_SOCKET'):
@@ -121,6 +148,9 @@ async def watch(plugin,stop):
                 marker.write_text(str(os.getpid()))
                 marker.replace(STATE/'ready')
             sample(plugin)
+            if can_trim(ocr, time.monotonic(), last_trim, trimmed_runs):
+                last_trim, trimmed_runs = time.monotonic(), ocr.metrics['runs']
+                stats['trimmed'] = await asyncio.to_thread(trim_idle)
             if time.monotonic()>=next_cleanup:
                 next_cleanup=time.monotonic()+3600
                 stats['removed']=await asyncio.to_thread(cleanup)

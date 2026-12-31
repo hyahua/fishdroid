@@ -36,7 +36,7 @@ from .auto_shop import ShopMixin
 from .plugin_api5 import Pipeline
 from .fast_events import Hubs
 
-VERSION = "8.0.1"
+VERSION = "8.0.2"
 
 # 旧安装器保留平台 schema，热更在内存中补上相同的账号字段。
 ACCOUNT_SCHEMA_ADDITIONS = {
@@ -263,6 +263,9 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
                 self._UIN.reset(token)
 
     async def on_unloaded(self) -> None:
+        for timer in self._pause_timers.values():
+            timer.cancel()
+        self._pause_timers.clear()
         await self.plugins.close()
         watch = getattr(self, "_guard_watch", None)
         if watch:

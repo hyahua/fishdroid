@@ -36,6 +36,7 @@ def main():
  if not os.getenv('FISH_GUARD_SOCKET'):
   os.execv(sys.executable,[sys.executable,'-B',str(root/'launcher.py')])
  from app import linux_ops
+ linux_ops.limit_arenas()
  linux_ops.connect()
  run.main()
  if linux_ops.handoff:
