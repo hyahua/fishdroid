@@ -925,47 +925,7 @@ class LoopMixin:
                 )
             elif mode != "invert":
                 self._state["invert_burst"] = False
-        # 不在这里按“每竿成本”扣体力：抛竿有随机事件，真实体力以游戏回执为准。
-        # 一直抛到游戏回“体力不足”，再由 _handle_shortage 查记录/背包/用道具。
-        self._state["casts"] = self._state.get("casts", 0) + 1
-        self._state["casts_since_refresh"] = int(
-            self._state.get("casts_since_refresh") or 0
-        ) + 1
-        self._state["cast_pending"] = False
-        self._state["paused_logged"] = False
-        self._item_hook("twin_counted")
-        if harvest:
-            self._state["phase"] = PHASE_COOLDOWN
-            self._save_state()
-            if action == "weave":
-                self._log_event(
-                    "[编织] 丰收编织已抛出，转入普通抛竿消耗体力；"
-                    "体力/药耗尽后按双生CD与恢复时间排下一次编织"
-                )
-            elif self.fishing_mode() == "rotate" or (
-                self.fishing_mode() == "starhole" and self.starhole_phase() == "rotate"
-            ):
-                cd = max(0, float(self._state.get("harvest_ready_until") or 0) - time.time())
-                self._log_event(f"[轮转] 丰收已抛出，预计 CD {cd:.1f}s")
-            else:
-                # 自定义按时间发用专属间隔
-                if mode == "custom" and not self.custom_trigger_stamina():
-                    wait = self.custom_interval_seconds()
-                else:
-                    wait = self.cast_interval
-                self._state["next_cast_at"] = time.time() + wait
-                self._save_state()
-                self._log_event(
-                    f"[自定义] 已发送：{command[:40]}，{int(wait)}s 后继续"
-                )
-            return
-        self._state["phase"] = PHASE_WAIT_BITE
-        self._state["at_count"] = 0
-        self._state["last_at_fp"] = ""
-        # cmd_cast already recorded the send time. Preserve early acknowledgements.
-        self._save_state()
-
-
+        self._record_sent_cast(mode, action, command, harvest)
 
     async def _bootstrap(self):
         """启动时给每个账号补基线：缺背包分栏就查背包，缺体力就查记录。"""

@@ -93,6 +93,9 @@ class CastOverride(unittest.IsolatedAsyncioTestCase):
         result = await send_text_multi(p, [t.A], "抛竿", "b", False, reason="manual.webui.send_message")
         self.assertTrue(result["ok"])
         self.hub.send_group_msg.assert_awaited_once()
+        self.assertEqual(p._state["phase"], "wait_bite")
+        await p.on_group_message(t.event("开始抛竿", mid=710))
+        self.assertTrue(p._state["invert_burst"])
 
     async def test_shade_arrives_inside_global_queue(self):
         p = self.p
@@ -124,3 +127,74 @@ class CastOverride(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await p.cmd_cast("manual.webui.cast"))
         self.assertIs(p._state["item_cast_pending"], old)
         self.assertEqual(p._state["phase"], "cooldown")
+
+    async def test_manual_invert_full_cycle_and_shortage(self):
+        p = self.p
+        del p.cmd_cast
+        p._state.update(stamina=77, next_cast_at=time.time()+4680, casts=0, casts_since_refresh=0)
+        with patch.object(type(p), "invert_min_cast_stamina", 90):
+            self.assertTrue(await p.cmd_cast("manual.webui.cast"))
+            self.assertFalse(p._state["invert_burst"])
+            await p.on_group_message(t.event("开始抛竿 当前体力 77/120", mid=301))
+            await p.on_group_message(t.event("开始抛竿 当前体力 77/120", mid=302))
+            self.assertTrue(p._state["invert_burst"])
+            self.assertEqual(p._state["casts_since_refresh"], 1)
+            await p.on_group_message(t.event("咬钩了，快来！", mid=303))
+            self.assertEqual(p._state["phase"], "cooldown")
+            self.assertTrue(p._state["cast_pending"])
+            self.assertLess(p._state["next_cast_at"], time.time()+p.cast_interval+1)
+            p._state["next_cast_at"] = 0
+            await p._tick_one()
+            self.assertEqual(self.hub.send_group_msg.await_count, 3)
+            self.assertEqual(p._state["phase"], "wait_bite")
+            self.assertEqual(p._state["casts"], 2)
+            self.assertEqual(p._state["casts_since_refresh"], 2)
+            p._start_refresh_chain = lambda *a, **kw: True
+            await p._handle_shortage(dict(stamina=12, stamina_max=120))
+            self.assertFalse(p._state["invert_burst"])
+            p._state.update(next_cast_at=0, phase="cooldown")
+            count = self.hub.send_group_msg.await_count
+            await p._tick_one()
+            self.assertEqual(self.hub.send_group_msg.await_count, count)
+            self.assertGreater(p._state["next_cast_at"], time.time()+3600)
+
+    async def test_rejected_or_stale_manual_never_opens_burst(self):
+        p = self.p
+        del p.cmd_cast
+        self.assertTrue(await p.cmd_cast("manual.console.cast"))
+        p._reject_item_cast()
+        p._confirm_item_cast(t.event("开始抛竿", mid=313))
+        self.assertFalse(p._state["invert_burst"])
+        self.assertTrue(await p.cmd_cast("manual.console.cast"))
+        p._state["last_shortage_ts"] = time.time()
+        p._confirm_item_cast(t.event("开始抛竿", mid=314))
+        self.assertFalse(p._state["invert_burst"])
+
+    async def test_confirmed_bite_without_notice_starts_continuation(self):
+        p = self.p
+        del p.cmd_cast
+        self.assertTrue(await p.cmd_cast("manual.webui.cast"))
+        self.assertTrue(await p.cmd_reel("auto.bite"))
+        self.assertTrue(p._state["invert_burst"])
+
+    async def test_early_notice_preserved_on_manual_cast(self):
+        p = self.p
+        del p.cmd_cast
+        async def sent(*a, **kw):
+            await p.on_group_message(t.event("开始抛竿", mid=400))
+            return True
+        self.hub.send_group_msg.side_effect = sent
+        self.assertTrue(await p.cmd_cast("manual.webui.cast"))
+        self.assertTrue(p._state["invert_burst"])
+        self.assertGreaterEqual(p._state["cast_started_ts"], p._state["last_cast_ts"])
+        self.assertEqual(p._state["at_count"], 1)
+
+    async def test_manual_rotate_keeps_harvest_cooldown(self):
+        p = self.p
+        del p.cmd_cast
+        p.conf.update(fishing_mode="rotate")
+        self.assertTrue(await p.cmd_cast("manual.webui.cast"))
+        self.assertEqual(p._state["phase"], "cooldown")
+        self.assertFalse(p._state["invert_burst"])
+        self.assertGreater(p._state["next_cast_at"], time.time())
+        self.assertEqual(p._state["casts_since_refresh"], 1)

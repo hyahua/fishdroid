@@ -272,6 +272,48 @@ class CastingMixin:
             evt="blasphemy", cost=cost, karma=new,
         )
 
+    def _record_sent_cast(self, mode, action, command, harvest):
+        """手动和自动抛竿共用计数、等待咬钩及自动收竿后的排期。"""
+        # 不在这里按“每竿成本”扣体力：抛竿有随机事件，真实体力以游戏回执为准。
+        # 一直抛到游戏回“体力不足”，再由 _handle_shortage 查记录/背包/用道具。
+        self._state["casts"] = self._state.get("casts", 0) + 1
+        self._state["casts_since_refresh"] = int(
+            self._state.get("casts_since_refresh") or 0
+        ) + 1
+        self._state["cast_pending"] = False
+        self._state["paused_logged"] = False
+        self._item_hook("twin_counted")
+        if harvest:
+            self._state["phase"] = PHASE_COOLDOWN
+            self._save_state()
+            if action == "weave":
+                self._log_event(
+                    "[编织] 丰收编织已抛出，转入普通抛竿消耗体力；"
+                    "体力/药耗尽后按双生CD与恢复时间排下一次编织"
+                )
+            elif self.fishing_mode() == "rotate" or (
+                self.fishing_mode() == "starhole" and self.starhole_phase() == "rotate"
+            ):
+                cd = max(0, float(self._state.get("harvest_ready_until") or 0) - time.time())
+                self._log_event(f"[轮转] 丰收已抛出，预计 CD {cd:.1f}s")
+            else:
+                # 自定义按时间发用专属间隔
+                if mode == "custom" and not self.custom_trigger_stamina():
+                    wait = self.custom_interval_seconds()
+                else:
+                    wait = self.cast_interval
+                self._state["next_cast_at"] = time.time() + wait
+                self._save_state()
+                self._log_event(
+                    f"[自定义] 已发送：{command[:40]}，{int(wait)}s 后继续"
+                )
+            return
+        self._state["phase"] = PHASE_WAIT_BITE
+        self._state["at_count"] = int(bool((self._state.get("item_cast_pending") or {}).get("confirmed")))
+        self._state["last_at_fp"] = ""
+        # cmd_cast already recorded the send time. Preserve early acknowledgements.
+        self._save_state()
+
     @staticmethod
     def _console_cast(reason, text):
         return (text.startswith("抛竿") and reason in (
@@ -280,10 +322,13 @@ class CastingMixin:
 
     async def cmd_cast(self, reason: str = "cast", action: str | None = None) -> bool:
         """发送抛竿；编织按内部阶段发编织/普通竿，丰收变体成功后落 CD 排期。"""
-        updater = getattr(self, "cloud_updater", None)
         act = action or self.cast_action()
-        cmd = self.cast_command(act)
-        manual = self._console_cast("cast." + reason, cmd)
+        return await self._dispatch_cast(self.cast_command(act), act, "cast." + reason)
+
+    async def _dispatch_cast(self, cmd, act, caller, with_at=False):
+        updater = getattr(self, "cloud_updater", None)
+        manual = self._console_cast(caller, cmd)
+        reason = caller.removeprefix("cast.")
         if (self._pending_charm() or (updater and updater.draining)
                 or self._current_uin() in self._receipts
                 or (self._shade_hold_active() if manual else self._pause_reason())):
@@ -319,11 +364,14 @@ class CastingMixin:
                       kind=kind, instant=instant, cd=snapshot, duration=duration)
         previous = self._state.get("item_cast_pending")
         shortage = self._state.get("last_shortage_ts")
+        if manual and mode == "invert":
+            ticket["manual_invert"] = True
+            ticket["shortage_before"] = shortage
         if not self.dry_run:
             self._state["item_cast_pending"] = ticket
         ok = False
         try:
-            ok = await self._send(self.group_b, cmd, with_at=False, reason="cast." + reason)
+            ok = await self._send(self.group_b, cmd, with_at=with_at, reason=caller)
         except BaseException:
             self._item_hook("twin_sent", followup, False)
             raise
@@ -343,9 +391,9 @@ class CastingMixin:
             # 轮转/星孔轮转的丰收竿以前不写 last_cast_ts，导致火精灵无法按
             # 最近抛竿认号；这里统一写，普通竿后续仍会再更新。
             self._state["last_cast_group"] = str(self.group_b or "")
-            self._state["last_cast_ts"] = time.time()
-            # 新的一竿还没收到「开始抛竿」回执；回执到达 messages.py 才写入。
-            if self._state.get("item_cast_pending") is ticket:
+            # 协议发送可能晚于机器人回执返回，不要抹掉已收到的开竿提示。
+            self._state["last_cast_ts"] = ticket["ts"] if ticket.get("confirmed") else ticket["sent"]
+            if self._state.get("item_cast_pending") is ticket and not ticket.get("confirmed"):
                 self._state["cast_started_ts"] = 0.0
             # 渎神是一次性技能：发出去就本地扣业力，别等下一张记录回来才扣，
             # 否则 5 秒一竿会连续超扣。下一张钓鱼记录仍以游戏值为准校正。
@@ -383,12 +431,11 @@ class CastingMixin:
             # 轮转只按指定次数刷新，0 使用普通周期。
             self._state["harvest_bag_pending"] = False
             self._save_state()
-        elif (ok and manual and self._state.get("last_shortage_ts") == shortage
-              and self._state.get("item_cast_pending") is ticket
-              and not (mode == "custom" and not self.custom_wait_bite())):
-            # 回执到达前也要阻止下一轮自动重复抛竿。
-            self._state.update(phase=PHASE_WAIT_BITE, cast_pending=False, at_count=0, last_at_fp="")
-            self._save_state()
+        if (ok and manual and self._state.get("last_shortage_ts") == shortage
+                and (self._state.get("item_cast_pending") is ticket or ticket.get("settled") and instant)):
+            self._state["last_cast_kind"] = act or mode
+            harvest = mode == "rotate" or act == "weave" or (mode == "custom" and not self.custom_wait_bite())
+            self._record_sent_cast(mode, act, cmd, harvest)
         self._item_hook("twin_sent", followup, ok)
         return ok
 

@@ -109,9 +109,14 @@ async def send_text_multi(
                 })
                 continue
             at = want_at and not content.startswith("@")
-            ok = await plugin._send(
-                group_id, content, with_at=at, reason=reason,
-            )
+            if (reason == "manual.webui.send_message" and content == "抛竿"
+                    and group_id == plugin.group_b and plugin.fishing_mode() == "invert"):
+                # 保留消息框原文和 @ 选择，不追加模式技能。其他群的代发不接管本号排期。
+                ok = await plugin._dispatch_cast(content, None, reason, with_at=at)
+            else:
+                ok = await plugin._send(
+                    group_id, content, with_at=at, reason=reason,
+                )
             row = {
                 "uin": target, "ok": bool(ok),
                 "group": group_id, "with_at": at,

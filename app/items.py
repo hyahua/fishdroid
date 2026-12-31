@@ -170,6 +170,18 @@ class ItemsMixin(PotionBatchMixin):
         self._state["item_uses"] = uses
         self._state["active_effects"] = [n for n in active if counts.get(n, 1) > 0]
 
+    def _confirm_manual_burst(self, ticket):
+        # 手动只越过起抛门槛。开竿回执或真实咬钩确认后才续抛，拒绝和超时不算。
+        s = self._state
+        if (not ticket.pop("manual_invert", False) or self.fishing_mode() != "invert"
+                or ticket["group"] != self.group_b or s.get("last_shortage_ts") != ticket["shortage_before"]):
+            return
+        s.pop("invert_potion_resume", None)
+        if not s.get("invert_burst"):
+            s.update(invert_burst=True, invert_burst_started_ts=time.time())
+            self._log_event("[倒转] 控制台起抛已确认，收竿后自动续抛，直到游戏提示体力不足",
+                            evt="cast.burst_start", uin=self._current_uin(), reason="manual")
+
     def _confirm_item_cast(self, event):
         pending = self._state.get("item_cast_pending")
         if not pending or self.dry_run or str(event.get_group_id()) != pending["group"]:
@@ -180,6 +192,7 @@ class ItemsMixin(PotionBatchMixin):
         if pending.get("confirmed"):
             return
         pending["confirmed"] = True
+        self._confirm_manual_burst(pending)
         if self._state.get("last_bag_ts") == pending["bag"]:
             self._consume_item_uses(pending["action"])
             self._consume_bait_uses()
@@ -802,6 +815,9 @@ class ItemsMixin(PotionBatchMixin):
         state = self._state
         if self.dry_run or state.get("item_cast_pending") is not ticket:
             return
+        # 开竿提示丢失时，已确认的咬钩收竿也可接回本轮。
+        if ticket.get("reel"):
+            self._confirm_manual_burst(ticket)
         state.pop("item_cast_pending", None)
         ticket["settled"] = settled
         snap = ticket["cd"]
