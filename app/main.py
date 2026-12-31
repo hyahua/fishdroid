@@ -219,6 +219,8 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
 
         from .cloud_update import CloudUpdater, ROOT, atomic_json
         self.cloud_updater = CloudUpdater(self)
+        from .flow8 import controls
+        self._background(controls.monitor(self))
         await self._start_webui()
         self.plugins.start()
         nonce = os.environ.get("FISH_CLOUD_HEALTH_NONCE")
@@ -342,18 +344,12 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
                 app.middlewares.append(_qr_middleware)
             self._bind_runtime(app)
             self.plugins.bind_items_ui(app)
+            from .flow8 import controls
+            app.middlewares.append(controls.middleware(self))
 
             @web.middleware
             async def current_settings(request, handler):
                 response = await handler(request)
-                if (request.path == "/api/status" and request.method == "GET" and
-                        request.query.get("tasks") == "1" and response.status == 200):
-                    import json
-                    from .flow8.diagnostics import snapshot
-                    data = json.loads(response.body)
-                    for row in data.get("accounts", []):
-                        row["runtime"] = snapshot(self, str(row["uin"]))
-                    response.text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
                 if request.path == "/api/config" and request.method == "GET" and response.status == 200:
                     import json
                     data = json.loads(response.body)

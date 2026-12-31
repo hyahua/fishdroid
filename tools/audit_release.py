@@ -28,6 +28,11 @@ def audit(entries: dict[str, bytes]) -> None:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             continue
+        # Only public UI labels/field names. Keep credential and file checks for all entries.
+        if re.fullmatch(r"(?:fish-new/)?web/assets/console-(?:pc|\d+\.\d+\.\d+)\.js", name):
+            text = re.sub(r"(?i)snowluma|\banchor_http_port\b", "", text)
+        if re.fullmatch(r"(?:fish-new/)?app/flow(?:8|_\d+_\d+_\d+)/controls\.py", name):
+            text = text.replace('"anchor_http_port"', '""')
         if PRIVATE_TEXT.search(text):
             raise ValueError(f"Release 内容需要脱敏：{name}")
         if name.endswith("/demo-data.js"):

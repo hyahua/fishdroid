@@ -341,7 +341,7 @@ body.lake-ui{flex-direction:column}
   let lastOptions="";
   const update=(el,text)=>{if(el.textContent!==text)el.textContent=text;};
   view.replaceChildren(root);
-  const state=a=>!a.hub_connected?'未连接':!a.enabled?'已暂停':a.dry_run?'模拟运行':
+  const state=a=>a.qq_online===false?'QQ 已掉线':!a.hub_connected?'未连接':!a.enabled?'已暂停':a.pause_after_reel?'收竿后暂停':a.dry_run?'模拟运行':
     a.shade_hold?.until>FD.S.status.now?'等幽影':a.phase==='wait_bite'?'等咬钩':a.phase==='cooldown'?'等待抛竿':a.phase==='stopped'?'已暂停':'已开启';
   const tone=a=>!a.hub_connected?'off':!a.enabled||a.phase==='stopped'?'pause':a.dry_run?'sim':a.phase==='wait_bite'?'bite':'on';
   const label=a=>String(a.display_name||a.nickname||a.uin);
@@ -378,7 +378,7 @@ body.lake-ui{flex-direction:column}
     picker.title="当前账号 "+label(a);
     update(find('.lake-columns span'),people.length>1?"点击切换账号":"当前账号");
     update(field,current);
-    run.dataset.act=a.enabled?"disable":"enable";
+    run.dataset.act=a.enabled&&!a.pause_after_reel?"disable":"enable";
     dry.dataset.act=a.dry_run?"dry_off":"dry_on";
     update(dry,a.dry_run?"关闭模拟运行":"开启模拟运行");
     const cfg=FD.S.config?.accounts?.find?.(x=>String(x.uin)===current);
@@ -403,7 +403,7 @@ body.lake-ui{flex-direction:column}
     run.hidden=!a.hub_connected&&!a.enabled;
     run.disabled=false;
     run.title=missing?"请先核对钓鱼群和机器人 QQ":"";
-    run.textContent=a.enabled?'暂停钓鱼':'开启钓鱼';
+    run.textContent=a.pause_after_reel?'取消暂停':a.enabled?'暂停钓鱼':'开启钓鱼';
     run.classList.toggle('primary',!a.enabled);
     login.hidden=!!a.hub_connected;
     for(const b of [...manual,items,login,run,dry,find('[data-act="edit_account"]')])b.dataset.uin=current;

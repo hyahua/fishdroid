@@ -27,10 +27,14 @@ def record(host, uid, event, **fields):
 
 def task(p, uid, s, now):
     retry = p._tick_errors.get(uid, (0, 0))[1]-time.monotonic()
+    if getattr(p, "_qq_online", {}).get(uid) is False:
+        return "QQ 已掉线", "打开登录窗口重新连接"
     if uid in p._offline:
         return "协议离线", "等待重连"
     if not p.enabled:
         return "已暂停", "开启钓鱼后继续"
+    if s.get("pause_after_reel"):
+        return "收竿后暂停", "本竿结束后不再抛竿"
     if uid in p._reeling or uid in p._bite_sending:
         return "收竿中", "等待结算"
     if s.get("phase") == "wait_bite":

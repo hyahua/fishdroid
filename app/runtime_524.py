@@ -17,7 +17,7 @@ from .daily_stats import get_daily_stats
 from .logutil import logger
 from .state import PHASE_WAIT_BITE, PHASE_COOLDOWN
 from .receiver_527 import Receiver, INCOMING
-from .flow8 import diagnostics
+from .flow8 import controls, diagnostics
 
 DEFAULTS = dict(start="", end="", pause=0, resume=0, income=0, failures=0,
                 notify=False, report="", items={})
@@ -137,6 +137,7 @@ class RuntimeMixin:
         self._tick_jobs = {}
         self._last_cleanup = 0
         self._offline = set()
+        self._qq_online = {}
         self._retrying_admins = set()
         self._recent_events = {}
         self._rare_cache = {}
@@ -450,6 +451,10 @@ class RuntimeMixin:
         if ticket:
             uid, priority, expiry, reason, text = ticket
             self._local_block.set(True)
+            if self._qq_online.get(uid) is False:
+                return False
+            if self._state.get("pause_after_reel") and (reason.startswith("cast.") or text.startswith("抛竿")):
+                return False
             host = getattr(self,"plugins",None)
             if (reason in ("cast.auto.cast","pond") and host and hasattr(host,"hold_cast")
                     and (str(group_id) != str(self.group_b) or host.hold_cast(uid))):
@@ -856,9 +861,11 @@ class RuntimeMixin:
     async def _account_tick(self, uid, refresh_only=False):
         token = self._UIN.set(uid)
         try:
+            if controls.finish_pause(self, uid):
+                return
             hub = self.hubs.get(uid)
             if hub and hasattr(hub, "status"):
-                if not hub.status().get("connected"):
+                if self._qq_online.get(uid) is False or not hub.status().get("connected"):
                     if uid not in self._offline:
                         self._offline.add(uid)
                         self._event("error", "协议断开，等待重连")

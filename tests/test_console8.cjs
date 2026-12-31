@@ -1,8 +1,8 @@
 const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
 const {JSDOM} = require("jsdom");
-const html = readFileSync("web/ui-12.html", "utf8");
-const source = readFileSync("web/assets/console-pc.js", "utf8");
+const html = readFileSync(process.argv[2] || "web/ui-12.html", "utf8");
+const source = readFileSync(process.argv[3] || "web/assets/console-pc.js", "utf8");
 const extension = readFileSync("web/assets/update-check.js", "utf8");
 (async function() {
   for (const count of [1,7,15]) {
@@ -18,7 +18,10 @@ const extension = readFileSync("web/assets/update-check.js", "utf8");
       runtime:{task:"等待排期",next:"到时复核冷却与体力"}}));
     const data={version:"8.0.0",accounts,now:10000};
     let requests=0;
-    w.fetch=async path=>{
+    const calls=[];
+    w.fetch=async (path,opts)=>{
+      calls.push([path.split("?")[0],opts.method]);
+      if(path.includes("/login?"))return {ok:true,status:200,json:async()=>({ok:true,state:"waiting_qr",qr:{path:"test",rev:3}})};
       if(path.startsWith("/api/status")){requests++;assert.match(path,/tasks=1/);}
       return {ok:true,status:200,json:async()=>JSON.parse(JSON.stringify(path.startsWith("/api/status")?data:
         path.startsWith("/api/diagnostics")?{...accounts[0].runtime,cycle:7,ocr:{},events:[],plugins:{},conflicts:{},metrics:{}}:
@@ -49,6 +52,26 @@ const extension = readFileSync("web/assets/update-check.js", "utf8");
     detail.open=true;
     await new Promise(r=>w.setTimeout(r,10));
     assert.match(detail.textContent,/第 7 竿/);
+    const uid=accounts.at(-1).uin;
+    const card=cards().at(-1);
+    const click=act=>{
+      const btn=card.querySelector('[data-act="'+act+'"]')||d.createElement("button");
+      if(!btn.isConnected){btn.dataset.act=act;btn.dataset.uin=uid;card.append(btn);}
+      btn.click();
+    };
+    click("login_account");
+    await new Promise(r=>w.setTimeout(r,10));
+    assert(d.querySelector("#fd-modal-mask [data-login=qrwrap] img").src.includes("/accounts/"+uid+"/qr?"));
+    d.querySelector("#fd-modal-mask .fd-x").click();
+    click("restart_account");
+    assert.deepEqual(calls.filter(([url])=>url.endsWith("/restart")),[["/api/accounts/"+uid+"/restart","POST"]]);
+    accounts[0].pause_after_reel=true;
+    await w.FD.refreshStatus(true);
+    assert.equal(d.querySelector("[data-run-toggle]").textContent,"取消暂停");
+    accounts[0].qq_online=false;
+    accounts[0].hub_connected=false;
+    await w.FD.refreshStatus(true);
+    assert.match(d.querySelector('[data-view="overview"]').textContent,/QQ 已掉线/);
     console.log(count+" accounts · unchanged 0 · changed 1 · focus retained · diagnostics OK");
     // No resources or periodic timers are active. Leave teardown to the VM so
     // a simulated document removal does not notify the page observer after close.

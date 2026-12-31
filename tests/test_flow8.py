@@ -10,6 +10,89 @@ from app import ocr
 from app.flow8 import diagnostics as diag, dispatch
 
 
+class ConsoleControls(unittest.IsolatedAsyncioTestCase):
+    setUp = rt.RuntimeTest.setUp
+
+    async def asyncSetUp(self):
+        from aiohttp import ClientSession
+        p = self.p
+        # Python 3.10 starts asyncSetUp in a context separate from sync setUp.
+        p._UIN.set(rt.A)
+        self.hub.status = lambda: dict(uin=rt.A, connected=True)
+        p._state.update(phase="wait_bite", last_cast_ts=time.time()-40, last_cast_group=rt.G)
+        p.conf.update(webui_host="127.0.0.1", webui_port=0, webui_enable=True, webui_token="")
+        await p._start_webui()
+        self.addAsyncCleanup(p._stop_webui)
+        self.client = ClientSession()
+        self.addAsyncCleanup(self.client.close)
+        self.url = "http://127.0.0.1:"+str(p._web_runner.addresses[0][1])+"/api/"
+
+    async def action(self, kind):
+        async with self.client.post(self.url+"action",json=dict(action=kind,uin=rt.A)) as r:
+            self.assertEqual(r.status,200)
+            return await r.json()
+
+    async def test_pause_waits_for_success(self):
+        p = self.p
+        self.assertTrue((await self.action("disable"))["pause_after_reel"])
+        self.assertTrue(p.enabled)
+        self.assertFalse(await p.cmd_cast(reason="manual.webui.cast"))
+        with patch.object(p, "_send", rt.AsyncMock(side_effect=[False, True])):
+            self.assertFalse(await p.cmd_reel("auto.bite"))
+            self.assertTrue(p.enabled)
+            self.assertTrue(await p.cmd_reel("auto.bite"))
+        self.assertFalse(p.enabled)
+        self.assertFalse(p._state.get("pause_after_reel"))
+        self.assertTrue(p._acc_get_for(rt.B, "enabled", False))
+        self.assertNotEqual(p._state["phase"],"wait_bite")
+
+    async def test_pause_cancel_edit_and_idle(self):
+        p = self.p
+        await self.action("disable")
+        async with self.client.get(self.url+"status?tasks=1&light=1") as r:
+            self.assertTrue((await r.json())["accounts"][0]["pause_after_reel"])
+        await self.action("enable")
+        self.assertTrue(p.enabled)
+        self.assertFalse(p._state.get("pause_after_reel"))
+        await self.action("disable")
+        async with self.client.post(self.url+"config", json={"accounts":{rt.A:{"enabled":False}}}) as r:
+            self.assertTrue((await r.json())["ok"])
+        self.assertFalse(p.enabled)
+        self.assertFalse(p._state.get("pause_after_reel"))
+        await self.action("enable")
+        p._state["phase"]="cooldown"
+        await self.action("disable")
+        self.assertFalse(p.enabled)
+
+    async def test_busy_reel_and_missed_cast(self):
+        p = self.p
+        p._state["phase"] = "cooldown"
+        p._bite_sending.add(rt.A)
+        await self.action("disable")
+        self.assertTrue(p.enabled)
+        p._bite_sending.clear()
+        await p._account_tick(rt.A)
+        self.assertFalse(p.enabled)
+        self.hub.send_group_msg.assert_not_awaited()
+
+    async def test_online_is_not_connection(self):
+        from app.flow8 import controls
+        p = self.p
+        p.anchor_entries={rt.A:dict(protocol="anchor",anchor_http_port=3000)}
+        with patch.object(controls,"probe",side_effect=[False,None,True]):
+            for value in (False,False,True):
+                await controls.check_login(p,rt.A)
+                async with self.client.get(self.url+"status?tasks=1&light=1") as resp:
+                    row=(await resp.json())["accounts"][0]
+                self.assertIs(row["hub_connected"],value)
+                self.assertIs(row["qq_online"],value)
+                if not value:
+                    self.assertEqual(row["runtime"]["task"],"QQ 已掉线")
+                    await p._account_tick(rt.A)
+                    self.assertIn(rt.A,p._offline)
+        self.hub.send_group_msg.assert_not_awaited()
+
+
 class CheckOrder(unittest.IsolatedAsyncioTestCase):
     setUp = shop.ShopFlow.setUp
     asyncSetUp = shop.ShopFlow.asyncSetUp

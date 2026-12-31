@@ -337,7 +337,7 @@ class CastingMixin:
         updater = getattr(self, "cloud_updater", None)
         manual = self._console_cast(caller, cmd)
         reason = caller.removeprefix("cast.")
-        if (self._pending_charm() or (updater and updater.draining)
+        if (self._state.get("pause_after_reel") or self._pending_charm() or (updater and updater.draining)
                 or self._current_uin() in self._receipts
                 or (self._shade_hold_active() if manual else self._pause_reason())):
             return False

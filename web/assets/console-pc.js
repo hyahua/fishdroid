@@ -14,6 +14,7 @@
 
   const TOKEN_KEY = "fishing.token";
   const UIN_KEY = "fishing.uin";
+  const SL_DIR_KEY = "fishing.snowlumaDir";
   const UI_KEY = "fishing.ui";
   const LOG_PRESET_KEY = "fishing.logPreset";
 
@@ -46,6 +47,7 @@
     status: null,
     config: null,
     accountEntries: null,
+    snowluma: null,
     offerings: null,
     logs: null,
     dailyStats: null,
@@ -268,7 +270,7 @@
           name === "accounts" && [row.enabled, row.hub_connected, row.mode, row.phase, row.casts, row.record_casts,
             row.daily, Math.floor(row.stamina_now ?? row.stamina ?? -1), row.stamina_max, row.max_casts,
             row.group_a, row.group_b, row.group_name_a, row.group_name_b, row.group_card_a, row.group_card_b,
-            row.next_cast_at, configAccOf(key), entryOf(key)?.port]]) : "";
+            row.next_cast_at, row.pause_after_reel, row.qq_online, configAccOf(key), entryOf(key)]]) : "";
         if (node && node._stamp === stamp && !node.querySelector("[data-account-mode]:disabled")) {
           const clock = node.querySelector('[data-bind="nextCast"]');
           if (clock) clock.textContent = row.next_cast_at ? fmtClock(row.next_cast_at - S.status.now) : "—";
@@ -290,6 +292,47 @@
       prior.forEach(node => node.remove());
     });
   }
+
+  function escText(s) {
+    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  // 账号卡片里直接显示当前未在线账号的二维码；不再打开系统图片查看器
+  function paintAccountQr(node, acc) {
+    const box = $("[data-acc-qr]", node);
+    if (!box) return;
+    const uin = String(acc.uin || "");
+    const online = !!acc.hub_connected || String(acc.stateText || "").indexOf("在线") >= 0;
+    if (!uin || online || uin !== String(S.uin)) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    api("/api/accounts/" + encodeURIComponent(uin) + "/login").then(function (st) {
+      if (!st || st.ok === false || !st.qr || !st.qr.path) {
+        box.hidden = true;
+        box.innerHTML = "";
+        return;
+      }
+      const src = "/api/accounts/" + encodeURIComponent(uin) + "/qr?token=" +
+        encodeURIComponent(token()) + "&rev=" + encodeURIComponent(st.qr.rev || Math.floor((st.qr.age || 0) / 10));
+      box.innerHTML =
+        '<div style="font-size:12px;opacity:.75;margin-bottom:6px">' +
+        "当前账号二维码（手机 QQ 扫码后点「确认登录」，不会打开系统看图）</div>" +
+        '<img alt="二维码" style="max-width:200px;border-radius:8px;background:#fff" src="' +
+        src + '">' +
+        (st.qr.link
+          ? '<div style="word-break:break-all;font-size:12px;margin-top:6px">' +
+            escText(st.qr.link) + "</div>"
+          : "");
+      box.hidden = false;
+    }).catch(function () {
+      box.hidden = true;
+      box.innerHTML = "";
+    });
+  }
+
+  // ---------------------------------------------------------------- 状态派生
 
   function accounts() {
     return (S.status && S.status.accounts) || [];
@@ -320,6 +363,8 @@
 
   function stateText(acc) {
     if (!acc) return "—";
+    if (acc.qq_online === false) return "QQ 已掉线";
+    if (acc.pause_after_reel) return "收竿后暂停";
     if (acc.hub_connected) return "在线";
     if (acc.enabled === false) return "已暂停";
     return "离线";
@@ -492,8 +537,8 @@
     const run = $("[data-run-toggle]");
     const dry = $("[data-dry-toggle]");
     if (run && acc) {
-      run.dataset.act = acc.enabled ? "disable" : "enable";
-      run.textContent = acc.enabled ? "暂停" : "恢复";
+      run.dataset.act = acc.enabled && !acc.pause_after_reel ? "disable" : "enable";
+      run.textContent = acc.pause_after_reel ? "取消暂停" : acc.enabled ? "暂停" : "恢复";
     }
     if (dry && acc) {
       dry.dataset.act = acc.dry_run ? "dry_off" : "dry_on";
@@ -532,6 +577,16 @@
           ? "开≤" + (cfg.stamina_overflow_max || 0)
           : "关",
         port: entryOf(acc.uin) ? entryOf(acc.uin).port : "—",
+        protocolText: (entryOf(acc.uin) && entryOf(acc.uin).protocol === "anchor") ? "fishauto协议端" : "SnowLuma",
+        switchText: (entryOf(acc.uin) && entryOf(acc.uin).protocol === "anchor")
+          ? "切到 SnowLuma" : "切回fishauto协议端",
+        loginText: (function () {
+          const e = entryOf(acc.uin) || {};
+          const mode = e.login_mode === "password" ? "密码登录" : "扫码登录";
+          return mode + (e.has_password ? "（已存密码）" : "");
+        })(),
+        anchorPort: (entryOf(acc.uin) && entryOf(acc.uin).anchor_http_port)
+          ? entryOf(acc.uin).anchor_http_port : "—",
         selected: String(acc.uin) === String(S.uin) ? " selected" : "",
       });
       $$("[data-bind-width]", node).forEach(function (el) {
@@ -540,7 +595,7 @@
       $$("[data-mode-opt]", node).forEach(function (el) {
         el.classList.toggle("on", el.dataset.modeOpt === (acc.mode || "invert"));
       });
-      // 卡片上的模式/编辑/查背包/移除 都针对卡片自己的号
+      // 卡片上的模式/编辑/查背包/移除/SnowLuma 都针对卡片自己的号
       $$("[data-act]", node).forEach(function (b) {
         b.dataset.uin = acc.uin;
       });
@@ -558,6 +613,7 @@
           postAction("set_mode", { mode: select.value, uin: acc.uin });
         });
       }
+      paintAccountQr(node, acc);
     });
 
     // 账号切换 chips
@@ -1285,37 +1341,252 @@
     const form = document.createElement("div");
     form.className = "fd-account-form";
     form.innerHTML =
-      '<label class="fd-field"><span class="fd-field-label">QQ 号</span><input type="text" inputmode="numeric" data-add="uin"></label>' +
-      '<label class="fd-field"><span class="fd-field-label">群 A（可继承全局）</span><input type="text" inputmode="numeric" data-add="group_a"></label>' +
-      '<label class="fd-field"><span class="fd-field-label">群 B（可继承全局）</span><input type="text" inputmode="numeric" data-add="group_b"></label>';
-    const value = function (key) { return $('[data-add="' + key + '"]', form).value.trim(); };
-    modal({ title: "添加外部 OneBot 账号", body: form, buttons: [
+      '<label class="fd-field"><span class="fd-field-label">QQ 号（UIN）</span><input type="text" data-add="uin" placeholder="例如 100001"></label>' +
+      '<label class="fd-field"><span class="fd-field-label">协议端</span><select data-add="protocol"><option value="anchor">fishauto协议端（内置，推荐）</option><option value="snowluma">SnowLuma（外置）</option></select></label>' +
+      '<label class="fd-field" data-add-row="login"><span class="fd-field-label">登录方式</span><select data-add="login_mode"><option value="qr">扫码登录</option><option value="password">密码登录</option></select></label>' +
+      '<label class="fd-field" data-add-row="password" hidden><span class="fd-field-label">QQ 密码（只存 MD5）</span><input type="password" data-add="password" autocomplete="new-password" placeholder="密码只以 md5 写进实例配置"></label>' +
+      '<label class="fd-field" data-add-row="qqdir"><span class="fd-field-label">QQ 安装目录（可留空自动找）</span><input type="text" data-add="qq_dir" placeholder="例如 C:\\Program Files\\Tencent\\QQNT"></label>' +
+      '<label class="fd-field"><span class="fd-field-label">群 A（需 @，可留空用全局）</span><input type="text" data-add="group_a" placeholder="留空用全局"></label>' +
+      '<label class="fd-field"><span class="fd-field-label">群 B（不需 @，可留空用全局）</span><input type="text" data-add="group_b" placeholder="留空用全局"></label>' +
+      '<p class="fd-hint">fishauto协议端会为这个号起一个独立实例（约 200MB 内存）。密码登录失败不会自动弹二维码；需要短信/设备验证时会显示验证链接，也可以手动「改为扫码登录」。</p>';
+    const q = function (k) { return ($('[data-add="' + k + '"]', form).value || "").trim(); };
+    const syncRows = function () {
+      const proto = q("protocol");
+      const mode = q("login_mode");
+      const show = function (name, on) {
+        const row = $('[data-add-row="' + name + '"]', form);
+        if (!row) return;
+        // 必须摘 hidden 属性：base.css 里有 `[hidden]{display:none!important}`，
+        // 光设 style.display 会被它压住，密码框就永远出不来。
+        row.hidden = !on;
+        row.style.display = on ? "grid" : "none";
+      };
+      show("login", proto === "anchor");
+      show("password", proto === "anchor" && mode === "password");
+      show("qqdir", proto === "anchor");
+    };
+    modal({ title: "添加账号", body: form, buttons: [
       { text: "取消", onClick: closeModal },
       { text: "添加", kind: "primary", onClick: function () {
-        const uin = value("uin");
-        if (!/^\d{5,12}$/.test(uin)) { toast("请输入 5–12 位数字 QQ 号"); return; }
-        const override = {};
-        if (value("group_a")) override.group_a = value("group_a");
-        if (value("group_b")) override.group_b = value("group_b");
-        api("/api/accounts", { body: { op: "add", uin: uin, protocol: "external", override: override } })
-          .then(function (res) {
+          const uin = q("uin");
+          if (!/^\d{5,12}$/.test(uin)) { toast("请输入 5 位以上数字 QQ 号"); return; }
+          const protocol = q("protocol") || "anchor";
+          const loginMode = protocol === "anchor" ? (q("login_mode") || "qr") : "qr";
+          const password = q("password");
+          if (loginMode === "password" && !password) { toast("密码登录要填密码"); return; }
+          const override = {};
+          if (q("group_a")) override.group_a = q("group_a");
+          if (q("group_b")) override.group_b = q("group_b");
+          const body = { op: "add", uin: uin, protocol: protocol, login_mode: loginMode,
+                         qr_fallback: true, configure: true };
+          if (password) body.password = password;
+          if (q("qq_dir")) body.qq_dir = q("qq_dir");
+          if (Object.keys(override).length) body.override = override;
+          toast("正在装实例…");
+          api("/api/accounts", { body: body }).then(function (res) {
             if (!res || res.ok === false) { toast((res && res.error) || "添加失败"); return; }
+            closeModal();
             S.uin = uin;
             localStorage.setItem(UIN_KEY, uin);
-            refreshConfig(true);
-            refreshStatus();
-            refreshAccountEntries(true);
-            const entry = res.entry || {};
-            const notice = document.createElement("div");
-            notice.textContent = "反向 WebSocket 路径 " + (entry.path || "/ws") +
-              "，端口 " + (entry.port || "—") + "，令牌 " + (entry.token || "—");
-            modal({ title: res.warning || "账号已添加", body: notice,
-                    buttons: [{ text: "关闭", onClick: closeModal }] });
-          }).catch(function () { toast("添加请求失败"); });
-      } }
+            toast(res.warning || ("已添加 " + uin));
+            refreshConfig(true); refreshStatus(); refreshAccountEntries(true);
+            if (protocol === "anchor") openLogin(uin);
+          });
+        } },
+    ] });
+    $$("[data-add]", form).forEach(function (el) {
+      el.addEventListener("change", syncRows);
+    });
+    syncRows();
+  }
+
+  // 登录 / 二维码
+  function openLogin(uin) {
+    const body = document.createElement("div");
+    body.innerHTML =
+      '<div class="li"><span>状态</span><span class="v" data-login="state">查询中…</span></div>' +
+      '<div class="li"><span>实例</span><span class="v" data-login="pid">—</span></div>' +
+      '<div data-login="verify"></div>' +
+      '<div data-login="qrwrap" style="text-align:center;margin:12px 0"></div>' +
+      '<p class="fd-hint">二维码约两分钟过期，过期会自动换一张。手机 QQ 扫码后要在手机上点「确认登录」。</p>';
+    const wrap = $('[data-login="qrwrap"]', body);
+    let timer = null;
+    const stop = function () { if (timer) { clearInterval(timer); timer = null; } };
+    const vBox = $('[data-login="verify"]', body);
+    const qBox = $('[data-login="qrwrap"]', body);
+    let lastVerifySig = null;
+    let lastQrSrc = "";
+    const escAttr = function (s) {
+      return String(s || "").replace(/&/g, "&amp;").replace(/"/g, "%22").replace(/</g, "%3C").replace(/>/g, "%3E");
+    };
+    const paint = function (st) {
+      $('[data-login="state"]', body).textContent = LOGIN_TEXT[st.state] || st.state || "未知";
+      const sig = st.signals || {};
+      $('[data-login="pid"]', body).textContent =
+        (sig.running ? "运行中" : "未运行") + " · 端口 " + (st.http_port || "—") +
+        (sig.hub_connected ? " · 已反连" : "");
+
+      // 安全验证：直接嵌在控制台里，不另开网页（腾讯这页没有 X-Frame-Options）
+      const v = st.verify || null;
+      const vUrl = v && /^https:\/\//i.test(v.url) ? v.url : "";
+      const vSig = v ? (v.kind + "|" + vUrl + "|" + (v.text || "") + "|" + (st.note || "")) : "";
+      if (vSig !== lastVerifySig) {
+        lastVerifySig = vSig;
+        if (!v) {
+          vBox.innerHTML = "";
+        } else {
+          vBox.innerHTML =
+            '<div style="margin:10px 0;padding:10px;border:1px solid #d9a400;border-radius:8px;background:#fff8e6">' +
+            "<div><b>" + escText(v.text) + "</b></div>" +
+            (vUrl && v.kind === "sms"
+              ? '<div style="margin-top:8px;font-size:13px;line-height:1.6">' +
+                "注意：这是 QQ <b>客户端</b>的验证页，票据只回传给 QQ 客户端；在浏览器/嵌入页里验证完也拿不到票据，" +
+                "进不了「发送/输入短信验证码」那一步。<br>" +
+                "请点下面的「<b>改为扫码登录</b>」——扫一次码之后这个号也能快登；" +
+                "或者先用桌面 QQ 登录一次这个号（完成设备验证），再回来点「重启实例」试密码登录。" +
+                "</div>"
+              : (vUrl
+                ? '<div style="margin-top:8px">' +
+                  '<button type="button" class="fd-btn fd-btn-primary" data-verify-open="1">在同一页打开验证页</button>' +
+                  '<span style="font-size:12px;margin-left:8px">验证完用浏览器「后退」回来，再点「重启实例」</span></div>' +
+                  '<iframe title="QQ 安全验证" src="' + escAttr(vUrl) + '" referrerpolicy="no-referrer" ' +
+                  'style="width:100%;height:520px;border:1px solid #e3e3e6;border-radius:8px;background:#fff;margin-top:8px"></iframe>' +
+                  '<div style="margin-top:6px;font-size:12px">如果点不动或验证后不跳转，用上面那个按钮在同一页打开。' +
+                  '<a href="' + escAttr(vUrl) + '" target="_blank" rel="noreferrer">新窗口打开</a></div>'
+                : "")) +
+            (st.note ? '<div style="margin-top:6px;font-size:12px">' + escText(st.note) + "</div>" : "") +
+            "</div>";
+          const openBtn = vBox.querySelector("[data-verify-open]");
+          if (openBtn && vUrl) {
+            openBtn.addEventListener("click", function () { window.location.href = vUrl; });
+          }
+        }
+      }
+
+      const qrSrc = (st.qr && st.qr.path)
+        ? ("/api/accounts/" + encodeURIComponent(st.uin || uin) + "/qr?token=" +
+           encodeURIComponent(token()) + "&rev=" + encodeURIComponent(st.qr.rev || Math.floor((st.qr.age || 0) / 10)))
+        : "";
+      if (qrSrc !== lastQrSrc || (qrSrc && qBox.querySelector("img")?.complete && !qBox.querySelector("img").naturalWidth)) {
+        lastQrSrc = qrSrc;
+        qBox.innerHTML = qrSrc
+          ? '<img alt="二维码" style="max-width:240px;border-radius:8px" src="' + qrSrc + '">' +
+            (st.qr.link ? '<div style="word-break:break-all;font-size:12px;margin-top:6px">' + escText(st.qr.link) + "</div>" : "")
+          : "";
+      }
+    };
+    let loading = false;
+    const poll = function () {
+      if (!body.isConnected) { stop(); return; }
+      if (loading) return;
+      loading = true;
+      api("/api/accounts/" + encodeURIComponent(uin) + "/login").then(function (st) {
+        if (!body.isConnected) { stop(); return; }
+        if (st && st.ok !== false) paint(st);
+        else $('[data-login="state"]', body).textContent = st?.error || "无法读取登录状态";
+        if (st && st.state === "online") { stop(); refreshAccountEntries(true); }
+      }).catch(function () {
+        $('[data-login="state"]', body).textContent = "无法查询，请检查连接";
+      }).finally(function () { loading = false; });
+    };
+    const resumePoll = function () {
+      if (!body.isConnected) return;
+      stop();
+      timer = setInterval(poll, 2500);
+      poll();
+    };
+    modal({ title: "登录 " + uin, body: body, footer: true, buttons: [
+      { text: "重新出码", onClick: function () {
+          api("/api/accounts/" + encodeURIComponent(uin) + "/force_qr", { body: {} })
+            .then(function (r) { toast(!r || r.ok === false ? (r?.error || "失败") : "已重启，等新码"); resumePoll(); });
+        } },
+      { text: "改为扫码登录", onClick: function () {
+          api("/api/accounts/" + encodeURIComponent(uin) + "/password",
+              { body: { password: "", login_mode: "qr" } })
+            .then(function (r) {
+              if (!r || r.ok === false) { toast((r && r.error) || "切换失败"); return; }
+              toast("已改为扫码登录，正在出码"); resumePoll();
+            });
+        } },
+      { text: "重启实例", onClick: function () {
+          api("/api/accounts/" + encodeURIComponent(uin) + "/restart", { body: {} })
+            .then(function (r) { toast(!r || r.ok === false ? (r?.error || "失败") : "已重启"); resumePoll(); });
+        } },
+      { text: "关闭", kind: "primary", onClick: function () { stop(); closeModal(); } },
+    ] });
+    resumePoll();
+  }
+
+  const LOGIN_TEXT = {
+    online: "在线", online_no_hub: "已登录（等待反连）", waiting_qr: "等待扫码",
+    scanned: "已扫码，请在手机 QQ 确认", connecting: "已确认，等待协议连接",
+    qr_retry: "旧码已失效，等待新码", retrying: "协议异常退出，守护正在重试",
+    account_mismatch: "扫码账号不匹配，请用本账号重新扫码",
+    starting: "启动中", failed: "登录失败", stopped: "未运行", duplicate_wait: "号在别处在线，等待中",
+    need_verify: "需要验证", offline: "离线",
+  };
+
+  function openPassword(uin) {
+    const body = document.createElement("div");
+    body.innerHTML =
+      '<label class="fd-field"><span class="fd-field-label">新密码（只存 MD5；留空则改为扫码登录）</span><input type="password" data-pw="password" autocomplete="new-password"></label>' +
+      '<label class="fd-field"><span class="fd-field-label">登录方式</span><select data-pw="mode"><option value="password">密码登录</option><option value="qr">扫码登录</option></select></label>' +
+      '<label class="fd-field"><span class="fd-field-label">失败时允许扫码</span><select data-pw="fallback"><option value="1">允许（推荐）</option><option value="0">不允许</option></select></label>' +
+      '<p class="fd-hint">保存后会重启这个号的实例。密码不会出现在日志和接口回包里。</p>';
+    modal({ title: "改密码 " + uin, body: body, buttons: [
+      { text: "取消", onClick: closeModal },
+      { text: "保存并重启", kind: "primary", onClick: function () {
+          const pw = ($('[data-pw="password"]', body).value || "");
+          const mode = $('[data-pw="mode"]', body).value;
+          if (mode === "password" && !pw) { toast("密码登录要填密码"); return; }
+          api("/api/accounts/" + encodeURIComponent(uin) + "/password", { body: {
+            password: pw, login_mode: mode,
+            qr_fallback: $('[data-pw="fallback"]', body).value === "1",
+          } }).then(function (r) {
+            if (!r || r.ok === false) { toast((r && r.error) || "保存失败"); return; }
+            closeModal(); toast("已保存并重启"); openLogin(uin);
+          });
+        } },
     ] });
   }
 
+  // 导入已有fishauto协议端实例
+  function openImportHomes() {
+    const body = document.createElement("div");
+    body.innerHTML = '<p class="fd-hint">扫描本机已有的协议端实例，接管会将实例目录和登录状态复制到程序目录。</p><div data-list-homes></div>';
+    const host = $("[data-list-homes]", body);
+    const paint = function (items) {
+      host.innerHTML = "";
+      if (!items.length) { host.textContent = "没扫到可接管的实例"; return; }
+      items.forEach(function (it) {
+        const row = document.createElement("div");
+        row.className = "li";
+        row.innerHTML = "<span>" + it.uin + " · " + (it.managed ? "包内" : it.home) +
+          (it.configured ? "（已在列表）" : "") + "</span>";
+        const b = document.createElement("button");
+        b.className = "fd-btn";
+        b.type = "button";
+        b.textContent = "接管";
+        b.disabled = !!it.configured;
+        b.addEventListener("click", function () {
+          api("/api/anchor/adopt", { body: { uin: it.uin, src: it.home } }).then(function (r) {
+            if (!r || r.ok === false) { toast((r && r.error) || "接管失败"); return; }
+            toast("已接管，重启程序后按新端口重连");
+            closeModal();
+            refreshConfig(true); refreshAccountEntries(true);
+          });
+        });
+        row.appendChild(b);
+        host.appendChild(row);
+      });
+    };
+    api("/api/anchor/scan").then(function (r) {
+      paint((r && r.homes) || []);
+    });
+    modal({ title: "导入已有fishauto协议端实例", body: body, buttons: [{ text: "关闭", onClick: closeModal }] });
+  }
+
+  // 自定义 UI
   function uiTokenQuery() {
     return token() ? "?token=" + encodeURIComponent(token()) : "";
   }
@@ -1761,6 +2032,48 @@
     }).catch(function () {});
   }
 
+  function snowlumaSavedDir() {
+    try { return localStorage.getItem(SL_DIR_KEY) || ""; } catch (e) { return ""; }
+  }
+
+  function setSnowlumaSavedDir(dir) {
+    try {
+      if (dir) localStorage.setItem(SL_DIR_KEY, dir);
+      else localStorage.removeItem(SL_DIR_KEY);
+    } catch (e) {}
+  }
+
+  function refreshSnowluma(force, dir) {
+    if (S.snowluma && !force) return Promise.resolve(S.snowluma);
+    const path = dir === undefined ? snowlumaSavedDir() : String(dir || "").trim();
+    const q = path ? "?dir=" + encodeURIComponent(path) : "";
+    return api("/api/snowluma/scan" + q).then(function (r) {
+      if (r && r.ok !== false) { S.snowluma = r; return r; }
+      if (path) {
+        // 保存的目录失效时回到自动探测，避免页面永远空白
+        setSnowlumaSavedDir("");
+        return api("/api/snowluma/scan").then(function (r2) {
+          if (r2 && r2.ok !== false) { S.snowluma = r2; return r2; }
+          return null;
+        });
+      }
+      return null;
+    }).catch(function () { return null; });
+  }
+
+  function scanSnowlumaDir(dir) {
+    dir = String(dir || "").trim();
+    const q = dir ? "?dir=" + encodeURIComponent(dir) : "";
+    return api("/api/snowluma/scan" + q).then(function (r) {
+      if (!r || r.ok === false) {
+        throw new Error((r && r.error) || "扫描失败");
+      }
+      setSnowlumaSavedDir(dir);
+      S.snowluma = r;
+      return r;
+    });
+  }
+
   function refreshLogs() {
     const preset = encodeURIComponent(S.logPreset || "key");
     const source = encodeURIComponent(S.logSource || "backend");
@@ -1865,12 +2178,193 @@
     const body = Object.assign({ action: action, uin: S.uin }, extra || {});
     return api("/api/action", { body: body }).then(function (res) {
       if (!res || res.ok === false) toast((res && res.error) || "操作失败");
-      else toast("已发送：" + action);
+      else toast(res.message || "已发送：" + action);
       if (action === "set_mode" || action === "enable" || action.indexOf("dry_") === 0 || action === "disable") {
         refreshConfig(true);
       }
       return refreshStatus(true);
     }).catch(function () { toast("网络错误"); refreshStatus(true); });
+  }
+
+  function snowlumaAccount(uin) {
+    const list = (S.snowluma && S.snowluma.accounts) || [];
+    return list.filter(function (a) { return String(a.uin) === String(uin); })[0] || null;
+  }
+
+  function snowlumaDirs() {
+    return (S.snowluma && S.snowluma.dirs) || [];
+  }
+
+  function addAccountFromSnowluma(uin, dir) {
+    return api("/api/accounts", { body: { op: "add", uin: uin, configure: true } })
+      .then(function (res) {
+        if (!res || res.ok === false) { toast((res && res.error) || "添加失败"); return; }
+        const e = res.entry || {};
+        S.uin = uin;
+        localStorage.setItem(UIN_KEY, uin);
+        toast("已添加 " + uin + "：端口 " + (e.port || "?") + "，token " +
+              (e.token || "?") + "；重启 SnowLuma 生效");
+        refreshAccountEntries(true);
+        refreshConfig(true);
+        refreshStatus();
+      })
+      .catch(function (e) { toast(String(e.message || e), 3200); });
+  }
+
+  function configureSnowluma(uin, dir) {
+    return api("/api/snowluma/configure", { body: { uin: uin, dir: dir || undefined } })
+      .then(function (res) {
+        if (!res || res.ok === false) { toast((res && res.error) || "写入配置失败"); return; }
+        toast("已写入 " + (res.file || "SnowLuma 反连配置") + "；重启 SnowLuma 生效");
+        refreshSnowluma(true);
+      })
+      .catch(function (e) { toast(String(e.message || e), 3200); });
+  }
+
+  function restartSnowluma(dir) {
+    if (!confirm("确定重启 SnowLuma？（会短暂断开所有账号）")) return;
+    api("/api/snowluma/restart", { body: { dir: dir || undefined } })
+      .then(function (res) {
+        if (!res || res.ok === false) { toast((res && res.error) || "重启失败"); return; }
+        toast("SnowLuma 重启中");
+      })
+      .catch(function (e) { toast(String(e.message || e), 3200); });
+  }
+
+  function snowlumaRow(a, body) {
+    const row = document.createElement("div");
+    row.className = "li";
+    row.style.display = "flex";
+    row.style.alignItems = "center";
+    row.style.gap = "8px";
+    row.style.flexWrap = "wrap";
+    const info = document.createElement("span");
+    info.className = "v";
+    info.style.flex = "1";
+    info.textContent = a.uin + " · " + (a.configured ? "已接入" : "未接入") +
+      (a.snowluma_dir ? " · " + a.snowluma_dir : "");
+    row.appendChild(info);
+    if (!a.configured) {
+      const add = document.createElement("button");
+      add.type = "button";
+      add.className = "fd-btn";
+      add.textContent = "添加账号";
+      add.addEventListener("click", function () { addAccountFromSnowluma(a.uin, a.snowluma_dir); });
+      row.appendChild(add);
+    }
+    if (a.configured) {
+      const cfg = document.createElement("button");
+      cfg.type = "button";
+      cfg.className = "fd-btn";
+      cfg.textContent = "写入配置";
+      cfg.addEventListener("click", function () { configureSnowluma(a.uin, a.snowluma_dir); });
+      row.appendChild(cfg);
+    }
+    body.appendChild(row);
+  }
+
+  function openSnowluma(uin) {
+    Promise.all([refreshSnowluma(true), refreshAccountEntries(true)]).then(function () {
+      const body = document.createElement("div");
+      body.className = "fd-accounts-form";
+      body.style.display = "grid";
+      body.style.gap = "8px";
+      const dirs = snowlumaDirs();
+      const manual = document.createElement("div");
+      manual.style.display = "flex";
+      manual.style.gap = "8px";
+      manual.style.flexWrap = "wrap";
+      const dirInput = document.createElement("input");
+      dirInput.type = "text";
+      dirInput.style.flex = "1";
+      dirInput.style.minWidth = "220px";
+      dirInput.placeholder = "手动指定 SnowLuma 目录，例如 D:\\SnowLuma-v2.2.1-win-x64-lite";
+      dirInput.value = snowlumaSavedDir() || dirs[0] || "";
+      const scanDirBtn = document.createElement("button");
+      scanDirBtn.type = "button";
+      scanDirBtn.className = "fd-btn";
+      scanDirBtn.textContent = "扫描此目录";
+      scanDirBtn.addEventListener("click", function () {
+        scanSnowlumaDir(dirInput.value).then(function (r) {
+          toast("已扫描：" + ((r.dirs || []).join("；") || "未找到目录"));
+          closeModal();
+          openSnowluma(uin);
+        }).catch(function (e) { toast(String(e.message || e), 3200); });
+      });
+      manual.append(dirInput, scanDirBtn);
+      body.appendChild(manual);
+      const hint = document.createElement("p");
+      hint.className = "fd-hint";
+      hint.textContent = dirs.length
+        ? ("SnowLuma 目录：" + dirs.join("；"))
+        : "未找到 SnowLuma 目录";
+      body.appendChild(hint);
+      if (uin) {
+        const entry = entryOf(uin);
+        const a = snowlumaAccount(uin);
+        const info = document.createElement("p");
+        info.className = "fd-hint";
+        info.textContent = entry
+          ? ("反连地址：ws://" + (entry.host || "127.0.0.1") + ":" + entry.port +
+             (entry.path || "/ws") + (entry.has_token ? "（token 已配置）" : "（无 token）"))
+          : "该账号还没加入本控制台";
+        body.appendChild(info);
+        const status = document.createElement("p");
+        status.className = "fd-hint";
+        status.textContent = a
+          ? ("SnowLuma：" + (a.configured ? "已接入" : "未接入") +
+             (a.snowluma_dir ? " · " + a.snowluma_dir : ""))
+          : "未在 SnowLuma 扫描列表中找到（请确认 SnowLuma 已登录/注入）";
+        body.appendChild(status);
+        if (entry) {
+          const cfg = document.createElement("button");
+          cfg.type = "button";
+          cfg.className = "fd-btn fd-btn-primary";
+          cfg.textContent = "写入/合并 SnowLuma 反连配置";
+          cfg.addEventListener("click", function () {
+            configureSnowluma(uin, (a && a.snowluma_dir) || dirs[0]);
+          });
+          body.appendChild(cfg);
+          const restart = document.createElement("button");
+          restart.type = "button";
+          restart.className = "fd-btn";
+          restart.textContent = "重启 SnowLuma";
+          restart.addEventListener("click", function () {
+            restartSnowluma((a && a.snowluma_dir) || dirs[0]);
+          });
+          body.appendChild(restart);
+        }
+      } else {
+        const accounts = (S.snowluma && S.snowluma.accounts) || [];
+        if (!accounts.length) {
+          const p = document.createElement("p");
+          p.className = "fd-hint";
+          p.textContent = "没有扫到 SnowLuma 账号；确认 SnowLuma 已登录并注入 onebot_*.json。";
+          body.appendChild(p);
+        } else {
+          accounts.forEach(function (a) { snowlumaRow(a, body); });
+        }
+        const restart = document.createElement("button");
+        restart.type = "button";
+        restart.className = "fd-btn";
+        restart.textContent = "重启 SnowLuma";
+        restart.addEventListener("click", function () { restartSnowluma(dirs[0]); });
+        body.appendChild(restart);
+      }
+      modal({
+        title: uin ? ("SnowLuma · " + uin) : "SnowLuma 扫描/配置",
+        body: body,
+        buttons: [
+          {
+            text: "重新扫描",
+            onClick: function () {
+              refreshSnowluma(true).then(function () { closeModal(); openSnowluma(uin); });
+            },
+          },
+          { text: "关闭", onClick: closeModal },
+        ],
+      });
+    });
   }
 
   function downloadLogs() {
@@ -2027,6 +2521,34 @@
     global_config: openGlobalConfig,
     item_list: function (el) { openItemList(el.dataset.uin || S.uin); },
     add_account: addAccountModal,
+    login_account: function (el) { openLogin(el.dataset.uin || S.uin); },
+    restart_account: function (el) {
+      const uin = el.dataset.uin || S.uin;
+      api("/api/accounts/" + encodeURIComponent(uin) + "/restart", { body: {} })
+        .then(function (r) { toast(!r || r.ok === false ? (r?.error || "重启失败") : "已重启"); });
+    },
+    switch_protocol: function (el) {
+      const uin = el.dataset.uin || S.uin;
+      const entry = entryOf(uin) || {};
+      const target = entry.protocol === "anchor" ? "snowluma" : "anchor";
+      const label = target === "snowluma" ? "SnowLuma" : "fishauto协议端";
+      if (!confirm("把账号 " + uin + " 切到 " + label +
+                   "？会先停止当前协议端实例并断开旧连接，账号配置保留。")) return;
+      api("/api/accounts", { body: { op: "switch", uin: uin, target: target } })
+        .then(function (r) {
+          if (!r || r.ok === false) {
+            toast((r && r.error) || "切换失败");
+            return;
+          }
+          const result = r.result || {};
+          const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+          toast("已切到 " + label + (warnings.length ? "（" + warnings[0] + "）" : ""));
+          refreshStatus();
+          refreshAccountEntries(true);
+        }).catch(function () { toast("网络错误，切换未执行"); });
+    },
+    password_account: function (el) { openPassword(el.dataset.uin || S.uin); },
+    import_homes: openImportHomes,
     import_ui: importUi,
     import_update: importUpdate,
     cloud_update: function () {
@@ -2034,6 +2556,7 @@
     },
     reset_ui: function () { setActiveUi("", true); },
     remove_account: function (el) { removeAccount(el.dataset.uin || S.uin); },
+    snowluma: function (el) { openSnowluma(el.dataset.uin || ""); },
     download_logs: downloadLogs,
     local_cleanup: function () {
       if (!confirm("清理 fish-meow 本地缓存（旧图片/导出/1小时外日志）？不会动 QQ 聊天数据库。")) return;
@@ -2069,6 +2592,15 @@
               refreshStatus();
             }).catch(function () { toast("网络错误，清理未执行"); });
         }).catch(function () { toast("网络错误，扫描未执行"); });
+    },
+    deep_cleanup: function () {
+      if (!confirm("深度清理会停止 QQ/SnowLuma 并清空 QQ 本地聊天数据库（不影响登录/设置），确定继续？")) return;
+      api("/api/maintenance/deep", { body: { dry_run: false } })
+        .then(function (r) {
+          if (!r || r.ok === false) { toast((r && r.error) || "深度清理失败"); return; }
+          toast("深度清理已执行，QQ 可能需要手动重新登录");
+          refreshStatus();
+        }).catch(function () { toast("网络错误，清理未执行"); });
     },
     reel_add_one: function () { reelAdd(false); },
     reel_add_many: function () { reelAdd(true); },
