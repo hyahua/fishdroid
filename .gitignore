@@ -16,3 +16,15 @@ __pycache__/
 *.key
 *.keystore
 *.jks
+
+# 本地开发与运行时产生的文件
+.pytest_cache/
+.coverage
+htmlcov/
+node_modules/
+/plugins/
+/plugin-data/
+/anchor-homes/
+/anchor-runtime/
+/qq/
+/venv/
