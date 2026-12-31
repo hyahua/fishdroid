@@ -1,6 +1,6 @@
 # 文档导航
 
-[项目首页](../README.md) · [本次更新](更新日志-8.0.0.md) · [历史更新索引](releases/README.md)
+[项目首页](../README.md) · [本次更新](更新日志-8.0.1.md) · [历史更新索引](releases/README.md)
 
 ## 使用控制台
 

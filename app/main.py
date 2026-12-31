@@ -36,7 +36,7 @@ from .auto_shop import ShopMixin
 from .plugin_api5 import Pipeline
 from .fast_events import Hubs
 
-VERSION = "8.0.0"
+VERSION = "8.0.1"
 
 # 旧安装器保留平台 schema，热更在内存中补上相同的账号字段。
 ACCOUNT_SCHEMA_ADDITIONS = {
@@ -53,17 +53,17 @@ ACCOUNT_SCHEMA_ADDITIONS = {
         "description": "批量补充体力",
         "type": "bool",
         "default": False,
-        "hint": "体力不足时，小药优先，逐瓶等待确认。只用允许自动使用的体力药。",
+        "hint": "体力不足时优先连用凝露、温石、东方蛇油、潮息，逐瓶等回执。没有合适的小药时，沉眠盐、归墟髓按原规则单瓶使用。",
         "account_label": "批量补充体力",
         "account_widget": "bool",
         "account_order": 43
     },
     "stamina_batch_target": {
-        "description": "补充到（1～999，含当前体力）",
+        "description": "小药补充到（1～999，含当前体力）",
         "type": "int",
         "default": 100,
-        "hint": "尽量接近目标，无法刚好补到时停在目标以内。超过实际体力上限仍需溢出许可。",
-        "account_label": "补充到（1～999，含当前体力）",
+        "hint": "目标只限制小药。大药可以超过这个目标，仍需遵守保留数量和游戏体力上限，超出游戏上限需允许溢出。",
+        "account_label": "小药补充到（1～999，含当前体力）",
         "account_widget": "int",
         "account_order": 44
     }

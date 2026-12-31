@@ -140,6 +140,120 @@ class Batch(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(p._potion_batches)
         self.assertTrue(p._state["cast_pending"])
 
+    async def test_single_salt_outside_batch_target_and_starhole(self):
+        await self.install(self.native())
+        p = self.p
+        p.fishing_mode = lambda: "starhole"
+        p.starhole_phase = lambda: "invert"
+        p._state.update(stamina=5, stamina_max=150)
+        salt = self.add(15,1)
+        self.set_rule(A,15,reserve=1)
+        self.assertFalse(p._has_usable_stamina_items())
+        salt["held"] = 2
+        self.assertTrue(p._has_usable_stamina_items())
+        self.assertTrue(p._item_work_available({}))
+        task = asyncio.create_task(p._decide({},allow_refresh=False))
+        try:
+            await self.receipt(15, 1)
+            self.assertFalse(p._potion_batches)
+            self.assertTrue(await asyncio.wait_for(task,2))
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+        self.assertEqual((p._state["stamina"],salt["held"]), (125,1))
+        self.hub.send_group_msg.assert_awaited_once()
+
+    async def test_single_marrow_respects_plugin_overflow_and_reserve(self):
+        await self.install(self.native())
+        p = self.p
+        row = self.add(16,2)
+        p.cmd_use = AsyncMock(return_value=True)
+        self.set_rule(A,16,reserve=1,overflow=False)
+        self.assertFalse(await p._try_stamina_potion())
+        self.set_rule(A,16,reserve=1,overflow=True)
+        with patch.dict(p._state,stamina_overflow_used=True):
+            self.assertFalse(await p._try_stamina_potion())
+        self.assertTrue(await p._try_stamina_potion())
+        p.cmd_use.assert_awaited_once_with("16")
+        self.assertEqual((p._state["stamina"],row["held"]), (250,1))
+        self.assertTrue(p._state["stamina_overflow_used"])
+        self.assertTrue(p._state["cast_pending"])
+
+    async def test_large_target_never_batches_large_potions(self):
+        p = self.p
+        p.conf.update(stamina_batch_target=600)
+        p._state["stamina_max"] = 620
+        salt = self.add(15,3)
+        self.add(16,2)
+        p.cmd_use = AsyncMock(return_value=True)
+        self.assertTrue(await p._try_stamina_potion())
+        p.cmd_use.assert_awaited_once_with("15")
+        self.assertEqual((p._state["stamina"],salt["held"]), (130,2))
+
+    async def test_mixed_bag_only_batches_small_potions(self):
+        p = self.p
+        p.conf.update(stamina_batch_target=400)
+        p._state["stamina_max"] = 500
+        salt = self.add(15,2)
+        self.add(16,1)
+        self.add(6,2)
+        self.add(14,1)
+        p.cmd_use = AsyncMock(return_value=True)
+        p.cmd_bag = AsyncMock()
+        self.assertTrue(await p._decide({},allow_refresh=False))
+        self.assertEqual([c.args[0] for c in p.cmd_use.await_args_list], ["6","6","14"])
+        self.assertEqual((p._state["stamina"],salt["held"]), (110,2))
+        p.cmd_bag.assert_not_awaited()
+
+    async def test_small_reserve_does_not_block_single_large_potion(self):
+        await self.install(self.native())
+        p = self.p
+        self.add(6,1)
+        self.set_rule(A,6,reserve=1)
+        self.add(15,2)
+        p.cmd_use = AsyncMock(return_value=True)
+        self.assertTrue(await p._try_stamina_potion())
+        p.cmd_use.assert_awaited_once_with("15")
+
+    async def test_no_fallback_after_veto_and_single_respects_hooks(self):
+        p = self.p
+        self.add(15,2)
+        small = self.add(6,1)
+        p.cmd_use = AsyncMock(return_value=True)
+        self.h.subs.update(before_item_plan=["mock"], before_item_use=["mock"])
+        self.h.dispatch = AsyncMock(side_effect=[dict(items=[]),dict(items=[]),{},dict(block=True)])
+        self.assertFalse(await p._try_stamina_potion())
+        small["held"] = 0
+        self.assertFalse(await p._try_stamina_potion())
+        self.assertFalse(await p._try_stamina_potion())
+        self.assertEqual(self.h.dispatch.await_count,4)
+        p.cmd_use.assert_not_awaited()
+
+    async def test_single_stock_validation_and_game_cap(self):
+        p = self.p
+        salt = self.add(15,2)
+        p.cmd_use = AsyncMock(return_value=True)
+        with patch.dict(p._state,stamina_max=100):
+            self.assertFalse(await p._try_stamina_potion())
+        with patch.dict(salt,effect=item_catalog.get(6)[3]):
+            self.assertFalse(await p._try_stamina_potion())
+        p._state["items"].append(dict(salt))
+        self.assertFalse(await p._try_stamina_potion())
+        p.cmd_use.assert_not_awaited()
+
+    async def test_single_timeout_blocks_another_potion_same_cast(self):
+        p = self.p
+        self.add(15,1)
+        real = asyncio.wait_for
+        async def short(future, timeout):
+            return await real(future, .03 if timeout >= 20 else timeout)
+        with patch.object(asyncio,"wait_for", short):
+            self.assertFalse(await p._try_stamina_potion())
+            self.add(6,2)
+            self.assertFalse(await p._decide({},allow_refresh=False))
+        self.assertEqual(p._state["stamina"],10)
+        self.hub.send_group_msg.assert_awaited_once()
+
     async def test_reserve_cooldown_and_daily(self):
         await self.install(self.native())
         p = self.p
@@ -260,6 +374,7 @@ class Batch(unittest.IsolatedAsyncioTestCase):
         p = self.p
         self.add(6,4)
         self.add(13,4)
+        self.add(15,2)
         real = asyncio.wait_for
         async def short(future, timeout):
             return await real(future, .03 if timeout >= 20 else timeout)

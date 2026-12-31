@@ -9,6 +9,10 @@ from .managed_items import current_stage
 from .state import PHASE_WAIT_BITE
 
 
+# 凝露、温石、东方蛇油、潮息。调高批量目标也不能把大药变成连用药。
+BATCH_POTIONS = frozenset({"6", "13", "1", "14"})
+
+
 class BatchIdentity(NamedTuple):
     uid: str
     group: str
@@ -81,10 +85,13 @@ class PotionBatchMixin:
                 and self._state.get("phase") != PHASE_WAIT_BITE and not self._active_free_cast_id()
                 and self.effective_mode() != "rotate" and not self._bag_is_stale())
 
-    def _dose(self, item, stamina, cap):
-        """Read fresh stock and limits without calling _item_allowed recursively."""
+    def _is_batch_potion(self, item):
+        return str(item.get("id")) in BATCH_POTIONS and self.stamina_batch_enable
+
+    def _verified_potion_gain(self, item):
+        """Both routes require one unambiguous bag row and the catalog gain."""
         iid = str(item.get("id"))
-        if (stamina is None or stamina < 0 or not cap or item_catalog.action(iid) != "restore_stamina"
+        if (item_catalog.action(iid) != "restore_stamina"
                 or self._item_mode(iid) != "use" or self._is_active_now(item) or self._guard_active(iid)
                 or self._find_item(iid) is not item or
                 sum(str(i.get("id")) == iid for i in self._state.get("items") or []) != 1):
@@ -97,7 +104,16 @@ class PotionBatchMixin:
         if (info.get("kind") != "restore" or type(gain) not in (int, float) or gain <= 0
                 or gain != parser.parse_effect(item_catalog.get(iid)[3])["values"]["stamina"]):
             return None
-        gain = int(gain)
+        return int(gain)
+
+    def _dose(self, item, stamina, cap):
+        """Read fresh small-potion stock and limits without calling _item_allowed recursively."""
+        if stamina is None or stamina < 0 or not cap or not self._is_batch_potion(item):
+            return None
+        gain = self._verified_potion_gain(item)
+        if gain is None:
+            return None
+        iid, held = str(item["id"]), item["held"]
         uid = self._current_uin()
         source = self._item_extension()
         rule = self._policy()["items"].get(iid, {})

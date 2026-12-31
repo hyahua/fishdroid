@@ -119,8 +119,9 @@ class ItemDecision:
                 if self._cooldown_skip_needed():
                     return True
             elif info.get("kind") == "restore" and "stamina" in (info.get("targets") or []):
-                if not self.stamina_batch_enable or self._dose(item, self._estimated_stamina(),
-                                                               self._effective_stamina_max()):
+                if not self.stamina_batch_enable or self._best_stamina_item(
+                        [item], self._estimated_stamina(), self._effective_stamina_max(),
+                        self._cast_cost(), allow_without_shortage=True):
                     return True
         return False
 
@@ -317,7 +318,7 @@ class ItemDecision:
             list(items.values()), stamina, stamina_max, cost
         )
 
-        batch = self.stamina_batch_enable and best_stamina is not None
+        batch = best_stamina is not None and self._is_batch_potion(best_stamina[0])
         if batch:
             batch_identity = self._batch_identity()
             batch_choices = self._batch_choices({str(i):row for i,row in items.items()}, int(stamina), stamina_max)

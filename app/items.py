@@ -1309,11 +1309,17 @@ class ItemsMixin(ItemDecision, PotionBatchMixin):
             return None
 
         if self.stamina_batch_enable:
+            if stamina < 0 or not self.stamina_batch_target:
+                return None
             rows = {str(row["id"]):row for row in items if "id" in row}
             choices = self._batch_choices(rows, stamina, stamina_max)
             from .potion_batch import first_potion
             key = first_potion(choices, stamina, stamina_max, self.stamina_batch_target)
-            return (rows[key], choices[key][0]) if key else None
+            if key:
+                return rows[key], choices[key][0]
+            # 仅在规划时没有合适的小药才走单瓶。小药不能借单瓶路径越过批量目标。
+            items = [row for row in items if not self._is_batch_potion(row)
+                     and self._verified_potion_gain(row) is not None]
 
         allow_overflow = (
             self.stamina_overflow_enable
@@ -1455,8 +1461,10 @@ class ItemsMixin(ItemDecision, PotionBatchMixin):
             self._log_event("[体力药] 背包查询发送失败，用过期快照继续决策")
 
         if self.stamina_batch_enable:
-            if self._active_free_cast_id() or self._bag_is_stale():
+            if (self._active_free_cast_id() or self._bag_is_stale() or self.dry_run
+                    or not self.enabled or self._state.get("phase") == PHASE_WAIT_BITE):
                 return False
+        if self._is_batch_potion(best[0]):
             rows = {str(row["id"]):row for row in items if "id" in row}
             choices = self._batch_choices(rows, int(stamina), stamina_max)
             identity = self._batch_identity()
@@ -1473,7 +1481,10 @@ class ItemsMixin(ItemDecision, PotionBatchMixin):
 
         host=getattr(self,"plugins",None)
         uid=self._current_uin()
-        if host and host.provider("stamina",uid,self.group_a):
+        single_fallback = self.stamina_batch_enable
+        provider = host and host.provider("stamina",uid,self.group_a)
+        filter_plan = single_fallback and host and "before_item_plan" in host.subs
+        if provider or filter_plan:
             choices={}
             for row in items:
                 if str(row.get("id"))=="104":
@@ -1481,12 +1492,30 @@ class ItemsMixin(ItemDecision, PotionBatchMixin):
                 choice=self._best_stamina_item([row],stamina,stamina_max,cost,allow_without_shortage=allow_without_shortage)
                 if choice:
                     choices[str(row["id"])]=choice
+            if filter_plan:
+                result = await host.dispatch("before_item_plan", uid, {"items": list(choices)})
+                choices = {k:choices[k] for k in result.get("items", choices) if k in choices}
+                if not choices:
+                    return False
+                best = choices.get(str(best[0]["id"]), next(iter(choices.values())))
+        if provider:
             decision=await host.decide("stamina",uid,self.group_a,stamina=stamina,cap=stamina_max,cost=cost,
                                        candidates={k:v[1] for k,v in choices.items()},suggested=str(best[0]["id"]))
             if decision.get("item")=="skip":
                 return False
             best=choices.get(decision.get("item"),best)
         item, gain = best
+        if single_fallback:
+            if host and "before_item_use" in host.subs:
+                if (await host.dispatch("before_item_use", uid, {"item":str(item["id"])})).get("block"):
+                    return False
+            if (not self.stamina_batch_enable or not self.enabled or not self.item_use_enabled
+                    or self._state.get("phase") == PHASE_WAIT_BITE or self._active_free_cast_id()
+                    or self._bag_is_stale() or self._estimated_stamina() != stamina
+                    or self._effective_stamina_max() != stamina_max
+                    or not self._best_stamina_item([item], stamina, stamina_max, self._cast_cost(),
+                                                   allow_without_shortage=allow_without_shortage)):
+                return False
         self._state["potion_try_ts"] = time.time()
         self._save_state()
         self._log_event(

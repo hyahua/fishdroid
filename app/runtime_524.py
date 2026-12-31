@@ -566,7 +566,8 @@ class RuntimeMixin:
             pending = self._receipts.get(uid)
             if self.dry_run or not pending:
                 return self.dry_run
-            if uid in self._potion_batches or self._potion_stock(item_id) is not None:
+            if (uid in self._potion_batches or self._potion_stock(item_id) is not None
+                    or self.stamina_batch_enable and item_catalog.action(item_id) == "restore_stamina"):
                 # 指令已发，回执迟到或超时时也不能在同一竿补发另一瓶。
                 self._state["potion_sent_cast"] = self._state.get("last_cast_ts") or 0
                 self._save_state()
