@@ -124,6 +124,8 @@
             r.mode === "discard" ? "仅丢弃，不自动使用" : "仅手动，自动永不使用") :
           r.source === "account" ? "账号覆盖" :
           r.source === "global" ? "全局" : r.source === "hard" ? "硬锁" : "默认";
+        source += (scope === "account" && Number.isInteger(r.held) ? ' · 持有 '+r.held+'/' : ' · 持有上限 ') +
+          (Number.isInteger(r.total) ? r.total : '未知');
         var inherit = scope === "account" && r.source === "account"
           ? '<small><button class="il-inherit" data-role="inherit" data-id="' + r.id + '">恢复继承</button></small>' : "";
         html += '<tr data-id="' + r.id + '">' +

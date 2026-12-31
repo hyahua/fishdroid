@@ -162,7 +162,7 @@ def custom_results(host, name, event, uid, data, settings, imports=None):
 
 
 # Scalar definitions operate only on already-authorized event snapshots.
-CAPABILITIES = {"snapshot_scheduler":1, "host_bindings":1, "query_identity":1,"item_rules":2, "item_mode_options":1, "item_context":2, "custom_api":1, "api_sharing":1,
+CAPABILITIES = {"snapshot_scheduler":1, "host_bindings":1, "query_identity":1,"item_rules":2, "item_mode_options":1, "item_reserve":1, "item_inventory":1, "item_context":2, "custom_api":1, "api_sharing":1,
                 "image_filter":1, "threshold_fallback":1, "group_reply_v2":2,
                 "report_targets_v3":3, "encounters":1, "group_switch":1, "shop_plan":1,
                 "api_definitions":1, "api_providers":1, "plugin_ui":1}
@@ -353,6 +353,11 @@ def register_bindings(m):
             if isinstance(rule, dict) and "version" in rule:
                 expected = {"version": 2, "source": "item_policy", "restore": "smallest_first",
                             "followups": ["guiyuan_twin", "wangji_weave_twin"]}
+                if "reserve_actions" in rule:
+                    from .managed_items import validate_toolbar
+                    check(m["requires_capabilities"].get("item_reserve") == 1, "请声明 item_reserve 1")
+                    validate_toolbar(rule["reserve_actions"])
+                    expected["reserve_actions"] = rule["reserve_actions"]
                 if "mode_options" in rule:
                     from .managed_items import compile_options
                     check(m["requires_capabilities"].get("item_mode_options") == 1,
@@ -373,6 +378,9 @@ def register_bindings(m):
             else:
                 check(rev == 1, "道具规则版本与声明不符")
                 native["item_rules"] = 1
+        if "item_reserve" in m.get("requires_capabilities", {}):
+            check(native.get("item_rules") == 2 and "reserve_actions" in m["item_rules"],
+                  "批量保留仅支持道具接管插件")
         if "item_mode_options" in m.get("requires_capabilities", {}):
             check(native.get("item_rules") == 2 and "mode_options" in m["item_rules"],
                   "模式选项只允许由道具接管插件声明")

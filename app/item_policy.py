@@ -343,7 +343,7 @@ class ItemPolicyStore:
                 mode, source, order = self.effective(policy_uin, iid)
                 live = items.get(str(iid)) or {}
                 held = live.get("held")
-                total = live.get("total")
+                total = item_catalog.hold_limit(iid) or live.get("total")
                 try:
                     uses_left = int(uses.get(str(iid)) or 0)
                 except (TypeError, ValueError):
@@ -368,6 +368,7 @@ class ItemPolicyStore:
                         "order": order,
                         "held": held,
                         "total": total,
+                        "hold_limit": item_catalog.hold_limit(iid),
                         "uses_left": uses_left,
                         "recent": [e for e in reversed(state.get("item_history", [])) if e.get("id") == str(iid)][:3],
                         "discard_pause": int(state.get("discard_failures", {}).get(str(iid),{}).get("until") or 0),
@@ -587,7 +588,9 @@ class CharmDiscardMixin:
         item = rows[0]
         held, total = item.get("held"), item.get("total")
         name = item_catalog.name_of(iid)
+        maximum = item_catalog.hold_limit(iid)
         if (not name or type(held) is not int or held <= 0
+                or (maximum and held > maximum)
                 or (total is not None and (type(total) is not int or held > total))
                 or item.get("name") != name or item.get("equipped") or item.get("name_only")
                 or item.get("ocr_name", name) != name or self._is_active_now(item)
@@ -619,7 +622,9 @@ class CharmDiscardMixin:
                 or self._bag_is_stale() or not 0 <= time.time() - req["bag"] <= 600):
             return False
         stock = self._discard_stock(iid)
-        return stock is not None and stock["held"] >= req["count"]
+        from .managed_items import discard_reserve
+        return (stock is not None and req["count"] > 0
+                and stock["held"] - discard_reserve(self, iid) >= req["count"])
 
     async def _send_chain(self, group_id, chain, *args, **kwargs):
         req = self._charm_send.get()
@@ -700,9 +705,14 @@ class CharmDiscardMixin:
                     limit = max(1, int(self._get("item_discard_batch_max", 20)))
                 except (ValueError, TypeError):
                     limit = 1
+                from .managed_items import discard_reserve
+                available = item["held"] - discard_reserve(self, iid)
+                if available <= 0:
+                    self._discard_skip(iid, "库存未超过保留数量")
+                    continue
                 req = dict(id=iid, name=item_catalog.name_of(iid), group=self.group_a,
                            bot=self.game_bot, started=time.monotonic(), ts=now, charm=charm,
-                           bag=s.get("last_bag_ts") or 0, count=1 if charm else min(limit,item["held"]))
+                           bag=s.get("last_bag_ts") or 0, count=1 if charm else min(limit,available))
                 if not self._discard_allowed(req):
                     self._discard_skip(iid, "背包已过期或当前阶段不允许丢弃")
                     continue

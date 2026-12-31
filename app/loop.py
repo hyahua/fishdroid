@@ -487,6 +487,14 @@ class LoopMixin:
                 )
                 self._expect = None
 
+        scans = getattr(self, "_bag_scans", {})
+        scan = scans.get(self._current_uin())
+        if scan and scan["number"] > 1:
+            if self._expect != "bag" and self._current_uin() not in getattr(self, "_reading_snapshots", ()):
+                scans.pop(self._current_uin(), None)
+            elif self._state.get("phase") != PHASE_WAIT_BITE:
+                return
+
         # 等咬钩是最高优先级：回执丢失/超时不能被签到、统计、丢弃、刷新链
         # 的 return 拖后。弱服务器上开始抛竿回执偶发丢失，120 秒没有回执就
         # 补收竿重试，而不是干等 300 秒。

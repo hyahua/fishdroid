@@ -1086,7 +1086,7 @@ def unpack(raw, root, engine, platform):
             require(api>=5 or key not in v5.CAPS,"接口需要 API 5")
             available = v4.CAPABILITIES.get(key,m.get("api_definitions",{}).get(key,m.get("api_providers",{}).get(key,{})).get("version",0))
             require(type(rev) is int and 1 <= rev <= available, "主程序或插件未提供所需接口 "+key[:60])
-            if key in ("item_rules","item_context"):require("read_bag" in m["permissions"])
+            if key in ("item_rules","item_context","item_inventory"):require("read_bag" in m["permissions"])
             if key in ("report_targets_v3","encounters"):require({"read_profile","read_stats"}<=set(m["permissions"]))
     v4.register_bindings(m)
     v5.validate(m)
@@ -2135,6 +2135,9 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             account.update({k:s.get(k) for k in ("phase", "cycle", "casts", "stamina", "last_cast_ts", "last_reel_ts")})
             if "read_policy" in perms:
                 account["policy"]={k:self.p._acc_get_for(uid,k,None) for k in v4.POLICIES}
+            if "read_bag" in perms and m.get("requires_capabilities",{}).get("item_inventory"):
+                from .managed_items import inventory
+                account["inventory"] = inventory(s)
             if "read_bag" in perms and isinstance(s.get("items"),list):
                 account["items"] = [{k:it.get(k) for k in ("id","name","held")} for it in (s.get("items") or [])[:300] if isinstance(it,dict)]
             if "read_effects" in perms:

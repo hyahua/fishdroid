@@ -185,16 +185,18 @@ def inherit(old,new):
     # A validated v2 choice list adds no operations. Predicate changes to existing
     # options still need approval, as do new permissions or an expanded context.
     if (old.get("bindings", {}).get("item_rules") == new.get("bindings", {}).get("item_rules") == 2
-            and "mode_options" in new.get("item_rules", {})):
+            and ("mode_options" in new.get("item_rules", {}) or "reserve_actions" in new.get("item_rules", {}))):
+        if "reserve_actions" in old["item_rules"] and "reserve_actions" not in new["item_rules"]:
+            return False
         from .managed_items import compile_options, DEFAULT_OPTIONS
         previous = compile_options(old["item_rules"].get("mode_options", DEFAULT_OPTIONS))
         updated = compile_options(new["item_rules"]["mode_options"])
         if any(updated.get(k) != v for k, v in previous.items()):
             return False
         def stripped(m):
-            return dict(m, item_rules={k:v for k,v in m["item_rules"].items() if k != "mode_options"},
+            return dict(m, item_rules={k:v for k,v in m["item_rules"].items() if k not in ("mode_options","reserve_actions")},
                         requires_capabilities={k:v for k,v in m["requires_capabilities"].items()
-                                               if k != "item_mode_options"})
+                                               if k not in ("item_mode_options","item_reserve")})
         old, new = stripped(old), stripped(new)
     if any(new.get("requires_capabilities",{}).get(k,0)>old.get("requires_capabilities",{}).get(k,0)
            for k in new.get("requires_capabilities",{})):
@@ -450,7 +452,11 @@ class Runtime:
               "rotate_harvests_since_record","expect","values_ts")
         if "read_bag" in self.h.entries[n]["permissions"]:
             keys+=("items",)
-        return dict(**{k:state.get(k) for k in keys},domain=self.domain(u),
+        extra = {}
+        if "items" in keys and self.h.entries[n].get("requires_capabilities",{}).get("item_inventory"):
+            from .managed_items import inventory
+            extra["inventory"] = inventory(state)
+        return dict(**{k:state.get(k) for k in keys}, **extra, domain=self.domain(u),
                     custom=self.doc["resources"].get(n,{}).get(u,{}),locked=self.locked(u))
 
     async def ask(self,n,u,event,data,timeout=.6,debug=False):

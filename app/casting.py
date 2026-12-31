@@ -69,8 +69,13 @@ class CastingMixin:
             ok = await self._send(self.group_a, msg, with_at=True, reason=reason)
             if ok or (self.enabled and self.dry_run):
                 state[field] = now
+                scans = self.__dict__.setdefault("_bag_scans", {})
+                scans.pop(uid, None)
                 if kind == "record":
                     state["record_counts"] = [now, *counts]
+                elif ok:
+                    scans[uid] = dict(start=now, asked=now, number=1, group=self.group_a,
+                                      bot=self.game_bot, cycle=state.get("cycle"), rows=[], spans={})
                 self._expect = kind
                 self._save_state()
             return ok

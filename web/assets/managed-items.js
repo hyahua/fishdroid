@@ -65,7 +65,7 @@
     var sort = "id";
     var category = "all";
     var query = "";
-    var rows = [];
+    var rows = [], reserveActions = [];
     var masterUse = true;
     var masterDiscard = true;
     var changed = {};
@@ -270,7 +270,11 @@ var better = false;
     function columns(r) {
       if (!better) return "";
       var stock = scope === "account" && Number.isInteger(r.held) ? r.held : "—";
-      var cells = '<td class="bi-stock'+(stock<=r.better.reserve?' bi-low':'')+'">'+stock+'</td>';
+      var cap = Number.isInteger(r.total) ? r.total : "未知";
+      var cells = '<td class="bi-stock'+(stock<=r.better.reserve?' bi-low':'')+'">'+
+        (scope === "account" ? stock+'/'+cap : '上限 '+cap)+'</td>';
+      if (r.category === "charm" && reserveActions.length)
+        return cells+'<td class="bi-na">—</td><td class="bi-reserve" data-label="保留数量">'+number(r,"reserve","保留数量",1)+'</td><td class="bi-na">—</td>';
       if (r.category === "charm") return cells+'<td class="bi-na" colspan="3">—</td>';
       var label=esc(modeText(r.better.only));
       var overflow = r.action === "restore_stamina" ? '<input type="checkbox"'+attrs(r,"overflow","允许溢出")+(r.better.overflow?' checked':'')+'>' : "—";
@@ -339,7 +343,9 @@ var better = false;
           ? '<small><button class="il-inherit" data-role="inherit" data-id="' + r.id + '">恢复继承</button></small>' : "";
         html += '<tr data-id="' + r.id + '">' +
           '<td class="il-id">' + r.id + "</td>" +
-          '<td class="il-name">' + esc(r.name) + twinOption(r) + '</td>' +
+          '<td class="il-name">' + esc(r.name) + (!better ? '<small style="display:block;font-weight:400">' +
+          (scope === "account" && Number.isInteger(r.held) ? '持有 '+r.held+'/' : '上限 ') +
+          (Number.isInteger(r.total) ? r.total : '未知')+'</small>' : '') + twinOption(r) + '</td>' +
           '<td class="il-type">' + esc(r.category_label) + "</td>" +
           '<td class="il-check bi-disable" data-label="禁用"><input type="checkbox" aria-label="禁用" data-role="disable" data-id="' + r.id + '"' +
             (offChecked ? " checked" : "") + (disableDisabled ? " disabled" : "") + "></td>" +
@@ -373,14 +379,17 @@ var better = false;
         '<button class="il-tab' + (category === "bait" ? " on" : "") + '" data-cat="bait">鱼饵</button>' +
         '<button class="il-tab' + (category === "charm" ? " on" : "") + '" data-cat="charm">护符</button>' +
         '<input class="il-search" data-search="1" placeholder="搜索 ID / 名字 / 效果" value="' + esc(query) + '">' +
-        '<button class="il-btn" data-sort="1">排序：' + (sort === "id" ? "按 ID" : "按效果") + "</button>" +
+        '<span style="display:flex;flex-wrap:wrap;gap:5px"><button class="il-btn" data-sort="1">排序：' + (sort === "id" ? "按 ID" : "按效果") + "</button>" +
+        reserveActions.map(function(a){
+          return '<button type="button" class="il-btn" data-reserve-action="'+esc(a.id)+'" title="批量填写全部匹配道具，保存后生效">'+esc(a.label)+'</button>';
+        }).join("") + "</span>" +
         "</div><div class=\"il-rows\"></div>" +
         '<div class="il-foot"><button class="il-btn" data-close="1">取消</button>' +
         '<button class="il-btn il-btn-primary" data-save="1">保存</button></div></div>';
       if (better) {
         var hint = document.createElement("div");
         hint.className = "bi-help";
-        hint.textContent = "库存高于保留数才用，限制不影响丢弃。批量补药可在账号设置中开启，超过体力上限需允许溢出。追加双生需授权群 B。";
+        hint.textContent = (reserveActions.length ? "自动使用和丢弃都保留指定数量。护符填 1 可防止自动分解。" : "库存高于保留数才用，限制不影响丢弃。") + "批量补药可在账号设置中开启，超过体力上限需允许溢出。追加双生需授权群 B。";
         mask.querySelector(".il-rows").before(hint);
       }
       render();
@@ -392,6 +401,7 @@ var better = false;
         var data = await res.json();
         if (!data || !data.ok) throw new Error((data && data.error) || "加载失败");
         better = data.better_active === true;
+        reserveActions = better && Array.isArray(data.reserve_actions) ? data.reserve_actions : [];
         loadModes(data.mode_options);
         mask.classList.toggle("better-items",better);
         rows = data.items || [];
@@ -433,7 +443,7 @@ var better = false;
 
     async function save() {
       var charms = rows.filter(function (r) {
-        return r.category === "charm" && changed[String(r.id)] && r.mode === "discard";
+        return r.category === "charm" && changed[String(r.id)] && r.mode === "discard" && !(reserveActions.length && r.better.reserve === 1);
       });
       if (charms.length && !confirm((scope === "default" ? "所有继承全局设置的账号" : "当前账号") +
           "将自动丢弃并回复「是」分解以下护符，无法撤销。确认保存吗？\n" +
@@ -489,6 +499,24 @@ var better = false;
       if (t.getAttribute("data-sort")) { sort = sort === "id" ? "effect" : "id";
         rows.sort((a,b)=>(sort==="effect" ? a.effect_order-b.effect_order : 0) || a.id-b.id);
         renderShell(); return; }
+      if (t.hasAttribute("data-reserve-action")) {
+        var action = reserveActions.find(function(a){return a.id === t.dataset.reserveAction;});
+        if (!action || action.field !== "reserve") return;
+        var count = 0, skipped = 0;
+        rows.forEach(function(r){
+          if (!action.categories.includes(r.category)) return;
+          var limit = r.hold_limit;
+          if (!Number.isInteger(limit) || limit < 1 ||
+              selection(r.better.only).some(function(k){return !Object.hasOwn(modes,k);})) {
+            skipped++; return;
+          }
+          var value = Math.min(limit, Math.max(action.minimum, limit + action.offset));
+          if (r.better.reserve !== value) { updateRule(r,"reserve",value); count++; }
+        });
+        render();
+        toast("已调整 "+count+" 种道具的保留数量"+(skipped?"，跳过 "+skipped+" 种上限未知或模式失效的道具":"")+"，保存后生效");
+        return;
+      }
       if (t.getAttribute("data-save")) { save(); return; }
       if (t.getAttribute("data-sync")) { syncGlobal(); return; }
       if (t.getAttribute("data-role") === "inherit") {

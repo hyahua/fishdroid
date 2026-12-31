@@ -86,10 +86,13 @@ def shelf(boxes):
     return result
 
 
-def bag_counts(boxes, rows):
+def bag_counts(boxes, rows, merged=None):
     """缺行只有在分栏标注件数与实际解析数量一致时才能视为未持有。"""
-    items = parser.parse_bag(boxes)
-    page = parser.bag_page(" ".join(b["text"] for b in boxes))
+    if merged is None:
+        items = parser.parse_bag(boxes)
+        page = parser.bag_page(" ".join(b["text"] for b in boxes), boxes)
+    else:
+        items, page = merged
     result = {}
     for row in rows:
         hits = [i for i in items if i["id"] == row["id"]]
@@ -698,14 +701,16 @@ class Shop:
         return [dict(c, held=held[str(c["id"])], left=row.get("remaining",{}).get(str(c["id"]),c["limit"]))
                 for c in cards]
 
-    def remember_bag(self,event,boxes):
+    def remember_bag(self,event,boxes,merged=None):
         uid = self.p._current_uin()
         sent = float(self.p._state.get("bag_asked_ts") or 0)
         if (self.enabled(uid) and 0 < sent <= time.time() <= sent+180
                 and exact_reply(event,uid,self.p.group_a,self.p.game_bot,sent)):
-            self.cache_bag(uid,boxes,sent,normal=True)
+            if merged and merged[1]["partial"]:
+                return
+            self.cache_bag(uid, boxes, merged[1]["started"] if merged else sent, normal=True, merged=merged)
 
-    def cache_bag(self, uid, boxes, sent, normal=False):
+    def cache_bag(self, uid, boxes, sent, normal=False, merged=None):
         domain = self.p.plugins.engine.domain(uid)
         cards = self.book.get("shelves",{}).get(domain,[])
         if not cards or self.book.get("day") != day(sent):
@@ -713,7 +718,7 @@ class Shop:
         row = self.book["accounts"].setdefault(uid,{})
         if sent <= row.get("inventory",{}).get("ts",0) or sent <= row.get("purchase_ts",0):
             return
-        counts = bag_counts(boxes,cards)
+        counts = bag_counts(boxes,cards,merged)
         row["inventory"] = dict(domain=domain,ts=sent,held={str(k):v for k,v in counts.items()})
         if normal:
             for card in cards:

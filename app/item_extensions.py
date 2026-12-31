@@ -243,7 +243,7 @@ class ItemBindings:
     def validate_item_changes(self, uid, items):
         source = self.managed_source(uid)
         if source is managed_items:
-            source.validate_rows(items, managed_items.predicates(self, uid))
+            source.validate_rows(items, managed_items.predicates(self, uid), bool(managed_items.toolbar(self, uid)))
         elif source:
             source.validate_rows(items)
         else:
@@ -367,6 +367,9 @@ class ItemBindings:
                                    ownBetter=uid != "*" and "better" in store._account_items(uid).get(key, {}))
                     if source is managed_items:
                         data["mode_options"] = managed_items.catalog(self, uid)
+                        data["reserve_actions"] = managed_items.toolbar(self, uid)
+                        if uid != "*":
+                            data["inventory"] = managed_items.inventory(getattr(self.p, "_accounts", {}).get(uid, {}))
                     data["better_active"] = True
                     response.text = json.dumps(data, ensure_ascii=False)
             return response
@@ -418,6 +421,12 @@ class ItemExtensionMixin:
 
     def _extension_allowed(self, iid, usage, now):
         if str(iid) == "104":
+            # The dedicated cleanse switch owns 104. Only the stock floor applies.
+            reserve = managed_items.discard_reserve(self, iid)
+            if reserve:
+                held = (self._find_item("104") or {}).get("held")
+                if type(held) is not int or held <= reserve:
+                    return False
             return None
         source = self._item_extension()
         if isinstance(source, ModuleType):

@@ -79,6 +79,58 @@ def catalog(host, uid):
     return getattr(host, "entries", {}).get(name, {}).get("item_rules", {}).get("mode_options", DEFAULT_OPTIONS)
 
 
+def validate_toolbar(actions):
+    error = ValueError("请检查批量道具规则的名称、范围和数量")
+    seen = set()
+    if not isinstance(actions, list) or not 1 <= len(actions) <= 6:
+        raise error
+    for a in actions:
+        if (not isinstance(a, dict) or a.keys() != {"id","label","categories","field","offset","minimum"}
+                or not isinstance(a["id"], str) or not re.fullmatch("[a-z][a-z0-9_]{0,31}", a["id"])
+                or a["id"] in seen or not isinstance(a["label"], str) or not a["label"].strip()
+                or not a["label"].isprintable() or len(a["label"]) > 16
+                or a["field"] != "reserve" or type(a["offset"]) is not int or not -99999 <= a["offset"] <= 0
+                or type(a["minimum"]) is not int or not 0 <= a["minimum"] <= 99999
+                or not isinstance(a["categories"], list) or not 1 <= len(a["categories"]) <= 3
+                or not all(x in ("consumable","bait","charm") for x in a["categories"])
+                or len(set(a["categories"])) != len(a["categories"])):
+            raise error
+        seen.add(a["id"])
+
+
+def toolbar(host, uid):
+    # Shared defaults require matching support on every managed owner.
+    if uid == "*":
+        choices = [toolbar(host,u) for u in host.item_sources if host.managed_source(u)]
+        return choices[0] if choices and all(x == choices[0] for x in choices) else []
+    if host.managed_source(uid) is not sys.modules[__name__]:
+        return []
+    name = host.item_sources[uid][0]
+    return host.entries[name]["item_rules"].get("reserve_actions", [])
+
+
+def discard_reserve(p, iid):
+    from .item_policy import get_item_policy
+    host = getattr(p, "plugins", None)
+    uid = p._current_uin()
+    if not host or not hasattr(host, "managed_source") or not toolbar(host, uid):
+        return 0
+    value = rule(get_item_policy(p), uid, iid).get("reserve", 0)
+    return value if type(value) is int and value >= 0 else 99999
+
+
+def inventory(state):
+    from .item_catalog import HOLD_LIMITS
+    page = state.get("bag_page") or {}
+    rows = [{k:r.get(k) for k in ("id","name","held","equipped")}
+            for r in (state.get("items") or [])[:300] if isinstance(r, dict)]
+    complete = (page.get("partial") is False and page.get("used") == len(rows)
+                and all(type(r["held"]) is int for r in rows))
+    return dict(version=1, timestamp=state.get("last_bag_ts",0), complete=complete,
+                page={k:page.get(k) for k in ("current","total","used","capacity","merged","partial","ranges")},
+                recognized=len(rows), items=rows, limits={str(k):v for k,v in HOLD_LIMITS.items()})
+
+
 def predicates(host, uid):
     options = catalog(host, uid)
     return DEFAULT_MATCHES if options is DEFAULT_OPTIONS else compile_options(options) if options else {}
@@ -128,14 +180,16 @@ def can_cast(p, uid):
     return host.permitted(owner, uid, str(p.group_b))
 
 
-def validate(items, matches=DEFAULT_MATCHES):
+def validate(items, matches=DEFAULT_MATCHES, charms=False):
     from . import item_catalog
     for key, change in items.items():
         if not isinstance(change, dict) or "better" not in change:
             continue
         r = change["better"]
         row = item_catalog.get(key)
-        if (not row or row[1] == "charm" or not isinstance(r, dict)
+        if (not row or row[1] not in ("consumable","bait","charm") or not isinstance(r, dict)
+                or (row[1] == "charm" and (not charms or r.get("reserve") not in (0,1)
+                    or r.get("only") != "" or any(r.get(k) for k in LIMITS if k != "reserve")))
                 or r.keys() != set(LIMITS) | {"only", "overflow"}
                 or not valid_modes(r["only"], matches)
                 or type(r["overflow"]) is not bool or (r["overflow"] and row[2] != "restore_stamina")
@@ -225,7 +279,7 @@ CAST_TRACK = ("karma", "karma_changed_ts", "item_uses", "free_cast", "free_cast_
               "casts", "casts_since_refresh")
 
 
-def validate_rows(items, matches=DEFAULT_MATCHES):
+def validate_rows(items, matches=DEFAULT_MATCHES, charms=False):
     plain = {}
     for key, entry in items.items():
         r = entry.get("better") if isinstance(entry, dict) else None
@@ -235,7 +289,7 @@ def validate_rows(items, matches=DEFAULT_MATCHES):
                     raise ValueError("请检查归元或忘机的追加设置")
             entry = dict(entry, better={k:v for k,v in r.items() if k not in ("twin","wangji")})
         plain[key] = entry
-    validate(plain, matches)
+    validate(plain, matches, charms)
 
 
 def twin_on(p):

@@ -140,6 +140,33 @@ CATALOG: dict[int, tuple[str, str, str, str]] = {
     104: ("罐装净潮", "consumable", "buff",           "立即清除当前所有负面状态"),
 }
 
+# 背包“持有 x/y”的分母。分栏件数、效果剩余次数、商店限购均不能作为上限。
+# 未确认的 ID 保持未知。护符按类别统一为 1，包含未装备的护符。
+HOLD_LIMITS = {
+    iid: cap
+    for cap, ids in {
+        1: (50, 61),
+        2: (20,),
+        3: (48, 52, 53, 92, 93, 102, 103, 104),
+        5: (16, 19, 24, 37, 38, 65, 66, 90, 91),
+        10: (1, 2, 3, 6, 7, 8, 9, 10, 13, 14, 15, 17, 18, 21, 22, 23,
+             *range(25, 37), 49, 62, 63, 64, 88, 89, 97),
+        15: (4, 67),
+        30: (5, 11, 12, *range(39, 47)),
+        9999: (101,),
+    }.items()
+    for iid in ids
+}
+HOLD_LIMITS.update({i: 1 for i, row in CATALOG.items() if row[1] == "charm"})
+
+
+def hold_limit(item_id: int | str | None) -> int | None:
+    try:
+        return HOLD_LIMITS.get(int(item_id))
+    except (ValueError, TypeError):
+        return None
+
+
 # 用户禁用清单的唯一来源是配置 item_blacklist（默认 "20,50,52,53,67,102,103,104"），
 # 由调用方传入 is_forbidden(user_ids=...)；这里只保留结构性禁用。
 
