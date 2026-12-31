@@ -1012,6 +1012,41 @@ body.lake-ui{flex-direction:column}
   more.append(help);
   const field=q('[data-bind="selectedUin"]',root);
   const log=find('.lake-log');
+  const inspector=document.createElement("details");
+  inspector.className="lake-guide";
+  inspector.innerHTML='<summary>运行诊断与竿次记录</summary><div style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto;line-height:1.8"></div><button type="button" class="btn">刷新诊断</button>';
+  log.append(inspector);
+  const panel=inspector.querySelector("div");
+  let inspected="", seq=0;
+  async function diagnose(){
+    const id=++seq, uid=String(FD.S.uin);
+    inspected=uid;
+    panel.textContent="读取中…";
+    try {
+      const data=await FD.api("/api/diagnostics?uin="+encodeURIComponent(uid));
+      if(id!==seq||uid!==String(FD.S.uin))return;
+      const lines=["第 "+data.cycle+" 竿 · "+data.task+" · "+data.next,
+        "用药　"+data.potion, "丢弃　"+data.discard,
+        "OCR　运行 "+data.ocr.busy+" / "+data.ocr.parallel+"　排队 "+data.ocr.queued];
+      for(const [k,label] of Object.entries({reel:"收竿",ocr:"识别",ocr_queue:"识别排队",state_encode:"状态编码",state_write:"状态写入"})){
+        const v=data.metrics[k];
+        if(v?.n)lines.push(label+" P95　"+v.p95+" ms · "+v.n+" 次");
+      }
+      for(const [name,x] of Object.entries(data.plugins))lines.push(name+"　"+x.calls+" 次 · 异常 "+x.errors+" 次 · P95 "+(x.p95??"—")+" ms");
+      for(const [point,x] of Object.entries(data.conflicts))lines.push(point+" 存在多个接管候选，当前使用 "+(x.selected||"本体"));
+      lines.push("","最近记录 · 新到旧");
+      const names={"send.ok.cast":"抛竿已发送","send.ok.reel":"收竿已发送","send.ok.query":"查询已发送",
+        "send.ok.item":"道具指令已发送","reel.timing":"咬钩到发出收竿","cast.gate":"起抛体力不足",
+        "reel.miss":"空竿","cast.ack_timeout":"抛竿回执超时","item.use_receipt":"收到道具回执"};
+      for(const row of data.events.reverse()){
+        const ms=row.local_ms??row.infer_ms;
+        lines.push(new Date(row.ts*1000).toLocaleTimeString()+"　#"+row.cycle+"　"+(names[row.event]||row.event)+(ms==null?"":" · "+ms+" ms"));
+      }
+      panel.textContent=lines.join("\n");
+    }catch(e){if(id===seq)panel.textContent="暂时无法读取，请刷新重试。";}
+  }
+  inspector.ontoggle=()=>{if(inspector.open)diagnose();};
+  inspector.querySelector("button").onclick=diagnose;
   let lastOptions="";
   const update=(el,text)=>{if(el.textContent!==text)el.textContent=text;};
   view.replaceChildren(root);
@@ -1066,7 +1101,10 @@ body.lake-ui{flex-direction:column}
       a.phase==='cooldown'?'正在等下一竿，满足条件后会自动抛竿。':'自动钓鱼已开启，请留意最近动态。';
     find('.lake-identity strong').textContent=label(a);
     const pill=find('.lake-pill');pill.textContent=status;pill.dataset.tone=tone(a);
-    find('#lakeHint').textContent=message;
+    const runtime=a.runtime;
+    update(find('#lakeHint'),runtime&&a.hub_connected&&a.enabled&&!a.dry_run&&!missing&&!stopPhase
+      ?runtime.task+" · "+runtime.next:message);
+    if(inspector.open&&inspected!==String(a.uin))diagnose();
     find('.lake-bar i').style.width=Math.max(0,Math.min(100,100*(power(a)||0)/(a.stamina_max||Infinity)))+'%';
     expiry=0;
     if(stopPhase||!a.enabled||!a.hub_connected||waiting||!a.next_cast_at)next.textContent=waiting&&a.enabled&&a.hub_connected?'收竿后':'—';
@@ -1110,6 +1148,7 @@ body.lake-ui{flex-direction:column}
       if(!confirm("当前账号正在等咬钩，再次抛竿可能打断本轮。仍要发送吗？"))e.stopPropagation();
     }
   });
+  document.addEventListener("fish-status",paint);
   const watcher=new MutationObserver(paint);
   watcher.observe(tabs,{childList:true});
   const count=q('[data-bind="accountCount"]',head);

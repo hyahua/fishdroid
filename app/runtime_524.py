@@ -17,6 +17,7 @@ from .daily_stats import get_daily_stats
 from .logutil import logger
 from .state import PHASE_WAIT_BITE, PHASE_COOLDOWN
 from .receiver_527 import Receiver, INCOMING
+from .flow8 import diagnostics
 
 DEFAULTS = dict(start="", end="", pause=0, resume=0, income=0, failures=0,
                 notify=False, report="", items={})
@@ -57,36 +58,7 @@ def validate(value):
     return value
 
 
-class Lane:
-    """Order pending sends. Wake the next waiter on cancellation as well."""
-    def __init__(self):
-        self.waiting = []
-        self.serial = itertools.count()
-        self.busy = False
-        self.change = asyncio.Event()
-
-    async def run(self, priority, ttl, send):
-        entry = (priority, next(self.serial))
-        heapq.heappush(self.waiting, entry)
-        end = time.monotonic() + ttl
-        try:
-            while self.busy or self.waiting[0] != entry:
-                self.change.clear()
-                try:
-                    await asyncio.wait_for(self.change.wait(), end - time.monotonic())
-                except asyncio.TimeoutError:
-                    return False
-            if time.monotonic() >= end:
-                return False
-            self.busy = True
-            try:
-                return await send()
-            finally:
-                self.busy = False
-        finally:
-            self.waiting.remove(entry)
-            heapq.heapify(self.waiting)
-            self.change.set()
+from .flow8.dispatch import Lane, priority_for, expires_after, item_timeout
 
 
 def _cached_predicate(fn):
@@ -108,23 +80,27 @@ class RuntimeMixin:
     def _save_state(self, force=False):
         from .state import state_path
         now = time.time()
-        if not force and 0 <= now - self._last_save_ts < 2:
+        pending = getattr(self, "_writing", None)
+        if not force and (0 <= now-self._last_save_ts < 2 or (pending and not pending.done())):
             self._state_dirty = True
             return
         try:
+            from .flow8.persistence import checkpoint
+            from .flow8.diagnostics import observe
+            start = time.monotonic()
             payload = json.dumps({"version":2,"accounts":self._accounts},
                                  ensure_ascii=False, separators=(",", ":")).encode()
-            path = state_path()
-            if payload != self._written or not path.exists():
-                tmp = path.with_suffix(".json.tmp")
-                tmp.write_bytes(payload)
-                tmp.replace(path)
-                self._written = payload
+            observe("state_encode", round((time.monotonic()-start)*1000, 2))
+            checkpoint(self, state_path(), payload, force)
             self._state_dirty = False
             self._last_save_ts = now
         except (OSError, TypeError, ValueError) as exc:
             self._state_dirty = True
             logger.warning("[状态] 保存失败，稍后重试 %s", type(exc).__name__)
+
+    def _flush_state(self):
+        if self._state_dirty or getattr(self, "_writing", None):
+            self._save_state(force=True)
 
     def _bite_deadline(self, minimum):
         s = self._state
@@ -147,6 +123,8 @@ class RuntimeMixin:
     def _init_runtime(self):
         self._local_block = contextvars.ContextVar("send_block",default=False)
         self._router = Receiver(self)
+        self._traces = {}
+        self._last_receipt = {}
         self._written = None
         self._reeling = set()
         self._tick_errors = {}
@@ -189,6 +167,8 @@ class RuntimeMixin:
             old_key = (old["uin"], old["category"], old["code"])
             if self._recent_events.get(old_key) is old:
                 del self._recent_events[old_key]
+        if category in ("run", "error", "offer"):
+            diagnostics.record(self, uid, code)
         self._events.append(dict(ts=now, uin=uid, category=category, code=code,
                                  count=1, values=numbers))
         self._recent_events[key] = self._events[-1]
@@ -384,9 +364,7 @@ class RuntimeMixin:
 
     async def _send(self, group_id, text, with_at, label=None, reason=""):
         uid = self._current_uin()
-        priority = (0 if reason.startswith("reel") else 1 if reason == "item.discard_confirm"
-                    else 2 if reason in ("item.use", "item.retry25", "auto.giant_wave_cleanse")
-                    else 3 if reason.startswith("cast") or text.startswith("抛竿") else 4)
+        priority = priority_for(reason, text)
         if (priority >= 2 and (reason.startswith("auto.") or reason.startswith("item."))
                 and self._pause_reason()):
             return False
@@ -397,7 +375,7 @@ class RuntimeMixin:
             return False
         started = time.monotonic()
         cycle = self._state.get("cycle", 0)
-        expiry = started + (max(10, self.min_interval+5), 20, 30, 15, 45)[priority]
+        expiry = started + expires_after(priority, self.min_interval)
         entered = None
         async def send():
             nonlocal entered
@@ -431,6 +409,8 @@ class RuntimeMixin:
                 outcome = "blocked" if entered else "queue_timeout"
             if cycle == self._state.get("cycle",0):
                 self._state["bite_trace"] = dict(fields, outcome=outcome)
+            if "local_ms" in fields:
+                diagnostics.observe("reel", fields["local_ms"])
             self._log_event("[收竿] 咬钩发送计时",evt="reel.timing",outcome=outcome,**fields)
         elif ok and text in ("钓鱼记录","背包") and self._get("cloud_mode",False):
             from . import ocr
@@ -595,7 +575,7 @@ class RuntimeMixin:
                 release.set()
             timed_out = False
             try:
-                timeout = max(20, min(45, self._state.get("reply_seconds", 0)*3))
+                timeout = item_timeout(self._state)
                 future = pending[-1]
                 if pending[0] == "25":
                     # One logical operation. Keep the original future alive through
@@ -613,6 +593,10 @@ class RuntimeMixin:
                 timed_out = True
                 self._fault("道具回执超时")
                 ok = False
+            self.__dict__.setdefault('_last_receipt', {})[uid] = dict(item=str(item_id), ts=time.time(),
+                                           result="ok" if ok else "timeout" if timed_out else "rejected")
+            diagnostics.record(self, uid, "道具回执超时" if timed_out else
+                               "道具确认成功" if ok else "道具被拒绝", item=str(item_id))
             self._last_use_failed = not ok
             self._mark_usage(item_id, ok)
             self._item_history(item_id, "使用成功" if ok else "使用未确认" if timed_out else "使用被拒绝")
@@ -737,6 +721,8 @@ class RuntimeMixin:
         except ocr.DeferredImage:
             self._event("error", "图片等待超时或请求已过期")
         finally:
+            diagnostics.record(self, uid, "识别结束" if gate.started else "图片处理结束",
+                               **{k:v for k,v in gate.timing.items() if k in ("queue_ms","model_ms","infer_ms")})
             ocr.memory_gate.reset(token)
             self._processing_images.discard(uid)
 
@@ -972,6 +958,20 @@ class RuntimeMixin:
             self._event("offer", "献祭结算" if "结算" in text else "献祭事件")
         elif "超时" in text or "失败" in text:
             self._event("error", "等待超时" if "超时" in text else "操作失败")
+        if evt:
+            details = {k: v for k,v in fields.items() if k in
+                       ("queue_ms","send_ms","local_ms","cost","gate","required","stamina")
+                       and type(v) in (int,float)}
+            label = str(evt)[:48]
+            if evt == "item.discard_skip":
+                label = text[:100]
+            if evt.startswith("send."):
+                action = str(fields.get("caller", "")).split(".")[0]
+                if action in ("cast","reel","query","item","auto","manual"):
+                    label += "."+action
+            diagnostics.record(self, self._current_uin(), label, **details)
+        elif text.startswith(("[背包]", "[体力药]", "[丢弃]", "[收竿]", "[抛竿]", "[决策]", "[钓鱼记录]")):
+            diagnostics.record(self, self._current_uin(), text[:100])
         return super()._log_event(text, evt, **fields)
 
     def _runtime_status(self):
@@ -1086,6 +1086,9 @@ class RuntimeMixin:
                                       events=sorted(self._events, key=lambda e: e["ts"])), headers={"Cache-Control":"no-store"})
 
     def _bind_runtime(self, app):
+        async def diagnose(request):
+            return await diagnostics.endpoint(self, request)
+        app.router.add_get("/api/diagnostics", diagnose)
         app.router.add_get("/api/automation", self._runtime_api)
         app.router.add_get("/api/plugins", self.plugins.api)
         app.router.add_post("/api/plugins", self.plugins.api)

@@ -257,14 +257,37 @@
       const tpl = $('template[data-item="' + name + '"]', host) || $('template[data-item]', host);
       if (!tpl) return;
       const old = $$("[data-item-rendered]", host);
-      old.forEach(function (n) { n.remove(); });
+      const keyed = name === "accounts" || name === "account_tabs";
+      if (!keyed) old.forEach(function (n) { n.remove(); });
+      const prior = new Map(keyed ? old.map(n => [n.dataset.rowKey, n]) : []);
+      let last = null;
       (rows || []).forEach(function (row, i) {
-        const node = tpl.content.firstElementChild.cloneNode(true);
-        node.setAttribute("data-item-rendered", "1");
+        const key = keyed ? String(row.uin) : "";
+        let node = prior.get(key);
+        const stamp = keyed ? JSON.stringify([S.uin === key, row.nickname, row.display_name,
+          name === "accounts" && [row.enabled, row.hub_connected, row.mode, row.phase, row.casts, row.record_casts,
+            row.daily, Math.floor(row.stamina_now ?? row.stamina ?? -1), row.stamina_max, row.max_casts,
+            row.group_a, row.group_b, row.group_name_a, row.group_name_b, row.group_card_a, row.group_card_b,
+            row.next_cast_at, configAccOf(key), entryOf(key)?.port]]) : "";
+        if (node && node._stamp === stamp && !node.querySelector("[data-account-mode]:disabled")) {
+          const clock = node.querySelector('[data-bind="nextCast"]');
+          if (clock) clock.textContent = row.next_cast_at ? fmtClock(row.next_cast_at - S.status.now) : "—";
+        } else {
+          const fresh = tpl.content.firstElementChild.cloneNode(true);
+          fresh.setAttribute("data-item-rendered", "1");
+          fresh.dataset.index = i;
+          if (keyed) { fresh.dataset.rowKey = key; fresh._stamp = stamp; }
+          fill ? fill(fresh, row, i) : fillTemplate(fresh, "item", row);
+          if (node) node.replaceWith(fresh);
+          node = fresh;
+        }
         node.dataset.index = i;
-        fill ? fill(node, row, i) : fillTemplate(node, "item", row);
-        host.appendChild(node);
+        if (!node.parentNode) host.appendChild(node);
+        if (last && node.previousElementSibling !== last) last.after(node);
+        last = node;
+        prior.delete(key);
       });
+      prior.forEach(node => node.remove());
     });
   }
 
@@ -1550,13 +1573,26 @@
     return out;
   }
 
+  let statusRequest, pendingFull = false;
   function refreshStatus(forceFull) {
+    if (statusRequest) {
+      if (forceFull === true) pendingFull = true;
+      return statusRequest;
+    }
+    statusRequest = fetchStatus(forceFull).finally(function () {
+      statusRequest = null;
+      if (pendingFull) { pendingFull = false; return refreshStatus(true); }
+    });
+    return statusRequest;
+  }
+
+  function fetchStatus(forceFull) {
     // 2.5s 轮询走轻量（light=1）；每 30s（或手动刷新）拉一次全量补物品/献祭/存储/历史。
     const nowMs = Date.now();
     const needFull = forceFull === true || !S.status || !S._fullStatusAt || (nowMs - S._fullStatusAt > 30000);
     const baseQ = S.uin ? "?uin=" + encodeURIComponent(S.uin) : "";
     const q = needFull ? baseQ : (baseQ ? baseQ + "&light=1" : "?light=1");
-    return api("/api/status" + q).then(function (s) {
+    return api("/api/status" + q + (q ? "&" : "?") + "tasks=1").then(function (s) {
       if (!s || s.ok === false) { S.online = false; renderOffline(); return; }
       S.online = true;
       renderOnline();
@@ -1571,6 +1607,7 @@
         if (first) { S.uin = String(first.uin); localStorage.setItem(UIN_KEY, S.uin); }
       }
       renderAll();
+      document.dispatchEvent(new Event("fish-status"));
     }).catch(function () {
       S.online = false;
       renderOffline();

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+from .flow8 import mode_policy
 import time
 
 MODE_ALIASES = {
@@ -116,10 +117,7 @@ class ModesMixin:
 
     def effective_mode(self) -> str:
         """实际用于指令/排期的模式：星孔按当前阶段映射到 invert 或 rotate。"""
-        mode = self.fishing_mode()
-        if mode == "starhole":
-            return self.starhole_phase()
-        return mode
+        return mode_policy.resolve(self.fishing_mode(), self.starhole_phase)
 
     def weave_phase(self) -> str:
         """编织内部阶段：weave=该发编织，drain=普通竿消耗体力，rest=等 CD/体力。"""
@@ -330,44 +328,16 @@ class ModesMixin:
 
     def cast_command(self, action: str | None = None) -> str:
         """当前模式下一条抛竿指令；编织按内部阶段切换编织/普通竿。"""
-        mode = self.fishing_mode()
-        if mode == "starhole":
-            mode = self.starhole_phase()
-        if mode == "custom":
-            command = self.custom_cast_command()
-        elif mode == "weave":
-            act = action or self.cast_action()
-            command = CAST_PLAIN if act == "plain" else CAST_WEAVE
-        elif mode == "rotate":
-            command = CAST_HARVEST
-        else:
-            command = CAST_PLAIN
-        return self._apply_blasphemy(command)
+        raw = mode_policy.command(self, self.effective_mode(), action, CAST_PLAIN, CAST_HARVEST, CAST_WEAVE)
+        return self._apply_blasphemy(raw)
 
     def _cast_cost(self, action: str | None = None) -> int:
         """抛竿实际消耗。编织按内部阶段：普通竿 stamina_cost，编织 weave_stamina_cost；
         自定义按 custom_cast_cost（0=按时间发，不查体力）；被拒过说明配置值偏小
         （debuff 抬高消耗），用学到值兜底。"""
-        mode = self.fishing_mode()
-        if mode == "starhole":
-            mode = self.starhole_phase()
-        # 轮转不耗体力（只看丰收 CD）；自定义按时间发也不涉及体力——
-        # 这两种直接返回 0，不能落进 else 拿倒转的 stamina_cost，
-        # 学到的 cast_cost_seen 也不参与（否则轮转会被旧值顶成 15）。
-        if mode == "rotate":
-            return 0
-        if mode == "custom" and not self.custom_trigger_stamina():
-            return 0
-        if mode == "weave":
-            act = action or self.cast_action()
-            if act != "plain":
-                # 编织整笔消耗按配置，不参与普通竿的学习值，避免互相污染
-                return self.weave_cost()
-            base = self.stamina_cost
-        elif mode == "custom":
-            base = self.custom_cast_cost()
-        else:
-            base = self.stamina_cost
+        base, learn = mode_policy.cost(self, self.effective_mode(), action)
+        if not learn:
+            return base
         try:
             learned = int(self._state.get("cast_cost_seen") or 0)
         except (TypeError, ValueError):

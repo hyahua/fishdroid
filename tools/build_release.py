@@ -138,6 +138,8 @@ def write_zip(destination: Path, entries: dict[str, bytes]) -> None:
 
 
 def cloud_release(app: dict[str, bytes], version: str, args) -> None:
+    from console_bundle import check
+    check()
     key = signing_key(args.key_file)
     android_version = f"{version}-android-external.1"
     android_args = SimpleNamespace(key_file=args.key_file, env_stamp="fishdroid-v38", min_app=46)
@@ -177,6 +179,14 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         "web/assets/update-check.js",
         "web/cloud-update.html",
     }
+    suffix = version.replace(".", "_")
+    # Old Windows transactions copy local packages over the archive. Bind this
+    # release's package before importing any of its submodules.
+    for n in list(pc):
+        if n.startswith("app/flow8/") and n.endswith(".py"):
+            filename = n.replace("app/flow8/", f"app/flow_{suffix}/", 1)
+            pc[filename] = pc.pop(n)
+            shared.add(filename)
     pc["web/assets/item-list-5238.js"] = pc["web/assets/item-list.js"]
     shared.add("web/assets/item-list-5238.js")
     # Older installers overlay local offering.py after extraction. Load the signed
@@ -220,7 +230,7 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         b"from .plugins_530 import", f"from .{module} import".encode()
     )
     # Older installers retain unversioned platform files, including previous manual patches.
-    for basename in ("stamina", "messages", "records", "auto_shop", "fast_events", "item_extensions", "private_update", "plugin_install", "plugin_api5"):
+    for basename in ("modes", "stamina", "messages", "records", "auto_shop", "fast_events", "item_extensions", "private_update", "plugin_install", "plugin_api5"):
         versioned = basename + "_" + version.replace(".", "_")
         filename = f"app/{versioned}.py"
         pc[filename] = pc[f"app/{basename}.py"]
@@ -257,7 +267,9 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
                  '_sys.modules[__package__].parser = parser\n\n').encode()
     # Existing installations can copy previous rule modules and UI back over
     # the archive. Bind the signed rules before plugin inspection and planning.
-    suffix = version.replace(".", "_")
+    bootstrap += (f"from . import flow_{suffix} as flow8\n"
+                  '_sys.modules[__package__ + ".flow8"] = flow8\n'
+                  '_sys.modules[__package__].flow8 = flow8\n').encode()
     for stem in ("managed_items", "potion_batch"):
         module = stem + "_" + suffix
         filename = f"app/{module}.py"
@@ -266,6 +278,13 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
         bootstrap += (f"from . import {module} as {stem}\n"
                       f'_sys.modules[__package__ + ".{stem}"] = {stem}\n'
                       f'_sys.modules[__package__].{stem} = {stem}\n').encode()
+    for stem in ("modes", "offering"):
+        bootstrap += (f"from . import {stem}_{suffix} as {stem}\n"
+                      f'_sys.modules[__package__ + ".{stem}"] = {stem}\n'
+                      f'_sys.modules[__package__].{stem} = {stem}\n').encode()
+    bootstrap += (f"from . import auto_shop_{suffix} as auto_shop\n"
+                  '_sys.modules[__package__ + ".auto_shop"] = auto_shop\n'
+                  '_sys.modules[__package__].auto_shop = auto_shop\n').encode()
     script = f"web/assets/managed-items-{version}.js"
     pc[script] = pc["web/assets/managed-items.js"]
     shared.add(script)
@@ -273,6 +292,9 @@ def cloud_release(app: dict[str, bytes], version: str, args) -> None:
     pc[binding] = pc[binding].replace(b"web/assets/managed-items.js", script.encode())
     assert marker in pc["app/main.py"]
     pc["app/main.py"] = pc["app/main.py"].replace(marker, bootstrap + marker, 1)
+    console = f"web/assets/console-{version}.js"
+    pc[console] = pc["web/assets/console-pc.js"]
+    shared.add(console)
     android = {"fish-new/" + n: pc[n] for n in sorted(shared)}
     suffix = version.replace(".", "_")
     qr = ROOT / "platforms/windows/qr_compat.py"

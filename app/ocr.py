@@ -38,6 +38,19 @@ _waiters = []
 _busy = 0
 
 
+def concurrency():
+    """Respect the configured/platform ceiling. Under pressure serialize new work."""
+    if _OCR_PARALLEL > 1:
+        try:
+            from .cloud_guard import available_mb
+            free, commit = available_mb(), commit_free_mb()
+            if 0 < free < 320 or (commit is not None and commit < 768):
+                return 1
+        except (ImportError, OSError, TypeError):
+            pass
+    return _OCR_PARALLEL
+
+
 @asynccontextmanager
 async def _slot():
     """FIFO within a priority, aging after 15s. A running inference is never interrupted."""
@@ -50,7 +63,7 @@ async def _slot():
 
     def wake():
         global _busy
-        while _waiters and _busy < _OCR_PARALLEL:
+        while _waiters and (not _busy or _busy < concurrency()):
             row = min(_waiters, key=lambda item: item[0])
             _waiters.remove(row)
             if not row[1].done():
@@ -476,23 +489,35 @@ async def recognize(path: str | Path) -> tuple[str, list[dict[str, Any]]]:
 
     if not key and not gate:
         return await _infer(p, key)
-    # Managed requests have independent validity checks. Serial workers recheck
-    # the cache after waiting, so an expired request cannot cancel another one.
-    identity = f"request:{id(gate)}" if gate else key
+    # Content + recognition profile identify the work. Every consumer still
+    # validates its own request before accepting a shared reply.
+    identity = key or f"request:{id(gate)}"
     task_key = (asyncio.get_running_loop(), identity)
     task = _INFLIGHT.get(task_key)
+    joined = task is not None
     if task is None:
         task = asyncio.create_task(_infer(p, key))
         _INFLIGHT[task_key] = task
         def finished(done):
             if not done.cancelled():
                 done.exception()
-            _INFLIGHT.pop(task_key, None)
+            if _INFLIGHT.get(task_key) is done:
+                _INFLIGHT.pop(task_key, None)
         task.add_done_callback(finished)
     else:
         metrics["joined"] += 1
     # 单个等待者被取消时，其他账号仍可取得识别结果。
-    result = await asyncio.shield(task)
+    try:
+        result = await asyncio.shield(task)
+    except DeferredImage:
+        if not joined:
+            raise
+        # The producer expired during admission. Re-elect one valid owner.
+        if gate:
+            gate.validate()
+        if _INFLIGHT.get(task_key) is task:
+            _INFLIGHT.pop(task_key)
+        return await recognize(path)
     if gate:
         try:
             gate.validate()
@@ -509,7 +534,7 @@ async def _infer(p: str, key: str) -> tuple[str, list[dict[str, Any]]]:
         if gate:
             await gate()
         waiting = time.monotonic()
-        queued = _busy >= _OCR_PARALLEL
+        queued = _busy > 0 and _busy >= concurrency()
         async with _slot():
             queue_ms = round((time.monotonic()-waiting)*1000)
             model_ms = 0
@@ -533,6 +558,9 @@ async def _infer(p: str, key: str) -> tuple[str, list[dict[str, Any]]]:
                 gate.timing.update(queue_ms=queue_ms, model_ms=model_ms, infer_ms=infer_ms)
                 metrics["omitted_boxes"] = metrics.get("omitted_boxes",0) + gate.timing.get("omit",0)
                 metrics["full_fallbacks"] = metrics.get("full_fallbacks",0) + gate.timing.get("fallback",0)
+            from .flow8.diagnostics import observe
+            observe("ocr", infer_ms)
+            observe("ocr_queue", queue_ms)
             metrics["infer_ms"] += infer_ms
             logger.info(f"[OCR] queue_ms={queue_ms} model_ms={model_ms} infer_ms={infer_ms}")
             metrics["runs"] += 1
@@ -543,7 +571,7 @@ async def _infer(p: str, key: str) -> tuple[str, list[dict[str, Any]]]:
         logger.error(f"[fishing_auto] OCR 失败: {type(e).__name__}: {e}")
         return "", []
 
-    if key and result[0]:
+    if key and result[0] and len(result[0]) <= 65536 and len(result[1]) <= 2048:
         _CACHE[key] = result
         while len(_CACHE) > _CACHE_MAX:
             _CACHE.popitem(last=False)

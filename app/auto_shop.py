@@ -720,6 +720,7 @@ class Shop:
             return
         counts = bag_counts(boxes,cards,merged)
         row["inventory"] = dict(domain=domain,ts=sent,held={str(k):v for k,v in counts.items()})
+        row["normal_check"] = normal
         if normal:
             for card in cards:
                 key = str(card["id"])
@@ -764,6 +765,8 @@ class Shop:
         group, bot = p.group_a, p.game_bot
         gen = p.plugins.generation
         request = dict(uid=uid, kind=kind, time=now, group=group, bot=bot, day=day(now))
+        if kind == "bag":
+            request["cycle"] = p._state.get("cycle")
         self.wait = request
         self.last = now
         def valid():
@@ -912,7 +915,16 @@ class Shop:
         if row.get("pending"):
             # Only unresolved payments use isolated inventory and balance checks.
             if not data.get("recheck_bag"):
-                return await self.send(uid,"bag","背包",now)
+                # Reuse only confirmed post-payment stock from this game and account.
+                needed = self.selected(row, ids | {row["pending"]["id"]})
+                rows = self.inventory(row, needed, now)
+                stamp = row.get("inventory", {}).get("ts", 0)
+                mutation = max(p._state.get(k) or 0 for k in
+                               ("last_item_use_ts", "last_discard_ts", "potion_receipt_ts"))
+                if (not row.get("normal_check") or not rows or stamp <= mutation or
+                        not any(c["id"] == row["pending"]["id"] for c in rows)):
+                    return await self.send(uid,"bag","背包",now)
+                data.update(recheck_bag=True, rows=rows)
             return await self.send(uid, "coins", "钓鱼记录", now)
         candidates = self.candidates(row,selected,now)
         if not candidates and row.get("deferred"):
@@ -966,7 +978,49 @@ class Shop:
         self.save()
         self.log(uid, f'确认 {pending["name"]} ×{pending["count"]}，本轮剩余预算上限 {coins} 金币')
 
-    def apply_image(self, uid, request, text, boxes):
+    async def check_inventory(self, uid, request, text, boxes, event):
+        from .flow8.inventory import new_scan, valid_rows
+        p = self.p
+        if not parser.section_headers(boxes):
+            return False
+        if request.get("busy"):
+            return True
+        request["busy"] = True
+        try:
+            initial = request.setdefault("started", request["time"])
+            scans = request.setdefault("scans", {uid: new_scan(initial, request["group"], request["bot"],
+                                                                request.get("cycle", p._state.get("cycle")))})
+            async def send_page(command, sent):
+                gen = p.plugins.generation
+                def valid():
+                    return (self.wait is request and self.ready(uid) and gen == p.plugins.generation
+                            and request["day"] == day(time.time()) and p.bag_auto_page
+                            and request["bot"] == p.game_bot and request["group"] == p.group_a
+                            and not p._expect and not p._shade_hold_active())
+                content = [{"type":"at","data":{"qq":p.game_bot}}, {"type":"text","data":{"text":" "+command}}]
+                if valid() and await p._plugin_send_group(uid, p.group_a, content, valid) and self.wait is request:
+                    request["time"] = self.last = sent
+                    self.log(uid, "核对订单库存，已发送 "+command)
+                    return True
+                return False
+
+            raw = parser.parse_bag(boxes)
+            rows = valid_rows(raw)
+            batch = await p._collect_bag_page(parser.bag_page(text, boxes), rows, event, p._rare_time(event),
+                                              len(raw)-len(rows), check=request, send_page=send_page)
+            if self.wait is not request:
+                return True
+            if batch is None and uid in scans:
+                return True
+            if not batch or batch[1]["partial"] or len(raw) != len(rows):
+                self.wait = None
+                self.close(uid, self.current(uid,time.time()), "核账背包不完整，停止扣款，请核对群记录")
+                return True
+            return self.apply_image(uid, request, text, boxes, batch)
+        finally:
+            request.pop("busy", None)
+
+    def apply_image(self, uid, request, text, boxes, batch=None):
         row = self.current(uid, time.time())
         data = self.private.setdefault(uid, {})
         kind = request["kind"]
@@ -991,7 +1045,7 @@ class Shop:
             order = row.get("pending")
             if order:
                 ids.add(order["id"])
-            self.cache_bag(uid,boxes,request["time"])
+            self.cache_bag(uid, boxes, request.get("started", request["time"]), merged=batch)
             data["recheck_bag"] = True
             data["rows"] = self.inventory(row,self.selected(row,ids),time.time())
             if data["rows"] is None:
@@ -1123,6 +1177,10 @@ class Shop:
         if (active and self.wait is request and day(time.time()) == request["day"]
                 and self.enabled(uid) and request["kind"] != "buy"
                 and (request["kind"] == "shop") == is_shop):
+            if request["kind"] == "bag":
+                if request["time"] > ts+1 or not text:
+                    return True
+                return await self.check_inventory(uid, request, text, boxes, event)
             if self.apply_image(uid, request, text, boxes):
                 return True
             if is_shop:

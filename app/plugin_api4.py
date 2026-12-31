@@ -162,7 +162,7 @@ def custom_results(host, name, event, uid, data, settings, imports=None):
 
 
 # Scalar definitions operate only on already-authorized event snapshots.
-CAPABILITIES = {"snapshot_scheduler":1, "host_bindings":1, "query_identity":1,"item_rules":2, "item_mode_options":1, "item_reserve":1, "item_inventory":1, "item_context":2, "custom_api":1, "api_sharing":1,
+CAPABILITIES = {"account_task":1, "receipt_state":1, "snapshot_scheduler":1, "host_bindings":1, "query_identity":1,"item_rules":2, "item_mode_options":1, "item_reserve":1, "item_inventory":1, "item_context":2, "custom_api":1, "api_sharing":1,
                 "image_filter":1, "threshold_fallback":1, "group_reply_v2":2,
                 "report_targets_v3":3, "encounters":1, "group_switch":1, "shop_plan":1,
                 "api_definitions":1, "api_providers":1, "plugin_ui":1}

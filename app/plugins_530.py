@@ -1086,7 +1086,8 @@ def unpack(raw, root, engine, platform):
             require(api>=5 or key not in v5.CAPS,"接口需要 API 5")
             available = v4.CAPABILITIES.get(key,m.get("api_definitions",{}).get(key,m.get("api_providers",{}).get(key,{})).get("version",0))
             require(type(rev) is int and 1 <= rev <= available, "主程序或插件未提供所需接口 "+key[:60])
-            if key in ("item_rules","item_context","item_inventory"):require("read_bag" in m["permissions"])
+            if key in ("item_rules","item_context","item_inventory","receipt_state"):require("read_bag" in m["permissions"])
+            if key == "account_task":require("read_stats" in m["permissions"])
             if key in ("report_targets_v3","encounters"):require({"read_profile","read_stats"}<=set(m["permissions"]))
     v4.register_bindings(m)
     v5.validate(m)
@@ -2132,6 +2133,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         if uid:
             s = self.p._accounts.get(uid, {})
             account = ctx["account"]
+            from .flow8.diagnostics import extend
+            extend(account, self.p, uid, m)
             account.update({k:s.get(k) for k in ("phase", "cycle", "casts", "stamina", "last_cast_ts", "last_reel_ts")})
             if "read_policy" in perms:
                 account["policy"]={k:self.p._acc_get_for(uid,k,None) for k in v4.POLICIES}
@@ -2254,6 +2257,12 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             return {}
         finally:
             stats["ms"] = round(1000*(time.monotonic()-started), 1)
+            from .flow8.diagnostics import summary
+            samples = self.__dict__.setdefault("_call_samples", {}).setdefault(name, [])
+            samples.append(stats["ms"])
+            del samples[:-64]
+            stats["p95"] = summary(samples)["p95"]
+            stats["slow"] = stats.get("slow", 0) + int(stats["ms"] >= 500)
 
 
     async def dispatch(self, event, uid, payload=None, only=None, media=None, *, command_sender=None):

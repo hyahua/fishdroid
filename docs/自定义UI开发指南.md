@@ -334,3 +334,11 @@ state 可取 disabled、pending、waiting、registered、bound、partial、unbou
 | resolve | transactions 用付款方 uid 和 id，pending 用 uid 和 token。仅 review 可手动核对 |
 
 当 broken 为真时提示暂停并核对备份。不要自动调用 resolve。展示 trace 时只取最近记录并用文本节点渲染。widgets 操作返回 slots，每项包含 id、key、slot、label。映射到当前主题已有页面，触发时通过原有动作确认或隔离页加载流程。自定义 UI 不应直接执行插件提供的脚本或使用未经检查的外链。
+
+## 8.0.0 运行诊断与背包开关
+
+- 在原状态请求中附加 `tasks=1`，如 `GET /api/status?light=1&tasks=1`。账号的 `runtime` 包含当前任务 task、下一步 next、当前竿次 cycle 和队列长度 queue。旧版本缺少该对象时沿用原阶段显示。
+- 展开诊断时以相同令牌调用 `GET /api/diagnostics?uin=<账号>`。响应含上述字段及 potion、discard、events、metrics、ocr、plugins、conflicts。时间线最多 160 条，时间戳 ts 为 Unix 秒，耗时单位毫秒。metrics 为进程级指标，plugins 为各插件汇总。切换账号后丢弃旧响应。使用 textContent 渲染，避免把动态文字作为 HTML。
+- 在账号模板和覆盖编辑器中展示布尔字段 `bag_auto_page`。默认开启，关闭后未读页库存未知，恢复继承请移除该账号的覆盖值。
+- 默认控制台监听 `fish-status` 事件，复用已有刷新结果。按 uin 保留未变化的卡片，避免重置下拉框。不要假定每次刷新都会替换整个列表。
+- 默认界面源码位于 [ui/console](../ui/console)，运行 `python tools/console_bundle.py` 生成兼容资源，运行 `python tools/console_bundle.py --check` 核对。自定义 UI 可以直接使用 JSON 接口。

@@ -54,6 +54,9 @@ class CastingMixin:
         now = time.time()
         uid = self._current_uin()
         jobs = self.__dict__.setdefault("_snapshot_jobs", {})
+        check = getattr(getattr(self, "_shop", None), "wait", None)
+        if check and check["uid"] == uid and check["kind"] in ("bag", "coins"):
+            return False
         if (uid in jobs or uid in getattr(self, "_processing_images", ())
                 or uid in getattr(self, "_reading_snapshots", ())):
             return False
@@ -74,8 +77,8 @@ class CastingMixin:
                 if kind == "record":
                     state["record_counts"] = [now, *counts]
                 elif ok:
-                    scans[uid] = dict(start=now, asked=now, number=1, group=self.group_a,
-                                      bot=self.game_bot, cycle=state.get("cycle"), rows=[], spans={})
+                    from .flow8.inventory import new_scan
+                    scans[uid] = new_scan(now, self.group_a, self.game_bot, state.get("cycle"))
                 self._expect = kind
                 self._save_state()
             return ok

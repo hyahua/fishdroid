@@ -36,7 +36,7 @@ from .auto_shop import ShopMixin
 from .plugin_api5 import Pipeline
 from .fast_events import Hubs
 
-VERSION = "7.1.17"
+VERSION = "8.0.0"
 
 # 旧安装器保留平台 schema，热更在内存中补上相同的账号字段。
 ACCOUNT_SCHEMA_ADDITIONS = {
@@ -346,6 +346,14 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
             @web.middleware
             async def current_settings(request, handler):
                 response = await handler(request)
+                if (request.path == "/api/status" and request.method == "GET" and
+                        request.query.get("tasks") == "1" and response.status == 200):
+                    import json
+                    from .flow8.diagnostics import snapshot
+                    data = json.loads(response.body)
+                    for row in data.get("accounts", []):
+                        row["runtime"] = snapshot(self, str(row["uin"]))
+                    response.text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
                 if request.path == "/api/config" and request.method == "GET" and response.status == 200:
                     import json
                     data = json.loads(response.body)
@@ -370,7 +378,9 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
             @web.middleware
             async def default_console(request, handler):
                 if request.path == "/assets/console-pc.js" and request.method == "GET":
-                    js = asset.with_name("console-pc.js")
+                    js = asset.with_name(f"console-{VERSION}.js")
+                    if not js.is_file():
+                        js = asset.with_name("console-pc.js")
                     if js.is_file():
                         text = js.read_text("utf-8-sig")
                         if _qr_console:

@@ -453,6 +453,8 @@ class Runtime:
         if "read_bag" in self.h.entries[n]["permissions"]:
             keys+=("items",)
         extra = {}
+        from .flow8.diagnostics import extend
+        extend(extra, self.h.p, u, self.h.entries[n])
         if "items" in keys and self.h.entries[n].get("requires_capabilities",{}).get("item_inventory"):
             from .managed_items import inventory
             extra["inventory"] = inventory(state)
