@@ -364,6 +364,11 @@ class SignedMarket(unittest.IsolatedAsyncioTestCase):
         self.p.VERSION = self.restart_version = VERSION
         enqueue = ConsolePlugins.enqueue
         def no_backfill(host, name, event, uid, payload, job, *args, **kwargs):
+            # The two report editions schedule a read-only digest refresh
+            # on their first idle timer. Keep actual install jobs observable.
+            if (name in ("fish_report", "today_catch") and event == "on_timer"
+                    and uid == "" and job == {"kind": "digest_sync"}):
+                return True
             if (name=="fish_report" and event=="on_start" and job.get("kind")=="backfill"
                     and set(job) <= {"kind","encounters","invalid_groups"}):
                 return True

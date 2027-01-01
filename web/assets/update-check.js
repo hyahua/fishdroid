@@ -1906,6 +1906,8 @@ body.lake-ui{flex-direction:column}
       }
 
       const editor=el(card,"form",null,"edit640");editor.onsubmit=e=>{e.preventDefault();saveBtn.click()};
+      const reviewed=m.signed&&m.trusted;
+      const reportAddress=reviewed&&m.permissions.includes("send_group")&&m.schema.channel&&m.schema.group_id;
       let draft,want,hint,saveBtn;
       function mark(){
         dirty.add(id);
@@ -1921,6 +1923,11 @@ body.lake-ui{flex-direction:column}
       async function saveDraft(){
         if([...dirty].some(x=>x!==id))throw Error("请撤销其他插件未保存的修改");
         const next=clean(draft);
+        if(reportAddress&&next.enabled&&next.settings.channel==="群聊"){
+          const address=String(next.settings.group_id||"").trim();
+          if(!/^[1-9][0-9]{4,11}$/.test(address))throw Error("请填写正确的接收群号");
+          next.settings.group_id=address;
+        }
         if(next.enabled&&!next.accounts.length&&m.scope!=="global")throw Error("请选择生效账号");
         if(!editor.checkValidity()){
           openCard(id);
@@ -1938,13 +1945,15 @@ body.lake-ui{flex-direction:column}
           const targets=next.accounts.map(u=>nick(u)+(m.permissions.includes("transfer_coins")?" · A群 "+(ex?.targets?.[u]?.[0]||"未配置"):"")+(next.groups[u]?"（"+(next.groups[u].join("、")||"无群")+"）":"")).join("、");
           const off=list.filter(x=>x.config.enabled&&m.supersedes?.includes(x.manifest.id)).map(x=>x.manifest.name);
           const notice=off.length?"\n将同时停用「"+off.join("」「")+"」，保留设置和数据。":"";
-          if(!confirm(summary(m)+notice+"\n生效账号  "+(targets||"仅全局")+(publicReply?"\n允许在授权群范围以外的原群回复查询，请检查黑名单。":"")+"\n"+modes[next.mode]+"模式，确认授权？"))return;
+          if(!reviewed){
+            if(!confirm(summary(m)+notice+"\n生效账号  "+(targets||"仅全局")+(publicReply?"\n允许在授权群范围以外的原群回复查询，请检查黑名单。":"")+"\n"+modes[next.mode]+"模式，确认授权？"))return;
+          }else if(off.length&&!confirm("启用「"+m.name+"」"+notice+"继续吗？"))return;
         }
         const updated=await api({action:"save",id,config:next,confirm:m.sha256});
         dirty.delete(id);render(updated,id);
         if(next.enabled&&next.mode==="takeover"&&updated.providers?.some(v=>v.plugin===id)){
           const route=dlg.querySelector(".routes640");
-          if(route&&confirm("插件已启用。现在选择要接管的功能和账号？")){
+          if(route&&(reviewed||confirm("插件已启用。现在选择要接管的功能和账号？"))){
             route.open=true;route.scrollIntoView({block:"start"});
           }
         }
@@ -1961,12 +1970,13 @@ body.lake-ui{flex-direction:column}
       const control=(k,s)=>layout.fields?.[k]?.control||(
         k==="style"&&s.type==="select"?"style":k==="hour"&&s.type==="integer"&&s.max===23?"hour":
         k==="whitelist"&&s.type==="string"?"items":"");
-      const display=(k,s)=>layout.fields?.[k]?.label||({style:"海报样式",nickname:"游戏昵称",whitelist:"购买清单",hour:"日报时间（北京时间）"})[k]||s.label||k;
+      const display=(k,s)=>reportAddress&&k==="group_id"?"接收群号":layout.fields?.[k]?.label||({style:"海报样式",nickname:"游戏昵称",whitelist:"购买清单",hour:"日报时间（北京时间）"})[k]||s.label||k;
       function edit(src){
         editor.replaceChildren();draft=clean(src);
         const batch=row(editor);
         want=field(batch,"启用",{type:"boolean"},draft.enabled,v=>{draft.enabled=v;mark()});
         el(batch,"b","生效账号");
+        if(reviewed)el(editor,"small","启用即允许插件在所选账号使用全部声明权限。停用后停止执行。");
         const accounts=part(editor,"chips640");
         if(!data.accounts.length)el(accounts,"small","还没有可选账号");
         const checks=[];
@@ -1983,7 +1993,7 @@ body.lake-ui{flex-direction:column}
         const advanced=fold(editor,"高级设置");
         const expert=row(advanced),keys=Object.keys(modes);
         field(expert,"优先级",{type:"integer",min:1,max:1000},draft.priority,v=>{draft.priority=v;mark()});
-        field(expert,"模式",{type:"select",options:keys.slice(0,keys.indexOf(m.mode)+1).map(k=>modes[k])},modes[draft.mode],v=>{draft.mode=keys.find(k=>modes[k]===v);mark()});
+        if(!reviewed||draft.mode!==m.mode)field(expert,"模式",{type:"select",options:keys.slice(0,keys.indexOf(m.mode)+1).map(k=>modes[k])},modes[draft.mode],v=>{draft.mode=keys.find(k=>modes[k]===v);mark()});
         const extra=part(advanced,"extra640"),single=part(advanced,"single640");
         function refreshAccounts(){
           for(const sel of common.parentNode.querySelectorAll("select[data-account]")){
@@ -2013,6 +2023,7 @@ body.lake-ui{flex-direction:column}
             });
             if(local&&!own){el(area,"small","继承 · "+String(value(k,"")));return}
             const label=local?"此账号":display(k,s);
+            if(reportAddress&&k==="group_id")el(area,"small","可填写 A/B 以外的群。请确保发送账号已入群，群成员将看到报告。");
             const set=v=>{
               if(local)(draft.overrides[u]??={})[k]=v;else draft.settings[k]=v;
               mark();inherited.forEach(fn=>fn());
@@ -2076,12 +2087,15 @@ body.lake-ui{flex-direction:column}
           const opened=Array.from(single.querySelectorAll("details[open]"),x=>x.dataset.uid);
           inherited.length=count;single.replaceChildren();
           if(!draft.accounts.length)return;
-          el(single,"h3","账号覆盖与群授权");
-          el(single,"small","默认继承账号群范围。仅在需要限制时指定群。");
+          const legacy=draft.accounts.some(u=>draft.groups[u]);
+          if(reviewed&&!legacy&&!Object.values(specs).some(s=>s.scope!=="global"&&m.scope!=="global"))return;
+          el(single,"h3",reviewed?"账号单独设置":"账号覆盖与群授权");
+          if(!reviewed)el(single,"small","默认继承账号群范围。仅在需要限制时指定群。");
+          else if(legacy)el(single,"small","已保留旧版限群设置，取消限制后可向其他指定群投递。");
           for(const u of draft.accounts){
             const sub=fold(single,nick(u)+(draft.groups[u]?" · 已限群":""));sub.dataset.uid=u;
             sub.open=opened.includes(u);
-            if(m.api_version>=3){
+            if(m.api_version>=3&&(!reviewed||draft.groups[u])){
               const allowed=data.groups[u]||[];
               field(sub,"仅允许指定的群",{type:"boolean"},!!draft.groups[u],on=>{
                 if(on)draft.groups[u]=allowed.slice();else delete draft.groups[u];mark();refreshAccounts();individual();

@@ -675,7 +675,7 @@ class PluginAPI3:
             for record in book._read_records():
                 uid = str(record.get("uin", ""))
                 group = str(record.get("group", ""))
-                if uid not in profiles or group not in profiles[uid]["cards"] or record.get("manual"):
+                if uid not in profiles or group not in self.groups(uid) or group not in profiles[uid]["cards"] or record.get("manual"):
                     continue
                 ts, variant = record.get("ts"), record.get("variant")
                 if (type(ts) in (int, float) and cutoff <= ts <= cutoff + 8 * 86400
@@ -1439,6 +1439,19 @@ class PluginJobs:
         values.update(row["overrides"].get(uid, {}))
         return values
 
+    def report_destination(self, name, uid):
+        """An explicit outbound address, never an event or game-command subscription."""
+        m, row = self.entries[name], self.config[name]
+        if not (m.get("signed") and m.get("trusted") and "send_group" in m["permissions"]
+                and row["enabled"] and row["mode"] != "observe" and self.active(name, uid)
+                and uid not in row.get("groups", {})):
+            return ""
+        settings = row["settings"]
+        group = str(settings.get("group_id", "")).strip()
+        if settings.get("channel") == "群聊" and re.fullmatch(r"[1-9][0-9]{4,11}", group):
+            return group
+        return ""
+
     def profiles(self, name):
         result = {}
         for uid in self.config[name]["accounts"]:
@@ -1447,6 +1460,10 @@ class PluginJobs:
                 result[uid] = dict(nickname=str(s.get("nickname") or "")[:100],
                     cards={g:str((s.get("group_cards") or {}).get(g,""))[:100] for g in self.groups(uid) if self.permitted(name,uid,g)},
                     settings=self.options(name,uid))
+                # Existing report plugins test membership in cards before rendering.
+                dest = self.report_destination(name, uid)
+                if dest:
+                    result[uid]["cards"].setdefault(dest, "")
         return result
 
     def groups(self, uid):
@@ -1814,7 +1831,8 @@ class PluginJobs:
                 return (dest==msg["data"].get("group") and msg["event"]=="on_command"
                         and "reply" in perms and self.command_permitted(
                             name,uid,dest,msg["data"].get("command"),msg.get("command_sender")))
-            return self.permitted(name,uid,dest)
+            return self.permitted(name,uid,dest) or (
+                item.get("to") == "group" and dest and dest == self.report_destination(name,uid))
 
         if private:
             require("send_private" in perms and msg["event"] in ("on_timer","on_panel","on_command","on_schedule"))
@@ -1823,7 +1841,7 @@ class PluginJobs:
             require("send_group" in perms and msg["event"] in ("on_action","on_query","on_panel","on_timer","on_schedule","on_trigger","on_command"))
             uid=uid or str(item["uid"])
             group=str(item.get("group",group))
-            require(group and self.permitted(name,uid,group))
+            require(group and allowed_group(group))
         else:
             require(item.get("to")=="reply" and allowed_group(group))
         require(self.active(name,uid) and uid)
