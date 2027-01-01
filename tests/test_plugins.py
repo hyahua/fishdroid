@@ -51,6 +51,19 @@ class PluginsTest(unittest.IsolatedAsyncioTestCase):
         self.host.emit("on_message", A)
         self.assertFalse(self.host.jobs or self.host.proc or self.host.timer or self.host.root.exists())
 
+    async def test_supersedes_requires_project_signature(self):
+        with self.assertRaisesRegex(ValueError, "项目签名"):
+            await self.install("return {}", api_version=4, supersedes=["lite"])
+        self.assertFalse(self.host.entries)
+
+    async def test_plugin_disk_limit_diagnostic(self):
+        h = self.host
+        home = h.data / "sample" / "files"
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "data.bin").write_bytes(bytes(1024**2))
+        with self.assertRaisesRegex(ValueError, "插件空间已满"):
+            await h.child(home, {"limits": {"disk_mb":1}}, None)
+
     async def test_untrusted(self):
         with self.assertRaises(ValueError):
             await self.install("raise Exception()", trust=False)

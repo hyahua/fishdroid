@@ -1093,6 +1093,13 @@ def unpack(raw, root, engine, platform):
     v5.validate(m)
     m["trusted"] = trusted
     m["signed"] = "manifest.sig" in files
+    if "supersedes" in m:
+        # Optional on old hosts. Never delegate cross-plugin writes to a worker.
+        targets = strings(m["supersedes"])
+        require(api >= 4 and m["signed"] and trusted and m["hot_reload"]
+                and 1 <= len(targets) <= 8 and not set(targets).intersection(m["requires"])
+                and all(ID.fullmatch(k) and k != m["id"] for k in targets),
+                "自动停用互斥插件需要项目签名和有效的插件编号")
     m["sha256"] = digest(raw)
     return m
 
@@ -1369,6 +1376,10 @@ def background_main():
         original.buffer.write(out)
 
 
+class JobFailure(ValueError):
+    """User-facing host diagnostics without child stderr or local paths."""
+
+
 class PluginJobs:
     def refresh_media(self):
         selected={uid for n in self.image_subs() for uid in self.config[n]["accounts"]}
@@ -1621,10 +1632,11 @@ class PluginJobs:
             self.runners[name]=asyncio.create_task(self.run_queue(name,self.generation))
         return True
 
-    def job_error(self,name,uid,event,reason):
-        self.note(name,"后台任务失败 "+reason)
+    def job_error(self,name,uid,event,reason,detail=None):
+        diagnostic = event+" · "+(detail or reason)
+        self.note(name,"后台任务失败 "+diagnostic)
         if "panel" in self.entries[name]["permissions"]:
-            self.cards[name]="任务失败 · "+reason
+            self.cards[name]="任务失败 · "+diagnostic
         self.emit("on_task_error",uid,name,source=event,error=reason)
 
     async def run_queue(self,name,generation):
@@ -1722,14 +1734,18 @@ class PluginJobs:
                 if name in self.subs.get("on_task_done",()):
                     self.emit("on_task_done",uid,name,result=answer.get("result"),source=event)
             except Exception as exc:
-                self.job_error(name,uid,event,type(exc).__name__)
+                reason = str(exc) if isinstance(exc,JobFailure) else type(exc).__name__
+                if isinstance(exc,asyncio.TimeoutError):
+                    reason = "后台进程超时"
+                self.job_error(name,uid,event,"ValueError" if isinstance(exc,JobFailure) else type(exc).__name__,reason)
 
     async def child(self,home,msg,media):
         home.mkdir(exist_ok=True,parents=True)
         limits=msg.get("limits",{})
         if limits:
             size=await asyncio.to_thread(lambda:sum(p.stat().st_size for p in home.rglob("*") if p.is_file()))
-            require(size<limits["disk_mb"]*1024**2,"插件空间已满")
+            if size >= limits["disk_mb"]*1024**2:
+                raise JobFailure(f'插件空间已满（{size//1024**2}/{limits["disk_mb"]} MiB），请先备份并清理过期文件')
         with tempfile.TemporaryDirectory(dir=home) as tmp:
             if media:
                 image=Path(tmp)/"image.bin"
@@ -1744,9 +1760,16 @@ class PluginJobs:
                 if proc.returncode is None:
                     proc.kill()
                     await proc.wait()
-            require(proc.returncode==0 and len(out)<48000)
-            ans=json.loads(out)
-            require(isinstance(ans,dict))
+            if proc.returncode:
+                raise JobFailure(f"后台进程异常退出（代码 {proc.returncode}）")
+            if len(out)>=48000:
+                raise JobFailure("后台结果超出 48000 字节限制")
+            try:
+                ans=json.loads(out)
+            except (ValueError,UnicodeError):
+                raise JobFailure("后台结果不是有效的 JSON") from None
+            if not isinstance(ans,dict):
+                raise JobFailure("后台结果格式错误")
             return ans
 
     def output_path(self,name,file):
@@ -2650,6 +2673,19 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     row["targets"]={u:self.engine.target(u) for u in row["accounts"]}
             else:
                 raise ValueError("操作无效")
+        # Only a confirmed, explicit enable can turn off an existing plugin.
+        # Both changes are staged in the same copy and validated before commit.
+        replaced = set()
+        if (action == "save" and body["config"].get("enabled") is True
+                and not self.config[name]["enabled"] and config[name]["enabled"]):
+            for other in entries[name].get("supersedes", ()):
+                if other not in entries or not config[other]["enabled"]:
+                    continue
+                target = entries[other]
+                require(name in target["conflicts"] and name not in target.get("supersedes", ()),
+                        "目标插件未声明单向互斥，请手动停用 "+other)
+                config[other]["enabled"] = False
+                replaced.add(other)
         active = {k for k in entries if config[k]["enabled"]}
         if body.get("automatic"):
             require(action=="install" and inheriting)
@@ -2667,6 +2703,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     require(not (set(meta["commands"])|set(meta.get("aliases",{}))) & (set(entries[other]["commands"])|set(entries[other].get("aliases",{}))), "指令冲突 "+other)
             conflicts = set(meta["conflicts"]) & active
             require(not conflicts, "与已启用插件冲突 "+",".join(sorted(conflicts)))
+            require(not active.intersection(meta.get("supersedes", ())),
+                    "请先停用 "+meta["name"]+" 再启用其替代的插件")
         checked = set()
         while checked != active:
             ready = {k for k in active - checked if set(entries[k]["requires"]) <= checked}
@@ -2676,6 +2714,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         running = self.started
         was = set(n for names in self.subs.values() for n in names)
         changed = was if action == "disable_all" else ({name} if action != "order" else set())
+        changed.update(replaced)
         if running:
             for n in changed & set(self.subs.get("on_stop", ())):
                 for uid in self.lifecycle("on_stop", n):
@@ -2683,8 +2722,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         async with self.lock:
             self.generation += 1
             await self.stop_jobs()
-            self.cards.pop(name,None)
             for key in changed:
+                self.cards.pop(key,None)
                 self.panel_data.pop(key,None)
             self.history.clear()
             self.waits.clear()
@@ -2755,6 +2794,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 except OSError:
                     self.note(name, "旧插件包清理失败")
             self.note(name or "core", action)
+            for other in sorted(replaced):
+                self.note(other, "启用 "+entries[name]["name"]+" 后已自动停用，设置和数据已保留")
             self.reindex()
             if running:
                 self.refresh_media()

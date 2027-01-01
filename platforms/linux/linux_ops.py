@@ -97,12 +97,13 @@ def sample(plugin):
     free=m['MemAvailable']
     limit=int(plugin._get('cloud_min_free_mb',120) or 120)
     _pressure=policy(free,_pressure,limit)
-    n=1 if _pressure or m['MemTotal']<3072 else int(plugin._get('ocr_parallel',1) or 1)
+    requested = ocr._managed_parallel or int(plugin._get('ocr_parallel',1) or 1)
+    n=1 if _pressure or m['MemTotal']<3072 else requested
     ocr.set_parallel(min(2,n))
     ocr.release_idle()
     measured=sorted(latencies)
     stats.update(cpu=usage,total=m['MemTotal'],free=free,swap=m['SwapTotal']-m['SwapFree'],
-        swapTotal=m['SwapTotal'],pressure=_pressure,parallel=ocr._OCR_PARALLEL,
+        swapTotal=m['SwapTotal'],pressure=_pressure,parallel=ocr.concurrency(),
         busy=ocr._busy,queued=len(ocr._waiters),samples=len(measured),failures=_failures,
         median=measured[len(measured)//2] if measured else None,
         p95=measured[(len(measured)*95-1)//100] if measured else None)

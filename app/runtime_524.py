@@ -1097,6 +1097,11 @@ class RuntimeMixin:
     def _bind_runtime(self, app):
         async def diagnose(request):
             return await diagnostics.endpoint(self, request)
+        async def profile(request):
+            from .flow8 import ocr_profile
+            return await ocr_profile.endpoint(self, request)
+        app.router.add_get("/api/ocr-profile", profile)
+        app.router.add_post("/api/ocr-profile", profile)
         app.router.add_get("/api/diagnostics", diagnose)
         app.router.add_get("/api/automation", self._runtime_api)
         app.router.add_get("/api/plugins", self.plugins.api)

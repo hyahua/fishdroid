@@ -202,7 +202,7 @@ def inherit(old,new):
            for k in new.get("requires_capabilities",{})):
         return False
     return all(old.get(k)==new.get(k) for k in ("templates","calls","endpoints","providers","flows","services",
-        "group_reply_setting","actions","item_rules","api_imports","api_exports","clocks","aliases","schema","memory_binding","pond_bridge"))
+        "group_reply_setting","supersedes","actions","item_rules","api_imports","api_exports","clocks","aliases","schema","memory_binding","pond_bridge"))
 
 
 def write(path,data):

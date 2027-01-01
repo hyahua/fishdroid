@@ -36,7 +36,7 @@ from .auto_shop import ShopMixin
 from .plugin_api5 import Pipeline
 from .fast_events import Hubs
 
-VERSION = "8.0.2"
+VERSION = "8.0.3"
 
 # 旧安装器保留平台 schema，热更在内存中补上相同的账号字段。
 ACCOUNT_SCHEMA_ADDITIONS = {
@@ -208,14 +208,10 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
 
         # OCR 线程数按配置生效（弱设备调小，避免识别时整机卡顿）
         try:
-            from . import ocr
-
-            ocr.set_threads(int(self._get("ocr_threads", 2)))
-            if self._get("cloud_mode", False) and self._get("ocr_threads", 2) == 1:
-                ocr.limit_native_threads()
-            ocr.set_parallel(int(self._get("ocr_parallel", 2) or 2))
-        except Exception:  # noqa: BLE001
-            pass
+            from .flow8 import ocr_profile
+            ocr_profile.configure(self)
+        except (ValueError, TypeError, OSError) as exc:
+            logger.warning(f"OCR 配置无效，保留默认值：{type(exc).__name__}")
 
         from .cloud_update import CloudUpdater, ROOT, atomic_json
         self.cloud_updater = CloudUpdater(self)

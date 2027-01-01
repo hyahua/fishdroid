@@ -36,10 +36,42 @@ _OCR_PARALLEL = 2
 metrics = dict(crop_hits=0, prewarmed=0, cache=0, joined=0, expired=0, runs=0, queue_ms=0, infer_ms=0, load_ms=0)
 _waiters = []
 _busy = 0
+_pending_profile = None
+_managed_parallel = None
+_pressure = None
+
+
+def configure_profile(parallel, threads, automatic, managed):
+    global _pending_profile
+    _pending_profile = (parallel, threads, automatic, managed)
+    _apply_pending()
+
+
+def _apply_pending():
+    # A running call owns the old model until the last occupied slot drains.
+    global _ENGINE, _pending_profile, _managed_parallel, _pressure, _INIT_ERROR
+    if not _pending_profile or _busy or not _LOCK.acquire(blocking=False):
+        return
+    try:
+        from .flow8.ocr_profile import Pressure
+        parallel, threads, automatic, managed = _pending_profile
+        if threads != _OCR_THREADS:
+            _ENGINE = None
+            _INIT_ERROR = None
+        set_threads(threads)
+        set_parallel(parallel)
+        _managed_parallel = parallel if managed else None
+        _pressure = Pressure() if automatic else None
+        _pending_profile = None
+    finally:
+        _LOCK.release()
 
 
 def concurrency():
     """Respect the configured/platform ceiling. Under pressure serialize new work."""
+    _apply_pending()
+    if _pending_profile:
+        return 1
     if _OCR_PARALLEL > 1:
         try:
             from .cloud_guard import available_mb
@@ -48,6 +80,8 @@ def concurrency():
                 return 1
         except (ImportError, OSError, TypeError):
             pass
+        if _pressure:
+            return _pressure.limit(_OCR_PARALLEL)
     return _OCR_PARALLEL
 
 
@@ -63,6 +97,7 @@ async def _slot():
 
     def wake():
         global _busy
+        _apply_pending()
         while _waiters and (not _busy or _busy < concurrency()):
             row = min(_waiters, key=lambda item: item[0])
             _waiters.remove(row)

@@ -44,7 +44,8 @@
     m.api_imports?"读取插件结果  "+Object.values(m.api_imports).map(x=>x.plugin+"."+x.key).join(" · "):"",
     m.api_exports?"共享结果  "+Object.entries(m.api_exports).map(([k,v])=>k+" → "+v.to.join("、")+"（"+v.ttl+" 秒）").join(" · "):"",
     m.requires.length?"需要  "+m.requires.join(" "):"",
-    m.conflicts.length?"冲突  "+m.conflicts.join(" "):"",
+    m.conflicts.length?"不能同时启用（不代表已安装）  "+m.conflicts.join(" "):"",
+    m.supersedes?.length?"启用时自动停用已开启的互斥插件  "+m.supersedes.join(" "):"",
     m.signed?"项目签名已验证":m.trusted?"已在设备核准":"未签名，需在设备核准后才能启用"].filter(Boolean).join("\n");
   async function api(body){
     const token=new URLSearchParams(location.search).get("token")||localStorage.getItem("fishing.token")||"";
@@ -60,7 +61,10 @@
     input.click();
   };
   const patchNotice=m=>m.integrated?"\n已集成，无需再安装。":m.compat_error?"\n"+m.compat_error:m.memory_binding?"\n授权后通过本体道具接口生效。":"";
-  function installed(data){render(data)}
+  function installed(data,m){
+    render(data);
+    if(m?.id==="fish_report")document.dispatchEvent(new Event("fish-report-installed"));
+  }
   async function install(f){
     if(f.size>12582912)throw Error("插件包最大 12 MiB，API 1 最大 384 KiB");
     const bytes=new Uint8Array(await f.arrayBuffer());
@@ -592,6 +596,7 @@
       const frame=part(panelBox,"frame640");
       if(hasPanel&&active){
         const statsBox=part(panelBox,"statsBox640"),msg=el(panelBox,"p",panel||""),line=row(panelBox);
+        msg.style.whiteSpace="pre-wrap";msg.style.overflowWrap="anywhere";
         function paint(v={}){
           statsBox.replaceChildren();
           if(v.stats?.length){
@@ -679,7 +684,9 @@
           !!(m.group_reply_setting&&next.settings[m.group_reply_setting]);
         if(next.enabled&&(!enabled||scope(before)!==scope(next)||m.permissions.includes("transfer_coins")&&JSON.stringify([before.settings,before.overrides])!==JSON.stringify([next.settings,next.overrides]))){
           const targets=next.accounts.map(u=>nick(u)+(m.permissions.includes("transfer_coins")?" · A群 "+(ex?.targets?.[u]?.[0]||"未配置"):"")+(next.groups[u]?"（"+(next.groups[u].join("、")||"无群")+"）":"")).join("、");
-          if(!confirm(summary(m)+"\n生效账号  "+(targets||"仅全局")+(publicReply?"\n允许在授权群范围以外的原群回复查询，请检查黑名单。":"")+"\n"+modes[next.mode]+"模式，确认授权？"))return;
+          const off=list.filter(x=>x.config.enabled&&m.supersedes?.includes(x.manifest.id)).map(x=>x.manifest.name);
+          const notice=off.length?"\n将同时停用「"+off.join("」「")+"」，保留设置和数据。":"";
+          if(!confirm(summary(m)+notice+"\n生效账号  "+(targets||"仅全局")+(publicReply?"\n允许在授权群范围以外的原群回复查询，请检查黑名单。":"")+"\n"+modes[next.mode]+"模式，确认授权？"))return;
         }
         const updated=await api({action:"save",id,config:next,confirm:m.sha256});
         dirty.delete(id);render(updated,id);

@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PARTS = ("transfers", "updates", "settings", "overview", "plugins", "components")
+PARTS = ("transfers", "updates", "settings", "overview", "plugins", "components", "ocr")
 DEST = ROOT / "web/assets/update-check.js"
 
 
