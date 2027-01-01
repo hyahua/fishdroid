@@ -65,11 +65,18 @@ def integrate(files, base, patch, version):
     patch('test.py',"Main.VERSION=='7.1.1'",f"Main.VERSION=='{version}'")
 
 
+def with_shared_qq_root(source, base):
+    # The signed POSIX baseline can predate the shared QQ root permission checks.
+    shared = (base.parents[1] / 'app/retention.py').read_text(encoding='utf-8')
+    return (source[:source.index('def _qq_data_root(')]
+            + shared[shared.index('def _qq_data_root('):shared.index('_QQ_USAGE_CACHE:')]
+            + source[source.index('_QQ_USAGE_CACHE:'):])
+
+
 def integrate_storage(files, base, patch, version):
     files['app/linux_media.py'] = (base / 'linux_media.py').read_bytes()
-    # Keep the existing POSIX retention scheduler, root selection and local data policy.
     name = 'app/retention.py'
-    source = files[name].decode()
+    source = with_shared_qq_root(files[name].decode(), base)
     source = (source[:source.index('def qq_cache_usage(')]
               + 'from .linux_media import qq_cache_usage, cleanup_qq_media\n\n'
               + source[source.index('_STORAGE_CACHE:'):source.index('def _prune_qq_tree(')]

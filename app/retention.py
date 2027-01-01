@@ -184,8 +184,12 @@ def _qq_data_root(plugin: Any = None) -> Path | None:
         if not raw:
             continue
         p = Path(raw)
-        if p.is_dir():
-            return p
+        try:
+            if p.is_dir() and (_os.name == "nt" or _os.access(p, _os.R_OK | _os.X_OK)):
+                return p
+        except OSError:
+            # A service with ProtectHome may not even stat /root/.config/QQ.
+            continue
     return None
 
 

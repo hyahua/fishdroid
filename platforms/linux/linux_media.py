@@ -57,11 +57,24 @@ def _accounts(root, uins, homes, proc=Path("/proc")):
 
 
 def _roots(root):
-    for child in root.iterdir():
-        if _HASH.fullmatch(child.name):
-            yield child / "nt_data"
-        elif _ACCOUNT.fullmatch(child.name):
-            yield child / "nt_qq" / "nt_data"
+    try:
+        for child in root.iterdir():
+            if _HASH.fullmatch(child.name):
+                yield child / "nt_data"
+            elif _ACCOUNT.fullmatch(child.name):
+                yield child / "nt_qq" / "nt_data"
+    except OSError:
+        # QQ can remove its home or change permissions after the initial probe.
+        return
+
+
+def _media_root(plugin):
+    from .retention import _qq_data_root
+    try:
+        root = _qq_data_root(plugin)
+        return root.resolve() if root else None
+    except OSError:
+        return None
 
 
 def _walk(root, folder, visit, selected=None):
@@ -103,10 +116,9 @@ def _walk(root, folder, visit, selected=None):
 
 
 def qq_cache_usage(force=False, plugin=None):
-    from .retention import QQ_MEDIA_DIRS, _qq_data_root
+    from .retention import QQ_MEDIA_DIRS
     global _USAGE
-    root = _qq_data_root(plugin)
-    root = root.resolve() if root else None
+    root = _media_root(plugin)
     with _LOCK:
         if not force and _USAGE and _USAGE[0] == root and time.monotonic() < _USAGE[1]:
             return dict(_USAGE[2])
@@ -131,16 +143,15 @@ def qq_cache_usage(force=False, plugin=None):
 def cleanup_qq_media(plugin, uin=None, dry_run=False, force=False, keep_hours=None,
                      categories=None, whole=None):
     from .retention import (PROJECT, DATA_ROOT, QQ_MEDIA_DIRS, QQ_MEDIA_DB_SUFFIXES,
-                            _qq_data_root, _invalidate_usage_cache, logger)
+                            _invalidate_usage_cache, logger)
     global _USAGE
     result = dict(ok=True, dry_run=bool(dry_run), uin=str(uin or ""), uins=[], unmapped=0,
                   files=0, freed_bytes=0, locked=0, categories={}, linux_media=True)
     if not plugin or (not force and not plugin._get("qq_media_cleanup_enable", True)):
         return dict(result, skipped="disabled")
-    root = _qq_data_root(plugin)
+    root = _media_root(plugin)
     if not root:
         return dict(result, skipped="no_qq_root")
-    root = root.resolve()
     now = time.time()
     try:
         interval = max(1, float(plugin._get("qq_media_cleanup_interval_hours", 6))) * 3600

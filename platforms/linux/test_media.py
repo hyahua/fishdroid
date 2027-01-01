@@ -51,6 +51,39 @@ class TestMedia(unittest.TestCase):
     def run_cleanup(self, *a, **kw):
         return retention.cleanup_qq_media(self.plugin,*a,**kw)
 
+    def test_fresh_install_protected_home(self):
+        self.cfg.clear()
+        def probe(path):
+            if path == Path("/root/.config/QQ"):
+                raise PermissionError(path)
+            return False
+        with patch.dict(os.environ, FISH_QQ_DATA_ROOT=""), patch.object(
+                Path, "home", return_value=self.base), patch.object(Path, "is_dir", probe):
+            self.assertIsNone(retention._qq_data_root(self.plugin))
+            sizes = retention.qq_cache_usage(True, self.plugin)
+            self.assertEqual(sizes["qq_mb"], 0)
+            self.assertEqual(sizes["qq_pic_mb"], 0)
+            self.assertEqual(self.run_cleanup(force=True)["skipped"], "no_qq_root")
+        self.file(self.a / "Pic/first", 1048576)
+        self.cfg["qq_data_root"] = str(self.root)
+        self.assertEqual(retention.qq_cache_usage(False, self.plugin)["qq_mb"], 1)
+
+    def test_inaccessible_candidate_does_not_hide_next(self):
+        self.cfg["qq_data_root"] = "/root/.config/QQ"
+        real = Path.is_dir
+        def probe(path):
+            if str(path) == self.cfg["qq_data_root"]:
+                raise PermissionError(path)
+            return real(path)
+        with patch.dict(os.environ, FISH_QQ_DATA_ROOT=str(self.root)), patch.object(
+                Path, "is_dir", probe):
+            self.assertEqual(retention._qq_data_root(self.plugin), self.root)
+
+    def test_root_changes_while_scanning(self):
+        for operation, error in (("iterdir", PermissionError), ("resolve", FileNotFoundError)):
+            with self.subTest(operation=operation), patch.object(Path, operation, side_effect=error):
+                self.assertEqual(retention.qq_cache_usage(True, self.plugin)["qq_mb"], 0)
+
     def test_usage_preview_protection(self):
         old = self.file(self.a/"Pic/old",1048576)
         self.file(self.b/"log/old",1048576)
