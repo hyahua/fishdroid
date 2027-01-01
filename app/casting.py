@@ -54,6 +54,10 @@ class CastingMixin:
         now = time.time()
         uid = self._current_uin()
         jobs = self.__dict__.setdefault("_snapshot_jobs", {})
+        check = getattr(self, "_wave_checks", {}).get(uid)
+        if check and check["sent"] and not check["result"].done() and self._wave_current(check):
+            # The bot does not include a request id. Do not mix two image replies.
+            return False
         check = getattr(getattr(self, "_shop", None), "wait", None)
         if check and check["uid"] == uid and check["kind"] in ("bag", "coins"):
             return False

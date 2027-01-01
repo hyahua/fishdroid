@@ -33,6 +33,8 @@ class MessagesMixin(Ownership, Reel):
             self._claim_account(account)
             self._UIN.set(account)
 
+        if self._wave_image(event, account, group_id, sender):
+            return
         if account in self._rare_images:
             self._capture_rare_effect_image(event)
 
@@ -481,6 +483,9 @@ class MessagesMixin(Ownership, Reel):
             not at_me
             and group_id == self.group_b
             and parser.is_cast_notice(text)
+            and not has_any_at
+            and not offering_mod.mentions_from_text(text)
+            and not offering_mod.mention_names(text)
         ):
             now = time.time()
             cast_cands: list[str] = []
@@ -978,7 +983,8 @@ class MessagesMixin(Ownership, Reel):
                 group_id, sender, text, has_any_at=has_any_at
             )
         ):
-            if at_me and group_id == self.group_b:
+            if (at_me and group_id == self.group_b
+                    and self._all_mentioned(event) == [self._current_uin()]):
                 self._rare_cast(text, event)
             self._state["cast_started_ts"] = time.time()
             self._state["cast_ack_fail_count"] = 0

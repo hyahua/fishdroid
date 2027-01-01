@@ -417,21 +417,60 @@ def _boxes(result):
     return " ".join(r["text"] for r in rows), rows
 
 
+def _wave_rows(engine, images, geometry, width, height, info):
+    """Find section headings first, then read only the effect panel."""
+    from . import parser
+    packed = [("", 0.)] * len(images)
+    anchors = {i for i, (x, right, y, h) in enumerate(geometry)
+               if (x < width * .065 and right - x < width * .55 and h > width * .015)
+               or (x < width * .15 and y < width * .10)
+               or (width * .35 < x < width * .65 and y > height - width * .06)}
+    def read(indices):
+        if not indices:
+            return 0.
+        rows, cost = engine.text_rec([images[i] for i in indices], False)
+        if len(rows) != len(indices):
+            raise ValueError("incomplete wave OCR")
+        for i, row in zip(indices, rows):
+            packed[i] = row
+        return cost
+    cost = read(sorted(anchors))
+    headings = parser.section_headers([dict(y0=geometry[i][2], text=packed[i][0])
+                                       for i in anchors if packed[i][1] >= .5])
+    starts = [y for y, label in headings if label == "生效中"]
+    panel = []
+    if len(starts) == 1:
+        end = min((y for y, label in headings if y > starts[0] and label != "生效中"),
+                  default=min(height, starts[0] + width * .48))
+        panel = [i for i, (_, _, y, _) in enumerate(geometry)
+                 if starts[0] < y < end and i not in anchors]
+        cost += read(panel)
+    info["omit"] = len(images) - len(anchors) - len(panel)
+    return packed, cost
+
+
 def _scan(engine, path, kind, info):
     # Per-call shallow copy: never mutate the shared detector or recognizer.
     from copy import copy
     reader = copy(engine)
     skipped = []
     all_crops = []
+    wave = {}
     def crop(img, polys):
         crops = engine.get_crop_img_list(img, polys)
         all_crops.extend(crops)
         geometry = [(min(b[:,0]),max(b[:,0]),(min(b[:,1])+max(b[:,1]))/2,
                      max(b[:,1])-min(b[:,1])) for b in polys]
         skipped.extend(_selection(kind, geometry, img.shape[1], img.shape[0]))
+        if kind == "wave":
+            wave.update(geometry=geometry, width=img.shape[1], height=img.shape[0])
         return crops
 
     def recognize(images, word=False):
+        if kind == "wave":
+            if word or len(images) != len(all_crops):
+                raise ValueError("unsupported wave layout")
+            return _wave_rows(engine, images, info=info, **wave)
         if not skipped or word or len(images)!=len(all_crops):
             skipped.clear()
             return engine.text_rec(images, word)
@@ -462,7 +501,7 @@ def _scan(engine, path, kind, info):
 
     reader.get_final_res=finish
     raw,times=reader(path)
-    info.update(total=len(all_crops),omit=0 if info.get("fallback") else len(skipped),
+    info.update(total=len(all_crops),omit=info.get("omit", 0 if info.get("fallback") else len(skipped)),
                 det_ms=round(1000*times[0]) if times else 0,
                 rec_ms=round(1000*times[-1]) if times else 0)
     return _boxes(raw)
@@ -475,6 +514,8 @@ def _run(path: str) -> tuple[str, list[dict[str, Any]]]:
     gate = memory_gate.get()
     kind = getattr(gate, "snapshot", None)
     info = getattr(gate, "timing", {})
+    if kind == "wave":
+        return _scan(engine, path, kind, info)
     if (kind == "record" and not getattr(engine,"use_cls",True)
             and getattr(engine.text_rec,"rec_batch_num",0)==1):
         try:

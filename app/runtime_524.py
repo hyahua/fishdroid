@@ -493,6 +493,8 @@ class RuntimeMixin:
                          (s.get("cast_started_ts") or 0) >= (s.get("last_cast_ts") or 0) > 0)):
                     self._event("debug", "取消过期收竿")
                     return False
+            if reason == "auto.wave_check" and not self._wave_before_send(uid):
+                return False
             if reason == "auto.giant_wave_cleanse" and (
                     not self._state.get("giant_wave_cleanse_inflight")
                     or (self._state.get("rare_effect_layers") or 0) <= 3

@@ -28,6 +28,10 @@ def event(text, owner=A, bot=BOT, group=G, age=0, mid=10):
 
 
 class RuntimeTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # Python 3.10 creates its async test task before synchronous setUp().
+        self.p._UIN.set(A)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -446,17 +450,141 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_cast_wave_no_hot_and_manual_clear(self):
         p=self.p
+        p._state["last_cast_ts"] = time.time()-3
+        p.conf["group_a"] = "22001"
         p._rare_cast("巨浪 每层+5%，本次50%概率触发脱钩",event("",age=2))
+        await asyncio.sleep(.05)
+        self.assertEqual(self.hub.send_private_msg.await_count,0)
+        self.assertFalse(p._rare_cleanse_blocks_cast())
+        task = p._wave_checks[A]["task"]
+        with patch.object(p, "_wave_ocr", AsyncMock(return_value=5)):
+            await p.on_group_message(self.wave_image())
+            await asyncio.wait_for(task, 1)
         await asyncio.gather(*p._rare_tasks)
-        self.assertEqual(p._state["rare_effect_layers"],10)
+        self.assertEqual(p._state["rare_effect_layers"],5)
         self.assertEqual(self.hub.send_private_msg.await_count,2)
         self.assertFalse(p._rare_cleanse_blocks_cast())
         msg="使用了「罐装净潮」"
-        self.assertFalse(p._rare_receipt(msg,event(msg,B)))
-        self.assertTrue(p._rare_receipt(msg,event(msg)))
-        self.assertFalse(p._rare_receipt(msg,event(msg)))
+        self.assertFalse(p._rare_receipt(msg,event(msg,B,group="22001")))
+        self.assertTrue(p._rare_receipt(msg,event(msg,group="22001")))
+        self.assertFalse(p._rare_receipt(msg,event(msg,group="22001")))
         self.assertEqual(p._state["items"][0]["held"],1)
         self.assertEqual(p._state["rare_effect_layers"],0)
+
+    def wave_image(self, owner=A, group="22001", bot=BOT, age=0):
+        return OneBotEvent(dict(self_id=A, user_id=bot, group_id=group, message_id=111,
+            time=int(time.time())-age, message=[
+                dict(type="at", data=dict(qq=owner)),
+                dict(type="image", data=dict(file=str(self.root/"bag.png")))]))
+
+    async def test_wave_dual_check(self):
+        p = self.p
+        p.conf.update(group_a="22001", auto_cleanse_giant_wave=True)
+        p._state.update(last_cast_ts=time.time()-2, phase=PHASE_WAIT_BITE,
+                        casts_since_refresh=9, bag_asked_ts=time.time()-70)
+        before = dict(p._state)
+        notice = "开始抛竿 巨浪 每层+5%，本次50%概率触发脱钩"
+        p._notify_rare_admins = AsyncMock()
+        image = asyncio.create_task(asyncio.sleep(0, b"fish"))
+        p._rare_images[A] = {(int(time.time())-2,0,"old"):image}
+        await p.on_group_message(event(notice))
+        p._rare_cast(notice, event(notice, mid=15))
+        await asyncio.sleep(.05)
+        self.assertEqual(self.hub.send_group_msg.await_count, 1)
+        job = p._wave_checks[A]
+        self.assertTrue(job["sent"])
+        for wrong in (dict(owner=B),dict(group=G),dict(age=60),dict(bot=B)):
+            await p.on_group_message(self.wave_image(**wrong))
+        self.assertFalse(job["result"].done())
+        p._rare_images[A] = {}
+        (self.root/"bag.png").write_bytes(b"mock")
+        with patch.object(ocr, "recognize", AsyncMock(return_value=(
+                "背包 第1/3页 生效中 1项 巨浪 剩余 5/12 消耗品 30件 ID104", []))) as read, \
+                patch("app.parser.parse_bag", side_effect=AssertionError):
+            await p.on_group_message(self.wave_image())
+            await asyncio.wait_for(job["task"], 1)
+            await p.on_group_message(self.wave_image())
+            await asyncio.sleep(.01)
+            read.assert_awaited_once()
+        self.assertEqual(p._state["rare_effect_layers"],5)
+        self.assertTrue(p._state["giant_wave_cleanse_pending"])
+        self.assertEqual(self.hub.send_group_msg.await_count,1)
+        p._notify_rare_admins.assert_awaited_once()
+        self.assertEqual(p._notify_rare_admins.await_args.args[2], [image])
+        self.assertIn(A,p._rare_images)
+        for key in ("items","casts_since_refresh","bag_asked_ts","last_send_ts","phase"):
+            self.assertEqual(p._state.get(key),before.get(key),key)
+
+    async def test_wave_reject_foreign_and_uncertain(self):
+        p = self.p
+        p.conf.update(group_a="22001", auto_cleanse_giant_wave=True)
+        p._state.update(last_cast_ts=time.time()-2, phase=PHASE_WAIT_BITE)
+        notice = "开始抛竿 巨浪 每层+5%，本次50%概率触发脱钩"
+        await p.on_group_message(event(notice, "91234567"))
+        self.assertFalse(getattr(p, "_wave_checks", {}))
+        for count in (None, 3, 0, 4):
+            p._state["last_cast_ts"] = time.time()-1
+            p._rare_cast(notice,event(notice))
+            await asyncio.sleep(.02)
+            job = p._wave_checks[A]
+            if count == 4:
+                p._state["last_cast_ts"] = time.time()
+            job["result"].set_result((None, int(time.time())))
+            with patch.object(p, "_wave_ocr", AsyncMock(return_value=count)):
+                await asyncio.wait_for(job["task"],1)
+            self.assertFalse(p._rare_cleanse_blocks_cast())
+        self.hub.send_private_msg.assert_not_awaited()
+
+    def test_wave_effect_section_only(self):
+        from app.parser import wave_check_layers
+        for text, expected in (("第1/3页 生效中 巨浪 剩余 4／12",4),
+                               ("第2/3页 生效中 巨浪 剩余 4/12",None),
+                               ("生效中 巨浪 剩余 14/12",None),
+                               ("生效中 巨浪 剩余 5",None),
+                               ("背包 消耗品 5件 巨浪 剩余 5/12",None),
+                               ("生效中 0项 消耗品 5件 巨浪 剩余 5/12",0)):
+            self.assertEqual(wave_check_layers(text, []), expected, text)
+
+    async def test_wave_no_inventory_and_reuse(self):
+        p = self.p
+        p.conf.update(group_a="22001", auto_cleanse_giant_wave=True)
+        p._state.update(last_cast_ts=time.time()-2, items=[], bag_asked_ts=time.time()-1)
+        p._expect = "bag"
+        p._rare_cast("巨浪 每层+5%，本次50%概率触发脱钩",event(""))
+        await asyncio.sleep(0)
+        job = p._wave_checks[A]
+        self.assertTrue(job["reuse"])
+        self.hub.send_group_msg.assert_not_awaited()
+        with patch.object(p, "_ocr_snapshot", AsyncMock(return_value=(
+                "背包 第1/3页 生效中 1项 巨浪 剩余4/12", [], "mock"))), \
+                patch("app.parser.parse_bag", return_value=[]), \
+                patch.object(p, "_record_ocr"), patch.object(p, "_collect_bag_page", AsyncMock(return_value=None)):
+            await p._handle_image(None, "bag", event=self.wave_image())
+            await asyncio.wait_for(job["task"],1)
+        await asyncio.gather(*p._rare_tasks)
+        self.assertEqual(self.hub.send_private_msg.await_count,2)
+        self.assertFalse(p._rare_cleanse_blocks_cast())
+
+    async def test_wave_skip_and_failure(self):
+        p = self.p
+        p.conf.update(group_a="22001", forward_rare_catch_images=False)
+        notice = "巨浪 每层+5%，本次50%概率触发脱钩"
+        for flags in ({},dict(auto_cleanse_giant_wave=True,dry_run=True),
+                      dict(dry_run=False,item_use_enabled=False)):
+            p.conf.update(flags)
+            p._state["last_cast_ts"] = time.time()-2
+            p._rare_cast(notice,event(""))
+            await asyncio.sleep(.01)
+        self.hub.send_group_msg.assert_not_awaited()
+        p.conf.update(dry_run=False,auto_cleanse_giant_wave=True,item_use_enabled=True)
+        p._state["last_cast_ts"] = time.time()-2
+        with patch.object(p, "_send", AsyncMock(return_value=False)) as send:
+            p._rare_cast(notice,event(""))
+            await p._wave_checks[A]["task"]
+            p._rare_cast(notice,event(""))
+            send.assert_awaited_once()
+        self.assertFalse(p._wave_checks)
+        self.assertFalse(p._rare_cleanse_blocks_cast())
 
     async def test_reel_transition_and_late_ack(self):
         p=self.p

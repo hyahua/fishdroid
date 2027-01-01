@@ -14,10 +14,11 @@ import aiohttp
 
 from . import parser
 from .components import At, Image
+from .flow8.wave import WaveCheck
 from .state import PHASE_WAIT_BITE
 
 
-class RareEffectsMixin:
+class RareEffectsMixin(WaveCheck):
     _delivery_dir = None
 
     def _delivery_file(self, batch):
@@ -110,7 +111,9 @@ class RareEffectsMixin:
         if not stamp or stamp < int(self._state.get("rare_window_start") or 0):
             return
         layers = counts.get("巨浪") if "巨浪" in names else 0
-        self._wave_sample("背包", layers, stamp)
+        check = getattr(self, "_wave_checks", {}).get(self._current_uin())
+        if not check or not self._wave_current(check):
+            self._wave_sample("背包", layers, stamp)
         if getattr(self, "plugins", None) and self.plugins.subs:
             self.plugins.emit("on_bag_update", self._current_uin())
             self.plugins.emit("on_effect_change", self._current_uin(), source="背包")
@@ -132,12 +135,15 @@ class RareEffectsMixin:
             self._receipt_delay(sent)
         self._state["fault_streak"] = 0
         layers = parser.giant_wave_layers(text) if "巨浪" in text else 0
-        self._wave_sample("抛竿", layers, stamp)
+        if type(layers) is int and 3 < layers <= 20:
+            self._start_wave_check(layers, stamp)
+        elif not sent or self._state.get("wave_checked_cast") != sent:
+            self._wave_sample("抛竿", layers, stamp)
         if getattr(self, "plugins", None) and self.plugins.subs:
             self.plugins.emit("on_cast_notice", self._current_uin())
             self.plugins.emit("on_effect_change", self._current_uin(), source="抛竿")
 
-    def _wave_sample(self, source, layers, stamp):
+    def _wave_sample(self, source, layers, stamp, *, check=None):
         state = self._state
         if (not stamp or stamp > time.time() + 5 or stamp <= state.get("wave_clear_ts", 0)
                 or stamp < max(state.get("rare_cast_ts", 0), state.get("rare_bag_ts", 0))):
@@ -170,7 +176,7 @@ class RareEffectsMixin:
                     state["giant_wave_cleanse_attempted"] = False
             self._queue_rare_cleanse(source, layers)
             if not state.get("rare_effect_notified"):
-                self._queue_rare_notification(source, layers, stamp)
+                self._queue_rare_notification(source, layers, stamp, check=check)
         if source == "抛竿":
             self._drop_window(self._current_uin())
         if previous != layers:
@@ -189,26 +195,32 @@ class RareEffectsMixin:
             self._log_event(f"[净化] 来源={source} 巨浪={layers}，预定下次抛竿前使用 104",
                             evt="rare.cleanse_queued", source=source, layers=layers)
 
-    def _queue_rare_notification(self, source, layers, end):
+    def _queue_rare_notification(self, source, layers, end, *, check=None):
         state = self._state
         uin = self._current_uin()
-        images = self._rare_images.get(uin, {})
+        if check:
+            end = check["end"]
         if not self.forward_rare_catch_images or self.dry_run or not self.enabled:
-            self._drop_window(uin)
+            if not check:
+                self._drop_window(uin)
             return
         if state.get("rare_effect_notified"):
-            self._drop_window(uin)
+            if not check:
+                self._drop_window(uin)
             self._log_event(f"[出红] 来源={source} 巨浪={layers} 本轮已通知，跳过")
             return
         admins = self._global_admin_ids() | self._admin_qq_for(uin)
         admins = sorted(uid for uid in admins if uid.isdigit())
         if not admins:
-            self._drop_window(uin)
+            if not check:
+                self._drop_window(uin)
             self._log_event(f"[出红] 来源={source} 巨浪={layers} 未配置管理员")
             return
         state["rare_effect_notified"] = True
         self._save_state(force=True)
-        self._rare_images.pop(uin, None)
+        images = check.pop("window") if check else self._rare_images.pop(uin, {})
+        if check:
+            check["window"] = {}
         rows = []
         for (ts, _, _), task in images.items():
             if ts <= end:

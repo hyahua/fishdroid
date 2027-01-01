@@ -324,6 +324,7 @@ class CloudUpdater:
             busy = (self.plugin._bite_sending or (lock and lock.locked())
                     or getattr(self.plugin, "_receipts", {}) or getattr(self.plugin, "_using", set())
                     or getattr(self.plugin, "_rare_tasks", set())
+                    or getattr(self.plugin, "_wave_checks", {})
                     or any(lane.waiting for lane in getattr(self.plugin, "_lanes", {}).values())
                     or any(time.monotonic()-v["started"] < 60 for v in
                            getattr(self.plugin, "_charm_requests", {}).values()))

@@ -225,12 +225,8 @@ class RecordsMixin(BagCollector):
             return "duplicate"
         return ""
 
-    async def _handle_image(self, comp: Image, expect: str | None = None,
-                            event=None) -> None:
+    async def _ocr_snapshot(self, comp, expect):
         started_image = time.monotonic()
-        received = time.time()
-        snapshot_ts = self._image_seconds(self._rare_time(event)) or received
-        record_request_ts = float(self._state.get("record_ask_ts") or 0)
         candidates = [comp.url, comp.file, comp.path]
         img_path = ""
         last_error = ""
@@ -292,6 +288,19 @@ class RecordsMixin(BagCollector):
             self._log_event(f"[图片] OCR 无结果（{ocr.last_error() or '空文本'}）")
             return
 
+        if expect == "wave":
+            return parser.wave_check_layers(text, boxes)
+        return text, boxes, img_path
+
+    async def _handle_image(self, comp: Image, expect: str | None = None,
+                            event=None) -> None:
+        received = time.time()
+        snapshot_ts = self._image_seconds(self._rare_time(event)) or received
+        record_request_ts = float(self._state.get("record_ask_ts") or 0)
+        snapshot = await self._ocr_snapshot(comp, expect)
+        if not snapshot:
+            return
+        text, boxes, img_path = snapshot
         if expect == "auto":
             kind, bag_items, rec = self._classify_reply(text, boxes)
             if kind == "bag":
@@ -309,6 +318,15 @@ class RecordsMixin(BagCollector):
                 return
 
         if expect == "bag" or (expect is None and re.search(r"ID\s*\d+", text)):
+            check = getattr(self, "_wave_checks", {}).get(self._current_uin())
+            if (check and check.get("reuse") and self._wave_current(check)
+                    and not check["result"].done() and event
+                    and str(event.get_group_id()) == check["group"]
+                    and str(event.get_sender_id()) == check["bot"]
+                    and self._all_mentioned(event) == [self._current_uin()]
+                    and check["end"] <= self._rare_time(event) <= received+5
+                    and self._rare_time(event) >= int(self._state.get("bag_asked_ts") or 0)):
+                check["result"].set_result((parser.wave_check_layers(text, boxes), snapshot_ts))
             # 多账号串号防御：背包图若明确 @ 了另一个自有账号，说明这张图
             # 不是当前上下文要的，别把它的道具写进本号。
             if event is not None:

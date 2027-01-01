@@ -147,7 +147,10 @@ class SenderMixin:
             )
             return False
 
+        separate_wave = reason == "auto.wave_check" and self.group_a != self.group_b
         gap = time.time() - float(self._state.get("last_send_ts") or 0)
+        if separate_wave and gap < self.min_interval:
+            return False  # Never sleep in the send lane ahead of a bite.
         if gap < self.min_interval:
             await asyncio.sleep(self.min_interval - gap)
 
@@ -202,6 +205,8 @@ class SenderMixin:
                     interval = 0.0
                 if interval and not urgent:
                     gap_all = time.time() - float(getattr(self, "_global_last_send_ts", 0) or 0)
+                    if separate_wave and gap_all < interval:
+                        return False
                     if gap_all < interval:
                         await asyncio.sleep(interval - gap_all)
                 # 排队时可能刚认出高层巨浪。实际发送前再核对，防止抛竿抢在 104 前面。
@@ -220,7 +225,8 @@ class SenderMixin:
                 ok = await self._send_chain(group_id, chain)
                 if not urgent:
                     self._global_last_send_ts = time.time()
-            self._state["last_send_ts"] = time.time()
+            if not separate_wave:
+                self._state["last_send_ts"] = time.time()
             if ok:
                 self._log_event(
                     f"[已发送·{uin}] {target}: {preview}",

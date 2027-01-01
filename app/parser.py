@@ -981,6 +981,25 @@ def active_names(text: str) -> list[str]:
     return found
 
 
+def wave_check_layers(text, boxes):
+    """A single active card is evidence. Missing or ambiguous OCR is not a reset."""
+    if bag_page(text, boxes)["current"] not in (None, 1):
+        return None
+    effects = bag_effect_text(text, boxes)
+    if not effects:
+        return None
+    active = split_active_section(effects)
+    if "巨浪" not in active:
+        return 0 if active_snapshot(effects)[2] else None
+    if re.search(r"生效中\s*0\s*[项件个]", effects):
+        return None
+    matches = re.findall(r"巨浪[\s:*：】」』]*剩余\s*(\d+)\s*[/／]\s*(\d+)", active)
+    if len(matches) != 1 or active.count("巨浪") != 1:
+        return None
+    count, limit = map(int, matches[0])
+    return count if 0 <= count <= limit <= 20 else None
+
+
 def active_effect_layers(text: str) -> dict[str, int]:
     """读取背包生效效果卡片显示的剩余次数/层数。"""
     return effect_counts(split_active_section(text))
