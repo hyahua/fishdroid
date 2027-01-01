@@ -1,5 +1,5 @@
 #!/bin/bash
-# FishAuto 8.0.3 - fresh Ubuntu 22.04 x86-64 only
+# FishAuto 8.0.4 - fresh Ubuntu 22.04 x86-64 only
 set -euo pipefail
 cd "$(dirname "$0")"
 test "$(id -u)" = 0
@@ -18,7 +18,7 @@ useradd --system --home-dir /opt/fishauto --shell /usr/sbin/nologin fishauto
 install -d -o root -g fishauto -m 750 /opt/fishauto
 install -d -o fishauto -g fishauto -m 750 /opt/fishauto/venv
 dpkg-deb -x linuxqq.deb /opt/fishauto/qq
-python3 -m zipfile -e fishauto-linux-8.0.3.zip /opt/fishauto
+python3 -m zipfile -e fishauto-linux-8.0.4.zip /opt/fishauto
 install -m 644 python-linux.lock /opt/fishauto/
 cd /opt/fishauto
 for dir in config logs data anchor-homes plugins plugin-data; do install -d -o fishauto -g fishauto -m 700 "$dir"; done

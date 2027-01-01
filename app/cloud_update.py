@@ -97,6 +97,58 @@ def select_package(data: bytes, platform: str, current: str, tag: str, android_a
     return {**spec, "version": version}
 
 
+# Only public release assets go to this endpoint. Never send console cookies,
+# access tokens, account IDs or private component requests to the mirror.
+MIRROR = "https://8.136.124.223/"
+MIRROR_CERT = bytes.fromhex("a3a34e269ff1e60529bfe41a647925b5b9a25f86b384b7abec071959573c324a")
+MIRROR_ERRORS = (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError,
+                 OSError, KeyError, ValueError, TypeError, ImportError)
+
+
+async def mirror_read(session, name, limit, progress=None, resume=None, sha=None):
+    if not re.fullmatch(r"(?:update|linux|catalog)\.(?:json|sig)|(?:examples/plugins/)?[a-z0-9_.-]+\.zip", name):
+        raise ValueError("无效的镜像文件名")
+    partial = bytearray()
+    if resume and resume.is_file() and not resume.is_symlink() and 0 < resume.stat().st_size < limit:
+        partial.extend(resume.read_bytes())
+    headers = {"Range": f"bytes={len(partial)}-"} if partial else {}
+    timeout = aiohttp.ClientTimeout(total=90 if sha else 6, connect=3, sock_read=10)
+    try:
+        async with session.get(MIRROR + name, ssl=aiohttp.Fingerprint(MIRROR_CERT),
+                               allow_redirects=False, timeout=timeout, headers=headers) as response:
+            if response.status == 200:
+                partial.clear()
+            elif (response.status != 206 or not partial or
+                  response.headers.get("Content-Range") != f"bytes {len(partial)}-{limit-1}/{limit}"):
+                raise ConnectionError("镜像暂不可用")
+            if progress is not None:
+                progress.update(received=len(partial), total=limit if sha else response.content_length or 0)
+            async for chunk in response.content.iter_chunked(65536):
+                if len(partial) + len(chunk) > limit:
+                    raise ValueError("镜像附件过大")
+                partial.extend(chunk)
+                if progress is not None:
+                    progress["received"] = len(partial)
+    except (aiohttp.ClientError, OSError, asyncio.TimeoutError):
+        if resume and 0 < len(partial) < limit:
+            tmp = resume.with_suffix(".tmp")
+            tmp.write_bytes(partial)
+            tmp.replace(resume)
+        raise
+    if sha and (len(partial) != limit or hashlib.sha256(partial).hexdigest() != sha):
+        if resume:
+            resume.unlink(missing_ok=True)
+        raise ValueError("镜像附件校验失败")
+    return bytes(partial)
+
+
+async def signed_mirror(session, name, android):
+    data = await mirror_read(session, name, 524288 if name == "catalog.json" else 32768)
+    sig = await mirror_read(session, name[:-5] + ".sig", 1024)
+    await asyncio.to_thread(verify_signature, data, sig, android=android)
+    return data, sig
+
+
 class GitHubRelease:
     base = f"https://github.com/{REPOSITORY}/releases"
 
@@ -288,17 +340,28 @@ class CloudUpdater:
 
     async def _update(self, install: bool) -> None:
         self.progress = {}
-        self.state, self.detail = "checking", "正在检查 GitHub Releases"
+        self.state, self.detail = "checking", "正在检查更新"
         try:
             release_client = GitHubRelease()
             timeout = aiohttp.ClientTimeout(total=120, connect=15, sock_read=25)
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                release = await release_client.latest(session)
-                data = await release_client.asset(session, release, RELEASE_FILE, 32768)
-                sig = await release_client.asset(session, release, RELEASE_SIGNATURE, 1024)
-                await asyncio.to_thread(verify_signature, data, sig, android=self.platform == "android")
-                spec = select_package(data, self.platform, self.plugin.VERSION, release["tag_name"],
-                                      int(os.getenv("FISH_ANDROID_APP_CODE", "0")))
+                api = int(os.getenv("FISH_ANDROID_APP_CODE", "0"))
+                try:
+                    data, sig = await signed_mirror(session, RELEASE_FILE, self.platform == "android")
+                    tag = ("linux-v" if self.platform == "linux" else "v") + json.loads(data)["version"]
+                    release = {"tag_name": tag}
+                    spec = select_package(data, self.platform, self.plugin.VERSION, tag, api)
+                    if install and spec != self.offer:
+                        raise ValueError("镜像版本已变化")
+                    mirrored = True
+                except MIRROR_ERRORS:
+                    mirrored = False
+                    self.detail = "正在通过 GitHub 检查更新"
+                    release = await release_client.latest(session)
+                    data = await release_client.asset(session, release, RELEASE_FILE, 32768)
+                    sig = await release_client.asset(session, release, RELEASE_SIGNATURE, 1024)
+                    await asyncio.to_thread(verify_signature, data, sig, android=self.platform == "android")
+                    spec = select_package(data, self.platform, self.plugin.VERSION, release["tag_name"], api)
                 if spec is None:
                     self.state, self.detail = "current", "当前已是最新版"
                     return
@@ -320,7 +383,14 @@ class CloudUpdater:
                 for old in self.folder.glob(self.platform + "-*.part"):
                     if old != resume and re.fullmatch(self.platform + r"-[a-f0-9]{64}\.part", old.name):
                         old.unlink(missing_ok=True)
-                package = await release_client.asset(session, release, spec["name"], spec["size"], resume)
+                if mirrored:
+                    try:
+                        package = await mirror_read(session, spec["name"], spec["size"], self.progress,
+                                                    resume, spec["sha256"])
+                    except MIRROR_ERRORS:
+                        mirrored = False
+                if not mirrored:
+                    package = await release_client.asset(session, release, spec["name"], spec["size"], resume)
                 resume.unlink(missing_ok=True)
             self.state = "verifying"
             if len(package) != spec["size"] or hashlib.sha256(package).hexdigest() != spec["sha256"]:

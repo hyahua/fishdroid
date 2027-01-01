@@ -360,6 +360,8 @@ class SignedMarket(unittest.IsolatedAsyncioTestCase):
     status = Registrations.status
 
     async def test_original_market_packages(self):
+        from app.main import VERSION
+        self.p.VERSION = self.restart_version = VERSION
         enqueue = ConsolePlugins.enqueue
         def no_backfill(host, name, event, uid, payload, job, *args, **kwargs):
             if (name=="fish_report" and event=="on_start" and job.get("kind")=="backfill"

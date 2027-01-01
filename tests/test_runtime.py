@@ -402,7 +402,8 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         spec=dict(version="5.24.1",name="test.zip",size=1)
         updater.offer=spec
         atomic_json(updater.folder/"result.json",dict(state="failed",version=spec["version"]))
-        with patch.object(GitHubRelease,"latest",AsyncMock(return_value=dict(tag_name="v5.24.1"))), \
+        with patch("app.cloud_update.signed_mirror", side_effect=ConnectionError), \
+                patch.object(GitHubRelease,"latest",AsyncMock(return_value=dict(tag_name="v5.24.1"))), \
                 patch.object(GitHubRelease,"asset",AsyncMock(return_value=b"mock")) as asset, \
                 patch("app.cloud_update.verify_signature"), patch("app.cloud_update.select_package",return_value=spec):
             await updater._update(True)

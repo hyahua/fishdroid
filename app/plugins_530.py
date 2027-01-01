@@ -848,8 +848,20 @@ class PluginAPI3:
 
     async def market_read(self, path, limit):
         import aiohttp
+        from .cloud_update import MIRROR_ERRORS, mirror_read, signed_mirror
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as client:
+                try:
+                    if path == "catalog.json":
+                        data, _ = await signed_mirror(client, path, bool(os.getenv("FISH_CLOUD_ANDROID")))
+                        return data
+                    if path.startswith("examples/plugins/"):
+                        entry = self.market_items[path.split("/")[-1][:-4]]
+                        progress = self.market_progress()
+                        progress.update(stage="downloading")
+                        return await mirror_read(client, path, limit, progress, sha=entry["sha256"])
+                except MIRROR_ERRORS:
+                    pass
                 async with client.get(MARKET + path, allow_redirects=False) as response:
                     require(response.status == 200, "插件仓库暂不可用，请稍后刷新")
                     raw = bytearray()

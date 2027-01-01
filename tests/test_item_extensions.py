@@ -70,7 +70,7 @@ class Items(unittest.IsolatedAsyncioTestCase):
 
     async def restart(self):
         await self.h.close()
-        self.p.VERSION = "7.10.42"
+        self.p.VERSION = getattr(self, "restart_version", "7.10.42")
         self.p.plugins = self.h = ConsolePlugins(self.p, self.root)
         self.h.child = AsyncMock(side_effect=AssertionError("install task during restore"))
         self.h.start()
