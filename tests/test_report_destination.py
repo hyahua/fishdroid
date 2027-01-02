@@ -23,13 +23,16 @@ class ReportDestination(unittest.IsolatedAsyncioTestCase):
         await self.check_delivery(m["id"])
 
     async def test_local_approval_is_not_signature(self):
-        await self.install(fixture.Items.raw(self),[A,B])
+        await self.install(fixture.Items.raw(self),[A,B],trusted=False)
         host=self.h
         m=host.entries["sample"]
         m["permissions"]=["send_group"]
         host.config["sample"]["settings"].update(channel="群聊",group_id=C)
         self.assertEqual(host.report_destination("sample",A),"")
+        self.assertFalse(m["trusted"])
         m["signed"]=True
+        self.assertEqual(host.report_destination("sample",A),"")
+        m["trusted"]=True
         await self.check_delivery("sample")
 
     async def check_delivery(self,n):

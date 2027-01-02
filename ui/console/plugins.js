@@ -46,7 +46,7 @@
     m.requires.length?"需要  "+m.requires.join(" "):"",
     m.conflicts.length?"不能同时启用（不代表已安装）  "+m.conflicts.join(" "):"",
     m.supersedes?.length?"启用时自动停用已开启的互斥插件  "+m.supersedes.join(" "):"",
-    m.signed?"项目签名已验证":m.trusted?"已在设备核准":"未签名，需在设备核准后才能启用"].filter(Boolean).join("\n");
+    m.signed?"项目签名已验证":"本地未签名插件 · 启用后可在设备上运行 Python 代码，请确认来源可信。"].filter(Boolean).join("\n");
   async function api(body){
     const token=new URLSearchParams(location.search).get("token")||localStorage.getItem("fishing.token")||"";
     const res=await fetch("/api/plugins",{method:body?"POST":"GET",headers:{"X-Token":token,"Content-Type":"application/json"},cache:"no-store",body:body?JSON.stringify(body):undefined});
@@ -72,7 +72,7 @@
     for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
     const zip=btoa(binary), {manifest:m,exists,inherits}=await api({action:"inspect",zip});
     if(m.integrated){alert("主程序已包含此修复，无需安装");return}
-    if(confirm(summary(m)+patchNotice(m)+"\nSHA-256\n"+m.sha256+"\n"+(inherits?"将保留原授权、启停状态和兼容设置，继续？":exists?"覆盖并停用当前插件？":"安装后默认停用，继续吗？")))
+    if(confirm(summary(m)+patchNotice(m)+"\n"+(inherits?"将保留原授权、启停状态和兼容设置，继续？":exists?"覆盖并停用当前插件？":"安装后默认停用，继续吗？")))
       await installed(await api({action:"install",zip,confirm:m.sha256}),m);
   }
   function field(parent,label,spec,v,change){
@@ -869,7 +869,6 @@
 
       const more=fold(card,"更多");
       const desc=fold(more,"权限和版本");el(desc,"p",summary(m)+"\nSHA-256 "+m.sha256);
-      if(!m.signed)el(desc,"p","请在设备本地核准摘要后重载。");
       const debugInfo=fold(more,"运行诊断");el(debugInfo,"p","调用 "+(stats.calls||0)+" 次 · 异常 "+(stats.errors||0)+" 次 · 上次 "+(stats.ms||0)+" ms\n"+(data.logs.filter(x=>x[1]===id).reverse().map(v=>v.join("  ")).join("\n")||"暂无日志"));
       if(dev()){
       const debug=el(more,"details");el(debug,"summary","调试与日志");

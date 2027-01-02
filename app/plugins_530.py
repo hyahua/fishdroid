@@ -181,7 +181,7 @@ class PluginAPI3:
         for name in self.subs.get("on_command", ()):
             m = self.entries[name]
             if (self.config[name]["mode"] == "observe" or "reply" not in m["permissions"]
-                    or not m.get("trusted")):
+                    or m.get("sha256") != self.config[name]["sha256"]):
                 continue
             if m.get("report_bridge") or m.get("group_reply_setting"):
                 self.all_group_commands[name] = m["commands"]
@@ -949,7 +949,7 @@ class PluginAPI3:
                 require(n in self.entries)
                 raw=await asyncio.to_thread((self.root/(n+".previous")).read_bytes)
                 m=await asyncio.to_thread(self.inspect,raw)
-                require(m["id"]==n and m["trusted"])
+                require(m["id"]==n)
             if "confirm" not in body:
                 return {"manifest":m,"inherits":bool(v5.inherit(self.entries.get(n),m))}
             require(m["sha256"]==body["confirm"])
@@ -1021,9 +1021,6 @@ def unpack(raw, root, engine, platform):
         from .cloud_update import verify_signature
         verify_signature(canonical(files), files["manifest.sig"], android=platform == "android")
         trusted = True
-    else:
-        allow = root / "trusted.sha256"
-        trusted = allow.is_file() and digest(raw) in allow.read_text("ascii").split()
     require(len(files["manifest.json"]) < 16384 and len(files.get("config.schema.json", b"")) < 32768)
     m = json.loads(files["manifest.json"])
     require(isinstance(m, dict) and ID.fullmatch(m["id"]) and type(m["api_version"]) is int and m["api_version"] in (1,2,3,4,5), "插件 ID 或 API 版本无效")
@@ -1960,7 +1957,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                         require(ID.fullmatch(name) and re.fullmatch("[0-9a-f]{64}", row["sha256"]))
                         m = self.inspect(self.path(row).read_bytes())
                         require(m["id"] == name and m["sha256"] == row["sha256"])
-                        if not m["trusted"] or m.get("integrated") or m.get("compat_error"):
+                        if m.get("integrated") or m.get("compat_error"):
                             row["enabled"] = False
                         self.validate(m, row, False)
                         self.entries[name] = m
@@ -2091,7 +2088,6 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             require(not m.get("integrated"),"该补丁已集成，无需启用")
             require(not m.get("compat_error"),m.get("compat_error", ""))
             require(not m.get("missing_modules"),"运行环境缺少依赖")
-            require(m["trusted"], "未签名插件需要在设备上核准 SHA-256")
             require(accounts or row.get("auto_accounts") or m["scope"] == "global", "请先选择生效账号")
         require(isinstance(row["overrides"], dict) and set(row["overrides"]) <= set(accounts))
         require(not row["overrides"] or m["scope"] != "global")
@@ -2700,8 +2696,6 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 require(m["hot_reload"], "该插件需要重启主程序")
                 fresh = await asyncio.to_thread(self.inspect, self.path(row).read_bytes())
                 require(fresh["sha256"] == row["sha256"] and fresh["id"] == name)
-                if not fresh["trusted"]:
-                    row["enabled"] = False
                 entries[name] = fresh
             elif action == "save":
                 options = body["config"]

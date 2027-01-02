@@ -642,7 +642,7 @@ class Shop:
         cfg = h.config.get(self.name, {})
         m = h.entries.get(self.name, {})
         return (cfg.get("mode") == "enhance" and h.live(self.name, h.generation)
-                and m.get("trusted") and {"send_group","read_images","read_messages","read_stats","read_bag"}
+                and m.get("sha256") == cfg["sha256"] and {"send_group","read_images","read_messages","read_stats","read_bag"}
                 <= set(m.get("permissions", [])) and h.active(self.name, uid)
                 and p.group_a.isdecimal() and p.game_bot.isdecimal()
                 and h.permitted(self.name, uid, p.group_a) and p.enabled and not p.dry_run)

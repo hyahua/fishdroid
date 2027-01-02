@@ -34,13 +34,9 @@ class PluginsTest(unittest.IsolatedAsyncioTestCase):
         self.host.start()
         self.addAsyncCleanup(self.host.close)
 
-    async def install(self, code, name="sample", trust=True, accounts=None, **kw):
+    async def install(self, code, name="sample", accounts=None, **kw):
         data = pack(code, name=name, **kw)
         sha = hashlib.sha256(data).hexdigest()
-        if trust:
-            self.host.root.mkdir(exist_ok=True)
-            with (self.host.root/"trusted.sha256").open("a") as f:
-                f.write(sha+"\n")
         body = dict(zip=base64.b64encode(data).decode())
         self.assertEqual((await self.host.change(dict(action="inspect", **body)))["manifest"]["sha256"], sha)
         await self.host.change(dict(action="install", confirm=sha, **body))
@@ -64,10 +60,47 @@ class PluginsTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "插件空间已满"):
             await h.child(home, {"limits": {"disk_mb":1}}, None)
 
-    async def test_untrusted(self):
+    async def test_local_unsigned_lifecycle(self):
+        h=self.host
+        raw=pack('c["state"]["ran"]=True')
+        sha=hashlib.sha256(raw).hexdigest()
+        await h.change(dict(action="install",confirm=sha,zip=base64.b64encode(raw).decode()))
+        self.assertFalse(h.entries["sample"]["signed"] or h.config["sample"]["enabled"] or h.subs)
+        await h.change(dict(action="save",id="sample",confirm=sha,config=dict(enabled=True,accounts=[A])))
+        await h.change(dict(action="reload",id="sample"))
+        await h.dispatch("before_cast",A)
+        self.assertTrue(h.state["sample"][A]["ran"])
+        self.assertFalse((h.root/"trusted.sha256").exists())
+        await h.close()
+        restored=Plugins(self.p,self.root)
+        self.addAsyncCleanup(restored.close)
+        self.assertTrue(restored.config["sample"]["enabled"])
+        original=restored.path(restored.config["sample"])
+        original.write_bytes(pack("return {}"))
         with self.assertRaises(ValueError):
-            await self.install("raise Exception()", trust=False)
-        self.assertFalse(self.host.proc or self.host.subs)
+            await restored.change(dict(action="reload",id="sample"))
+
+    async def test_unsigned_update_requires_enable(self):
+        await self.install("return {}")
+        h=self.host
+        raw=pack("return dict()",version="1.0.1")
+        await h.change(dict(action="install",confirm=hashlib.sha256(raw).hexdigest(),zip=base64.b64encode(raw).decode()))
+        self.assertFalse(h.config["sample"]["enabled"])
+        self.assertFalse(h.entries["sample"]["signed"])
+
+        previous=await h.extras(dict(action="rollback",id="sample"))
+        await h.extras(dict(action="rollback",id="sample",confirm=previous["manifest"]["sha256"]))
+        self.assertEqual(h.entries["sample"]["version"],"1.0.0")
+        self.assertFalse(h.config["sample"]["enabled"])
+
+    async def test_local_bad_signature(self):
+        buf=io.BytesIO(pack("return {}"))
+        with zipfile.ZipFile(buf,"a") as archive:
+            archive.writestr("manifest.sig",b"invalid-signature")
+        with self.assertRaises(ValueError):
+            self.host.inspect(buf.getvalue())
+
+    async def test_reserved_command_local(self):
         with self.assertRaises(ValueError):
             self.host.inspect(pack("pass", commands=["/收益"]))
 
@@ -160,9 +193,7 @@ class PluginsTest(unittest.IsolatedAsyncioTestCase):
             z.writestr("resources/payload.txt",b"x"*400000)
         raw=buf.getvalue()
         h=self.host
-        h.root.mkdir(exist_ok=True)
         sha=hashlib.sha256(raw).hexdigest()
-        (h.root/"trusted.sha256").write_text(sha)
         await h.change(dict(action="install",confirm=sha,zip=base64.b64encode(raw).decode()))
         await h.change(dict(action="save",id=name,confirm=sha,config=dict(enabled=True,accounts=[A,B])))
         return name
