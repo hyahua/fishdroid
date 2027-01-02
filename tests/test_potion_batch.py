@@ -103,6 +103,27 @@ class Batch(unittest.IsolatedAsyncioTestCase):
         self.p._receive_item(event)
         return current
 
+    async def test_batch_confirmation_does_not_consume_twice(self):
+        await self.install(self.native())
+        self.add(6,6)
+        self.set_rule(A,6,reserve=5)
+        p = self.p
+        task = asyncio.create_task(p._decide({},allow_refresh=False))
+        try:
+            await asyncio.sleep(.1)
+            p._receive_item(fixture.t.event("确认使用「凝露」吗?(回复「是」确认)", mid=801))
+            await asyncio.sleep(.65)
+            self.assertEqual(self.hub.send_group_msg.await_count, 2)
+            self.assertIn("是", str(self.hub.send_group_msg.await_args))
+            self.assertEqual(p._state["stamina"], 10)
+            await self.receipt(6,802)
+            await asyncio.wait_for(task,2)
+            self.assertEqual(self.hub.send_group_msg.await_count, 2)
+            self.assertEqual(p._find_item("6")["held"], 5)
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+
     async def test_real_receipts_repeat_and_no_reentry(self):
         await self.install(self.native())
         p = self.p
@@ -244,10 +265,7 @@ class Batch(unittest.IsolatedAsyncioTestCase):
     async def test_single_timeout_blocks_another_potion_same_cast(self):
         p = self.p
         self.add(15,1)
-        real = asyncio.wait_for
-        async def short(future, timeout):
-            return await real(future, .03 if timeout >= 20 else timeout)
-        with patch.object(asyncio,"wait_for", short):
+        with patch("app.runtime_524.item_timeout", return_value=.03):
             self.assertFalse(await p._try_stamina_potion())
             self.add(6,2)
             self.assertFalse(await p._decide({},allow_refresh=False))
@@ -375,10 +393,7 @@ class Batch(unittest.IsolatedAsyncioTestCase):
         self.add(6,4)
         self.add(13,4)
         self.add(15,2)
-        real = asyncio.wait_for
-        async def short(future, timeout):
-            return await real(future, .03 if timeout >= 20 else timeout)
-        with patch.object(asyncio,"wait_for", short):
+        with patch("app.runtime_524.item_timeout", return_value=.03):
             self.assertFalse(await p._try_stamina_potion())
         self.assertFalse(await p._decide({},allow_refresh=False))
         self.assertEqual(p._state["stamina"],10)

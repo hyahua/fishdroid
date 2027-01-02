@@ -38,7 +38,7 @@ def priority_for(reason, text):
         return 0
     if reason == "item.discard_confirm":
         return 1
-    if reason in ("item.use", "item.retry25", "auto.giant_wave_cleanse"):
+    if reason in ("item.use", "item.retry25", "item.use_confirm", "item.cleanse_confirm", "auto.giant_wave_cleanse"):
         return 2
     if reason.startswith("cast") or text.startswith("抛竿"):
         return 3

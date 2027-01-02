@@ -131,6 +131,8 @@ class RuntimeMixin:
         self._processing_images = set()
         self._lanes = {}
         self._receipts = {}
+        self._use_prompts = {}
+        self._cleanse_prompts = {}
         self._using = set()
         self._jobs = set()
         self._events = deque(maxlen=500)
@@ -285,7 +287,7 @@ class RuntimeMixin:
             return (0, 0)
         return held, reserve
 
-    def _item_allowed(self, iid):
+    def _item_allowed(self, iid, *, confirming=False):
         s = self._state
         rule = self._policy()["items"].get(str(iid))
         usage = s.get("usage_524", {}).get(str(iid), {})
@@ -298,7 +300,7 @@ class RuntimeMixin:
             if run and (run["task"] is not asyncio.current_task() or
                         run["pending"] and str(iid) != run["pending"]):
                 return False
-            if (stock is not None or self.stamina_batch_enable or run) and (
+            if not confirming and (stock is not None or self.stamina_batch_enable or run) and (
                     s.get("potion_sent_cast") == (s.get("last_cast_ts") or 0)
                     and not (run and run["count"] and self._batch_live(run))):
                 return False
@@ -354,14 +356,42 @@ class RuntimeMixin:
         # Never slow a reel or confirmation, nor bypass the configured minimum.
         return max(minimum, min(5, self._state.get("reply_seconds", 0) / 2))
 
-    def _retry25_ready(self, uid, group, text):
+    def _followup_ready(self, uid, group, text, reason):
         pending = self._receipts.get(uid)
-        return (pending is not None and pending[:3] == ("25", group, self.game_bot)
-                and text == "使用 25" and uid in self._using and not pending[-1].done()
+        if reason == "item.cleanse_confirm":
+            stamp = self._state.get("giant_wave_cleanse_sent_ts") or 0
+            return (pending is None and text == "是" and group == self.group_a
+                    and self._cleanse_prompts.get(uid) == (group, self.game_bot, stamp, True)
+                    and self._state.get("giant_wave_cleanse_inflight") and 0 <= time.time() - stamp < 20
+                    and self.enabled and self.auto_cleanse_giant_wave and self.item_use_enabled
+                    and not self.dry_run and not self._pause_reason()
+                    and self._state.get("phase") != PHASE_WAIT_BITE
+                    and (self._state.get("rare_effect_layers") or 0) > 3
+                    and parser.item_held_count(self._state.get("items"), 104)
+                    and self._item_allowed("104"))
+        if reason == "item.use_confirm":
+            prompt = self._use_prompts.get(uid)
+            if not prompt or not prompt.done() or prompt.cancelled() or text != "是":
+                return False
+            if not pending or time.time() - pending[3] >= item_timeout(self._state):
+                return False
+            iid = pending[0]
+            run = self._potion_batches.get(uid)
+            if run and not self._batch_send_ready(iid, run):
+                return False
+        elif reason == "item.retry25":
+            prompt = self._use_prompts.get(uid)
+            if text != "使用 25" or (prompt and prompt.done()):
+                return False
+            iid = "25"
+        else:
+            return pending is None
+        return (pending is not None and pending[:3] == (iid, group, self.game_bot)
+                and uid in self._using and not pending[-1].done()
                 and self.group_a == group and self.enabled and self.item_use_enabled and not self.dry_run
                 and self._state.get("phase") != PHASE_WAIT_BITE
-                and self._item_mode("25") not in ("blocked", "discard")
-                and self._item_allowed("25") and not self._pause_reason()
+                and self._item_mode(iid) not in ("blocked", "discard")
+                and self._item_allowed(iid, confirming=reason == "item.use_confirm") and not self._pause_reason()
                 and not self._rare_cleanse_blocks_cast())
 
     async def _send(self, group_id, text, with_at, label=None, reason=""):
@@ -370,10 +400,10 @@ class RuntimeMixin:
         if (priority >= 2 and (reason.startswith("auto.") or reason.startswith("item."))
                 and self._pause_reason()):
             return False
-        if reason == "item.retry25" and not self._retry25_ready(uid, group_id, text):
+        if priority >= 2 and not self._followup_ready(uid, group_id, text, reason):
             return False
-        if priority >= 2 and (uid in self._receipts and reason != "item.retry25" or self._state.get("giant_wave_cleanse_inflight")
-                              and reason != "auto.giant_wave_cleanse"):
+        if priority >= 2 and (self._state.get("giant_wave_cleanse_inflight")
+                              and reason not in ("auto.giant_wave_cleanse", "item.cleanse_confirm")):
             return False
         started = time.monotonic()
         cycle = self._state.get("cycle", 0)
@@ -466,9 +496,8 @@ class RuntimeMixin:
                 return False
             if (uid != self._current_uin() or time.monotonic() > expiry or not self.enabled
                     or (reason == "query.bag.page" and not self.bag_auto_page)
-                    or self.dry_run or (priority >= 2 and uid in self._receipts and reason != "item.retry25")
+                    or self.dry_run or (priority >= 2 and not self._followup_ready(uid, group_id, text, reason))
                     or (reason == "plugin.reply" and not self._profit_ready(group_id))
-                    or (reason == "item.retry25" and not self._retry25_ready(uid, group_id, text))
                     or (priority == 3 and self._rare_cleanse_blocks_cast())
                     or (priority == 3 and not manual and (
                         self._pause_reason() or self._offering_hold_active(self.group_b)
@@ -483,7 +512,7 @@ class RuntimeMixin:
                 return False
             if priority >= 2 and (self._pending_charm() and reason not in ("item.discard_charm", "item.discard")
                                   or self._state.get("giant_wave_cleanse_inflight")
-                                  and reason != "auto.giant_wave_cleanse"):
+                                  and reason not in ("auto.giant_wave_cleanse", "item.cleanse_confirm")):
                 return False
             if reason in ("reel.auto.timeout", "reel.auto.cast_ack", "reel.auto.bite"):
                 s = self._state
@@ -501,6 +530,8 @@ class RuntimeMixin:
                     or not parser.item_held_count(self._state.get("items"), 104)
                     or not self._item_allowed("104")):
                 return False
+            if reason == "auto.giant_wave_cleanse":
+                self._cleanse_prompts[uid] = (group_id, self.game_bot, self._state.get("giant_wave_cleanse_sent_ts"), False)
             if reason == "item.bait" and any(self._missing_item_mode(k) for k in text.split()[1:]):
                 return False
             if reason == "item.bait" and self._item_extension() is not None:
@@ -518,8 +549,34 @@ class RuntimeMixin:
                     self._log_event(f"[体力药] 发送前 ID{iid} 库存 {stock[0]}，保留 {stock[1]}")
                 self._receipts[uid] = (iid, group_id, self.game_bot, time.time(),
                                        asyncio.get_running_loop().create_future())
+                self._use_prompts[uid] = asyncio.get_running_loop().create_future()
             self._local_block.set(False)
         return await super()._send_chain(group_id, chain, *args, **kwargs)
+
+    def _use_prompt(self, event, uid, group, name):
+        if not re.fullmatch(
+                r"(?:\[@[^\]\r\n]*\]\(mqqapi://markdown/mention\?[^)\s]+\)\s*|@" + re.escape(uid) + r"\s+)?"
+                r"确认使用「" + re.escape(name) + r"」吗[？?]\s*[（(]回复「是」确认[）)]",
+                (event.message_str or "").strip()):
+            return False
+        mid = str(getattr(event.message_obj, "message_id", "") or "")
+        key = (uid, group, mid)
+        if mid in ("", "0", "-1") or key in self._receipt_ids:
+            return False
+        self._receipt_ids.append(key)
+        return True
+
+    async def _confirm_cleanse(self, event, uid):
+        group, bot, sent, answered = self._cleanse_prompts[uid]
+        stamp = self._rare_time(event)
+        if (answered or not sent or not stamp or stamp < int(sent) or stamp > time.time() + 5
+                or str(event.get_group_id()) != group or str(event.get_sender_id()) != bot
+                or str(event.get_self_id()) != uid or self._all_mentioned(event) != [uid]
+                or not self._state.get("giant_wave_cleanse_inflight")
+                or not self._use_prompt(event, uid, group, item_catalog.name_of(104))):
+            return
+        self._cleanse_prompts[uid] = (group, bot, sent, True)
+        await self._send(group, "是", True, reason="item.cleanse_confirm")
 
     def _receive_item(self, event):
         uid = str(event.get_self_id() or "")
@@ -535,6 +592,11 @@ class RuntimeMixin:
         name = item_catalog.name_of(iid)
         text = event.message_str or ""
         if not name:
+            return
+        prompt = self._use_prompts.get(uid)
+        if prompt is not None and self._use_prompt(event, uid, group, name):
+            if not prompt.done():
+                prompt.set_result(True)
             return
         missing = parser.item_missing(text, name)
         generic = re.fullmatch(r"(?:正在钓鱼中?[,，。 ]*)?(?:暂时)?(?:无法|不能|不可)使用道具[。！!~ ]*", text.strip())
@@ -586,18 +648,22 @@ class RuntimeMixin:
             try:
                 timeout = item_timeout(self._state)
                 future = pending[-1]
+                prompt = self._use_prompts[uid]
+                deadline = time.monotonic() + timeout
                 if pending[0] == "25":
-                    # One logical operation. Keep the original future alive through
-                    # the retry queue so a late acknowledgement cancels the resend.
-                    done, _ = await asyncio.wait({future}, timeout=7)
-                    if not done and not future.done():
-                        if self._retry25_ready(uid, pending[1], "使用 25"):
-                            self._event("run", "残页等待 7 秒未确认，准备补发一次", item=25)
-                            sent = await self._send(pending[1], "使用 25", True, reason="item.retry25")
-                            if sent:
-                                self._event("run", "残页已补发，继续等待回执", item=25)
-                        timeout -= 7
-                ok = await asyncio.wait_for(future, timeout)
+                    # A confirmation prompt also proves the first command arrived.
+                    await asyncio.wait({future, prompt}, timeout=7, return_when=asyncio.FIRST_COMPLETED)
+                    if self._followup_ready(uid, pending[1], "使用 25", "item.retry25"):
+                        self._event("run", "残页等待 7 秒未确认，准备补发一次", item=25)
+                        if await self._send(pending[1], "使用 25", True, reason="item.retry25"):
+                            self._event("run", "残页已补发，继续等待回执", item=25)
+                if not future.done() and not prompt.done():
+                    await asyncio.wait({future, prompt}, timeout=deadline - time.monotonic(),
+                                       return_when=asyncio.FIRST_COMPLETED)
+                if prompt.done() and not future.done():
+                    # Stay in the original batch task. Only the final receipt consumes stock.
+                    await self._send(pending[1], "是", True, reason="item.use_confirm")
+                ok = await asyncio.wait_for(future, deadline - time.monotonic())
             except asyncio.TimeoutError:
                 timed_out = True
                 self._fault("道具回执超时")
@@ -625,6 +691,7 @@ class RuntimeMixin:
             return ok
         finally:
             self._receipts.pop(uid, None)
+            self._use_prompts.pop(uid, None)
             self._using.discard(uid)
 
     def _get(self, key, default):
@@ -820,6 +887,12 @@ class RuntimeMixin:
                         return
                 finally:
                     self._UIN.reset(token)
+        if uid in self._cleanse_prompts and "确认使用" in (event.message_str or ""):
+            token = self._UIN.set(uid)
+            try:
+                await self._confirm_cleanse(event, uid)
+            finally:
+                self._UIN.reset(token)
         if uid in self._receipts:
             token = self._UIN.set(uid)
             try:

@@ -134,6 +134,61 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         p._state["items"][0]["held"] = 1
         self.assertFalse(p._item_allowed(104))
 
+    async def test_scale_confirmation_once_and_wait_for_receipt(self):
+        p = self.p
+        p.conf["min_send_interval"] = .5
+        p._item_mode = lambda _: "use"
+        prompt = "确认使用「溺神之鳞」吗？（回复「是」确认）"
+        task = asyncio.create_task(p.cmd_use("67"))
+        try:
+            await asyncio.sleep(.1)
+            self.assertEqual(self.hub.send_group_msg.await_count, 1)
+            for wrong in (event(prompt, B), event(prompt, bot=B), event(prompt, group=B),
+                          event(prompt, age=60), event("确认丢弃「溺神之鳞」吗？（回复「是」确认）"),
+                          event(prompt.replace("溺神之鳞", "残页"))):
+                p._receive_item(wrong)
+            self.assertFalse(p._use_prompts[A].done())
+            p._receive_item(event("[@测试](mqqapi://markdown/mention?at_type=1&at_tinyid=10001) "+prompt))
+            p._receive_item(event(prompt, mid=11))
+            await asyncio.sleep(.65)
+            self.assertEqual(self.hub.send_group_msg.await_count, 2)
+            self.assertIn("是", str(self.hub.send_group_msg.await_args))
+            self.assertFalse(task.done())
+            p._receive_item(event("使用了「溺神之鳞」，接下来 1 次抛竿生效。", mid=12))
+            self.assertTrue(await asyncio.wait_for(task, 1))
+            self.assertEqual(p._state["usage_524"]["67"]["count"], 1)
+            self.assertNotIn(A, p._use_prompts)
+        finally:
+            if not task.done():
+                task.cancel()
+
+    async def test_scale_late_prompt_cannot_confirm_after_success(self):
+        p = self.p
+        p._item_mode = lambda _: "use"
+        task = asyncio.create_task(p.cmd_use("67"))
+        await asyncio.sleep(.1)
+        p._receive_item(event("确认使用「溺神之鳞」吗？（回复「是」确认）"))
+        p._receive_item(event("使用了「溺神之鳞」", mid=11))
+        self.assertTrue(await asyncio.wait_for(task, 1))
+        self.assertEqual(self.hub.send_group_msg.await_count, 1)
+
+    async def test_generic_item_prompt_suppresses_retry25(self):
+        p = self.p
+        p.conf["min_send_interval"] = .5
+        p._item_mode = lambda _: "use"
+        task = asyncio.create_task(p.cmd_use("25"))
+        try:
+            await asyncio.sleep(.1)
+            p._receive_item(event("确认使用「残页」吗?(回复「是」确认)"))
+            await asyncio.sleep(.65)
+            self.assertEqual(self.hub.send_group_msg.await_count, 2)
+            self.assertIn("是", str(self.hub.send_group_msg.await_args))
+            p._receive_item(event("背包里没有「残页」", mid=11))
+            self.assertFalse(await asyncio.wait_for(task, 1))
+        finally:
+            if not task.done():
+                task.cancel()
+
     async def test_retry25_once_and_wait_for_ack(self):
         p = self.p
         p._item_mode = lambda _: "use"
@@ -173,7 +228,7 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         p=self.p
         p._item_mode=lambda _: "use"
         for mid,reply,ok in [(101,"使用了「残页」",True),(102,"背包里没有「残页」",False)]:
-            async def reply_before7(futures,timeout):
+            async def reply_before7(futures,timeout, **kwargs):
                 p._receive_item(event(reply,mid=mid))
                 return futures,set()
             with patch("asyncio.wait",reply_before7):
@@ -211,6 +266,24 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         p._receive_item(event(good))
         self.assertTrue(await asyncio.wait_for(task, 1))
         self.assertNotIn(A, p._receipts)
+
+    async def test_cleanse_prompt_only_while_pending(self):
+        p = self.p
+        p.conf.update(auto_cleanse_giant_wave=True, min_send_interval=.5)
+        p._state.update(giant_wave_cleanse_pending=True,rare_effect_hot=True,rare_effect_layers=4)
+        self.assertFalse(await p.cmd_cast())
+        prompt = "确认使用「罐装净潮」吗？（回复「是」确认）"
+        await p.on_group_message(event(prompt, B))
+        self.hub.send_group_msg.assert_awaited_once()
+        await p.on_group_message(event(prompt, mid=30))
+        await p.on_group_message(event(prompt, mid=31))
+        self.assertEqual(self.hub.send_group_msg.await_count, 2)
+        self.assertIn("是", str(self.hub.send_group_msg.await_args))
+        self.assertTrue(p._state["giant_wave_cleanse_inflight"])
+        self.assertEqual(p._state["items"][0]["held"], 2)
+        text = "使用了「罐装净潮」"
+        self.assertTrue(p._rare_receipt(text,event(text, mid=32)))
+        self.assertEqual(p._state["items"][0]["held"], 1)
 
     async def test_cleanse_and_wrong_owner(self):
         p = self.p
