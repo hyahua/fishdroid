@@ -24,7 +24,7 @@ def secure(app):
    return web.Response(text="""<!doctype html><html lang="zh"><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>FishAuto Linux</title>
 <style>body{background:#edf4f8;font:16px system-ui;color:#123452;margin:0}main{background:white;max-width:340px;margin:16vh auto;padding:32px;border-radius:16px;box-shadow:0 12px 40px #17325d14}input,button{font:inherit;box-sizing:border-box;padding:12px;width:100%;border:1px solid #bdd1df;border-radius:8px;margin:8px 0}button{color:white;background:#1068ba;cursor:pointer}small{color:#546d88}</style>
 <main><small>FishAuto · Linux 8.0.7</small><h2>打开钓鱼控制台</h2><form><label>访问 Token<input type=password required autocomplete=current-password></label><button>进入控制台</button></form><p></p></main>
-<script>const el=document.querySelector("input"),msg=document.querySelector("p");async function enter(t){try{let r=await fetch("/api/status?light=1",{headers:{"X-Token":t,"X-Console-Login":"1"}});if(!r.ok){msg.textContent=r.status===429?"尝试过多，请稍后重试":"请检查访问 Token";return}localStorage.setItem("fishing.token",t);location.replace("/ui-12.html#overview")}catch{msg.textContent="连接失败，请重试"}}document.querySelector("form").onsubmit=e=>{e.preventDefault();enter(el.value.trim())};let t=localStorage.getItem("fishing.token");if(t)enter(t)</script></html>""",content_type='text/html',headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer'})
+<script>const el=document.querySelector("input"),msg=document.querySelector("p");async function enter(t){try{let r=await fetch("/api/status?light=1",{headers:{"X-Token":t,"X-Console-Login":"1"}});if(!r.ok){msg.textContent=r.status===429?"尝试过多，请稍后重试":"请检查访问 Token";return}localStorage.setItem("fishing.token",t);const id=r.headers.get("X-Fish-UI");location.replace(id?"/custom/"+encodeURIComponent(id)+"/?token="+encodeURIComponent(t):"/ui-12.html#overview")}catch{msg.textContent="连接失败，请重试"}}document.querySelector("form").onsubmit=e=>{e.preventDefault();enter(el.value.trim())};let t=localStorage.getItem("fishing.token");if(t)enter(t)</script></html>""",content_type='text/html',headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer'})
   if request.path.startswith('/api/'):
    now=time.monotonic()
    ip=request.remote
@@ -41,6 +41,10 @@ def secure(app):
    if request.path=="/api/status" and request.method=="GET" and request.headers.get("X-Console-Login")=="1":
     result=await handler(request)
     if result.status==200:
+     from .webui.ui_api import _active, ID_RE, CUSTOM_DIR
+     active = _active()
+     if ID_RE.fullmatch(active) and (CUSTOM_DIR / active / "index.html").is_file():
+      result.headers["X-Fish-UI"] = active
      result.set_cookie("fish_page",page_cookie(token,request.secure),httponly=True,secure=request.secure,samesite="Strict",max_age=43200,path="/")
     return result
   if request.path in ("/ui-12.html","/accounts","/ui-manager","/update") and request.method in ("GET","HEAD") and not (request.query.get("token") or request.headers.get("X-Token")):

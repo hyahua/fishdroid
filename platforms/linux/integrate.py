@@ -5,6 +5,7 @@ def integrate(files, base, patch, version):
     files['app/cloud_guard.py']=b'from .linux_ops import available_mb\n'
     assert f'VERSION = "{version}"'.encode() in files["app/main.py"]
     integrate_storage(files, base, patch, version)
+    integrate_ui(files, base, patch)
     patch('app/run.py','    await plugin.on_loaded()', '''    await plugin.on_loaded()
     from app import linux_ops
     if os.getenv("FISH_GUARD_SOCKET") and not getattr(plugin, "_web_runner", None):
@@ -123,3 +124,25 @@ def integrate_storage(files, base, patch, version):
     patch(js, script[a:b], (base / 'storage.js').read_text('utf8').rstrip())
     patch('web/assets/update-check.js', """const storeCard=one('[data-bind="storageFree"]')""",
           """const storeCard=one('[data-bind="storageLimit"]')""")
+
+
+def integrate_ui(files, base, patch):
+    """Keep the Linux storage section, insert the shared theme manager after it."""
+    page = 'web/ui-12.html'
+    shared = (base.parents[1] / page).read_text('utf8')
+    start = shared.rindex('          <div class="card"', 0, shared.index('data-act="import_ui"'))
+    card = shared[start:shared.index('\n          </div>', shared.index('data-list="custom_uis"'))] + '\n          </div>'
+    html = files[page].decode()
+    if 'data-act="import_ui"' not in html:
+        offset = html.index('\n        </div>\n      </section>', html.index('data-act="qq_media_cleanup"'))
+        files[page] = (html[:offset] + '\n' + card + html[offset:]).encode()
+    html = files[page].decode()
+    for marker in ('data-act="import_ui"', 'data-act="reset_ui"', 'data-list="custom_uis"',
+                   'id="ui-zip"', 'id="ui-id"', 'data-bind="storageLimit"'):
+        if html.count(marker) != 1:
+            raise ValueError('Missing or duplicated Linux UI control: ' + marker)
+    manager = 'web/ui-manager.html'
+    files[manager] = (base.parents[1] / manager).read_bytes()
+    files[manager] = files[manager].replace(b'fishdroid.token', b'fishing.token')
+    patch(manager, "    var url = path + (path.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(token);",
+          "    var url = path; opts.headers = Object.assign({}, opts.headers, {'X-Token': token});")
