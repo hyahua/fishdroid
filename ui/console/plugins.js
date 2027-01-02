@@ -30,7 +30,7 @@
   };
   const scopes={global:"全局",account:"按账号",hybrid:"混合"};
   const modes={observe:"观察",enhance:"增强",takeover:"接管"};
-  const perms={read_policy:"读取账号策略",write_policy:"修改账号策略",control_shade:"调整幽影等待",control_stamina:"选择体力药",notify:"控制台通知",control_account:"账号调度",control_mode:"钓鱼模式",control_reel:"收竿策略",control_bite:"咬钩识别",control_recovery:"超时恢复",control_command:"接管指令",read_raw:"消息正文",query_identity:"查游戏昵称和 ID",query_record:"查钓鱼记录",query_bag:"查背包",write_settings:"写入插件设置",read_segments:"结构化消息",read_history:"近期群消息",shared_ocr:"共享 OCR",bus:"插件通信",wait_receipt:"等待游戏回复",custom_page:"独立页面",widget:"总览卡片",send_forward:"合并转发",control_bait:"调整鱼饵",send_group:"授权群主动发送",read_images:"游戏机器人图片",read_profile:"授权账号资料",background_task:"后台任务与文件",panel:"插件面板",send_image:"发送图片",send_private:"私聊管理员",read_bag:"背包",read_effects:"效果",read_stats:"收益",read_messages:"群消息",reply:"回复指令",use_item:"调整用道具",control_cast:"推迟抛竿",control_discard:"阻止丢弃",control_offering:"调整献祭词"};
+  const perms={send_file:"发送附件",group_files:"管理授权群文件",manage_files:"管理插件文件",recall_own:"撤回本插件消息",mention_admins:"提醒管理员",read_policy:"读取账号策略",write_policy:"修改账号策略",control_shade:"调整幽影等待",control_stamina:"选择体力药",notify:"控制台通知",control_account:"账号调度",control_mode:"钓鱼模式",control_reel:"收竿策略",control_bite:"咬钩识别",control_recovery:"超时恢复",control_command:"接管指令",read_raw:"消息正文",query_identity:"查游戏昵称和 ID",query_record:"查钓鱼记录",query_bag:"查背包",write_settings:"写入插件设置",read_segments:"结构化消息",read_history:"近期群消息",shared_ocr:"共享 OCR",bus:"插件通信",wait_receipt:"等待游戏回复",custom_page:"独立页面",widget:"总览卡片",send_forward:"合并转发",control_bait:"调整鱼饵",send_group:"授权群主动发送",read_images:"游戏机器人图片",read_profile:"授权账号资料",background_task:"后台任务与文件",panel:"插件面板",send_image:"发送图片",send_private:"私聊管理员",read_bag:"背包",read_effects:"效果",read_stats:"收益",read_messages:"群消息",reply:"回复指令",use_item:"调整用道具",control_cast:"推迟抛竿",control_discard:"阻止丢弃",control_offering:"调整献祭词"};
   Object.assign(perms,{workflow:"安排任务",replace_flow:"完全接管流程（含收竿）",command_template:"发送游戏指令",automatic_confirmation:"自动确认",transfer_coins:"赠送游戏金币",coordinate:"跨账号协调",provide_service:"提供接口",call_service:"调用其他插件",network:"外部服务",read_resources:"读取资源",consume_resources:"消耗资源"});
   const summary=m=>[m.name+"  v"+m.version+" · "+scopes[m.scope]+" · "+modes[m.mode],
     "权限  "+(m.permissions.map(k=>perms[k]||k).join("、")||"无额外权限"),
@@ -346,7 +346,7 @@
       el(rail,"h3","还没有安装插件");el(rail,"p","从插件市场选择需要的功能。");
       button(rail,"浏览插件",()=>browse.click(),true);
     }
-    list.forEach(({manifest:m,config,stats,active,pending,panel,queued,busy,previous,item_status,ui,registration:reg},i)=>{
+    list.forEach(({manifest:m,config,stats,active,pending,panel,delivery,queued,busy,previous,item_status,ui,registration:reg},i)=>{
       const id=m.id,tile=part(rail,"card640"),card=part(grid,"detail640");
       card.dataset.plugin=id;tile.dataset.entry=id;card.hidden=true;
       screens.set(id,{tile,card});
@@ -372,7 +372,7 @@
       const switcher=button(head,"",async()=>{
         if(togglePond)return togglePond();
         if(dirty.size)throw Error("请先保存设置");
-        if(!enabled&&!config.accounts.length&&m.scope!=="global"){
+        if(!enabled&&!config.accounts.length&&!config.auto_accounts&&m.scope!=="global"){
           openCard(id);want.checked=draft.enabled=true;mark();hint.textContent="选择生效账号后，保存并启用。";return;
         }
         draft.enabled=!enabled;want.checked=draft.enabled;
@@ -595,6 +595,7 @@
       }
       const frame=part(panelBox,"frame640");
       if(hasPanel&&active){
+        if(delivery)el(panelBox,"p",delivery);
         const statsBox=part(panelBox,"statsBox640"),msg=el(panelBox,"p",panel||""),line=row(panelBox);
         msg.style.whiteSpace="pre-wrap";msg.style.overflowWrap="anywhere";
         function paint(v={}){
@@ -655,6 +656,7 @@
 
       const editor=el(card,"form",null,"edit640");editor.onsubmit=e=>{e.preventDefault();saveBtn.click()};
       const reviewed=m.signed&&m.trusted;
+      const autoEligible=reviewed&&["better_items","angler_digest"].includes(id);
       const reportAddress=reviewed&&m.permissions.includes("send_group")&&m.schema.channel&&m.schema.group_id;
       let draft,want,hint,saveBtn;
       function mark(){
@@ -666,7 +668,8 @@
         const accounts=[...new Set((src.accounts||[]).filter(u=>data.accounts.includes(u)))];
         const keep=obj=>Object.fromEntries(Object.entries(obj||{}).filter(([uid])=>accounts.includes(uid)));
         return copy({enabled:!!src.enabled,accounts,mode:src.mode||m.mode,priority:src.priority??m.priority,
-          settings:src.settings||{},overrides:keep(src.overrides),groups:keep(src.groups)});
+          settings:src.settings||{},overrides:keep(src.overrides),groups:keep(src.groups),
+          ...(autoEligible?{auto_accounts:!!src.auto_accounts}:{})});
       }
       async function saveDraft(){
         if([...dirty].some(x=>x!==id))throw Error("请撤销其他插件未保存的修改");
@@ -676,7 +679,7 @@
           if(!/^[1-9][0-9]{4,11}$/.test(address))throw Error("请填写正确的接收群号");
           next.settings.group_id=address;
         }
-        if(next.enabled&&!next.accounts.length&&m.scope!=="global")throw Error("请选择生效账号");
+        if(next.enabled&&!next.accounts.length&&!next.auto_accounts&&m.scope!=="global")throw Error("请选择生效账号");
         if(!editor.checkValidity()){
           openCard(id);
           for(const node of editor.querySelectorAll(":invalid")){
@@ -723,6 +726,7 @@
         editor.replaceChildren();draft=clean(src);
         const batch=row(editor);
         want=field(batch,"启用",{type:"boolean"},draft.enabled,v=>{draft.enabled=v;mark()});
+        if(autoEligible)field(batch,"自动授权新账号",{type:"boolean"},!!draft.auto_accounts,v=>{draft.auto_accounts=v;mark()});
         el(batch,"b","生效账号");
         if(reviewed)el(editor,"small","启用即允许插件在所选账号使用全部声明权限。停用后停止执行。");
         const accounts=part(editor,"chips640");

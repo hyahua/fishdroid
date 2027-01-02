@@ -130,17 +130,36 @@ def integrate_ui(files, base, patch):
     """Keep the Linux storage section, insert the shared theme manager after it."""
     page = 'web/ui-12.html'
     shared = (base.parents[1] / page).read_text('utf8')
-    start = shared.rindex('          <div class="card"', 0, shared.index('data-act="import_ui"'))
-    card = shared[start:shared.index('\n          </div>', shared.index('data-list="custom_uis"'))] + '\n          </div>'
     html = files[page].decode()
-    if 'data-act="import_ui"' not in html:
-        offset = html.index('\n        </div>\n      </section>', html.index('data-act="qq_media_cleanup"'))
-        files[page] = (html[:offset] + '\n' + card + html[offset:]).encode()
-    html = files[page].decode()
+    def section(source, key):
+        start = source.index('<section class="view" data-view="' + key + '"')
+        return source[start:source.index('</section>', start)]
+
+    # The PC template omits built-in QQ login. Keep the protocol-specific account panel.
+    shared = shared.replace(section(shared, 'accounts'), section(html, 'accounts'))
+    start = shared.index('<h2>存储 ')
+    end = shared.rindex('          <div class="card"', start, shared.index('data-act="import_ui"'))
+    storage = html[html.index('<h2>系统磁盘 '):html.index('\n        </div>\n      </section>', html.index('data-act="qq_media_cleanup"'))]
+    if 'data-act="import_ui"' in storage:
+        storage = storage[:storage.rindex('          <div class="card"', 0, storage.index('data-act="import_ui"'))]
+    shared = shared[:start] + storage.rstrip() + '\n' + shared[end:]
+    shared = shared.replace('FishMeow ·', 'FishAuto Linux ·')
+    shared = shared.replace('data-act="import_update"', 'data-linux-import')
+    shared = shared.replace('导入更新</button></div></div>', '导入更新</button></div><small>选择 Linux 热更 ZIP，自动获取签名。离线时同时选择 linux.json 和 linux.sig。</small></div>')
     for marker in ('data-act="import_ui"', 'data-act="reset_ui"', 'data-list="custom_uis"',
-                   'id="ui-zip"', 'id="ui-id"', 'data-bind="storageLimit"'):
-        if html.count(marker) != 1:
+                   'id="ui-zip"', 'id="ui-id"', 'data-bind="storageLimit"', 'data-linux-import',
+                   'data-act="login_account"', 'data-act="restart_account"', 'data-fish-update'):
+        if shared.count(marker) != 1:
             raise ValueError('Missing or duplicated Linux UI control: ' + marker)
+    files[page] = shared.encode()
+    version = files['app/main.py'].decode().split('VERSION = "', 1)[1].split('"', 1)[0]
+    patch(page, 'console-pc.js?v=5.22.25&amp;layout=2', f'console-pc.js?v=linux-{version}')
+    patch(page, 'update-check.js?v=1', f'update-check.js?v=linux-import-{version}')
+    files['app/linux_import.py'] = (base / 'linux_import.py').read_bytes()
+    patch('app/linux_access.py', ' from .linux_ops import stats',
+          ' from .linux_ops import stats\n from .linux_import import handle_import\n app.router.add_post("/api/update/import", handle_import)')
+    anchor = "  button?.addEventListener('click',()=>run(true));"
+    patch('web/assets/update-check.js', anchor, (base / 'import_update.js').read_text('utf8') + anchor)
     manager = 'web/ui-manager.html'
     files[manager] = (base.parents[1] / manager).read_bytes()
     files[manager] = files[manager].replace(b'fishdroid.token', b'fishing.token')

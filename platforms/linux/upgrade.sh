@@ -17,10 +17,10 @@ for path in app web linux.py config data plugins logs anchor-homes plugin-data; 
 done
 tmp=$(mktemp -d /opt/.fishauto-migrate.XXXXXXXX)
 chmod 755 "$tmp"
-python3 -m zipfile -e fishauto-linux-8.0.7.zip "$tmp"
+python3 -m zipfile -e fishauto-linux-8.1.0.zip "$tmp"
 ln -s /opt/fishauto/qq "$tmp/qq"
 ln -s /opt/fishauto/anchor-runtime/node "$tmp/anchor-runtime/node"
-(cd "$tmp" && runuser -u fishauto -- /opt/fishauto/venv/bin/python -B -c 'import linux, app.main, app.linux_ops;assert app.main.VERSION=="8.0.7"')
+(cd "$tmp" && runuser -u fishauto -- /opt/fishauto/venv/bin/python -B -c 'import linux, app.main, app.linux_ops;assert app.main.VERSION=="8.1.0"')
 backup=$(mktemp -d /opt/fishauto-backup.XXXXXXXX)
 echo "原程序备份 $backup"
 restore(){
@@ -38,6 +38,8 @@ restore(){
  exit 1
 }
 if [[ ! -d "$root/plugin-data" ]]; then install -d -m700 -o fishauto -g fishauto "$root/plugin-data"; fi
+test ! -L "$root/.config"
+if [[ ! -e "$root/.config" ]]; then install -d -m700 -o fishauto -g fishauto "$root/.config"; fi
 trap restore ERR
 for f in app web linux.py; do
  mv "$root/$f" "$backup/$f"
@@ -54,14 +56,14 @@ try:
  c=http.client.HTTPConnection('127.0.0.1',6191,timeout=2)
  c.request('GET','/api/status?light=1',headers={'X-Token':token})
  r=c.getresponse()
- if r.status==200 and json.loads(r.read())['version']=='8.0.7':raise SystemExit(0)
+ if r.status==200 and json.loads(r.read())['version']=='8.1.0':raise SystemExit(0)
 except (ValueError,OSError,KeyError,http.client.HTTPException):pass
 raise SystemExit(1)
 PY
  then
   trap - ERR
   if [[ "$tmp" == /opt/.fishauto-migrate.???????? ]]; then rm -rf -- "$tmp"; fi
-  echo 'Linux 8.0.7 控制台已就绪，请检查账号登录状态。'
+  echo 'Linux 8.1.0 控制台已就绪，请检查账号登录状态。'
   exit 0
  fi
  sleep 1

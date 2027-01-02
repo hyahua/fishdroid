@@ -674,6 +674,9 @@ class RuntimeMixin:
                                "道具确认成功" if ok else "道具被拒绝", item=str(item_id))
             self._last_use_failed = not ok
             self._mark_usage(item_id, ok)
+            if "on_item_result" in getattr(getattr(self,"plugins",None),"subs",{}):
+                self.plugins.emit("on_item_result",uid,action="use",item=str(item_id),ok=bool(ok),
+                                  result=self._last_receipt[uid]["result"])
             self._item_history(item_id, "使用成功" if ok else "使用未确认" if timed_out else "使用被拒绝")
             if ok:
                 self._state["inventory_event_ts"] = time.time()

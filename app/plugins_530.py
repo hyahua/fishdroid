@@ -1809,13 +1809,20 @@ class PluginJobs:
         return path
 
     async def send_results(self,name,generation,msg,deliveries):
+        from .flow8 import delivery
         for item in deliveries:
             try:
-                await self.deliver(name,generation,msg,item)
+                if isinstance(item,dict) and "kind" in item:
+                    await delivery.enqueue(self,name,generation,msg,item)
+                else:
+                    await self.deliver(name,generation,msg,item)
             except Exception as exc:
                 self.note(name,"发送结果被拒绝或失败 "+type(exc).__name__)
 
     async def deliver(self,name,generation,msg,item):
+        if "kind" in item or (name=="rare_books" and "images" in item):
+            from .flow8.delivery import deliver
+            return await deliver(self,name,generation,msg,item)
         p=self.p
         uid=msg["uid"]
         perms=self.entries[name]["permissions"]
@@ -2078,12 +2085,14 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         for a,vals in groups.items():
             require(all(g.isdecimal() for g in strings(vals)))
             if editing:require(set(vals)<=self.groups(a),"群不在账号当前范围内")
+        if row.get("auto_accounts"):
+            require(m["signed"] and m["trusted"] and m["id"] in ("better_items","angler_digest"))
         if row["enabled"]:
             require(not m.get("integrated"),"该补丁已集成，无需启用")
             require(not m.get("compat_error"),m.get("compat_error", ""))
             require(not m.get("missing_modules"),"运行环境缺少依赖")
             require(m["trusted"], "未签名插件需要在设备上核准 SHA-256")
-            require(accounts or m["scope"] == "global", "请先选择生效账号")
+            require(accounts or row.get("auto_accounts") or m["scope"] == "global", "请先选择生效账号")
         require(isinstance(row["overrides"], dict) and set(row["overrides"]) <= set(accounts))
         require(not row["overrides"] or m["scope"] != "global")
         for uid, values in [("", row["settings"]), *row["overrides"].items()]:
@@ -2101,7 +2110,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
 
     def reindex(self):
         self.api_values.clear()
-        active = {k for k in self.entries if self.config[k]["enabled"] and k not in self.pending_restart}
+        active = {k for k in self.entries if self.config[k]["enabled"] and k not in self.pending_restart
+                  and (self.config[k]["accounts"] or not self.config[k].get("auto_accounts"))}
         for _ in range(len(active)):
             for k in list(active):
                 if (not set(self.entries[k]["requires"]) <= active
@@ -2164,6 +2174,11 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         settings.update(row["overrides"].get(uid, {}))
         ctx = dict(event=event, uid=uid, settings=settings, state=state.get(key, {}),
                    data=payload, mode=row["mode"], time=time.time(), account={})
+        if m["api_version"]==5:
+            if "call_service" in perms:
+                ctx["services"]=v5.available_services(self,name,uid)
+        if name=="rare_books" and m["api_version"]==5 and event=="on_timer" and {"send_private","send_image","send_forward"}<=set(perms):
+            ctx["private_album_v1"]=True
         if m["api_version"]>=3:self.context_v3(name,ctx)
         if m["api_version"]==5 and uid and "read_resources" in perms:
             ctx["resources"]=self.engine.snapshot(name,uid)
@@ -2417,6 +2432,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
             self.lock.release()
 
     def emit(self, event, uid, only=None, **payload):
+        if event=="on_catch" and "on_reel_success" in self.subs:
+            self.emit("on_reel_success",uid,only,**payload)
         if event not in self.subs or len(self.jobs) >= 64:
             return
         try:
@@ -2436,6 +2453,12 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         while self.subs:
             now = time.monotonic()
             self.tick3(now)
+            if self.engine.v5:
+                from .flow8 import delivery
+                try:
+                    await delivery.pump(self)
+                except Exception as exc:
+                    self.note("core","投递调度异常 "+type(exc).__name__)
             if self.engine.v5 or self.engine.doc.get("updates"):
                 try:self.engine.pump()
                 except Exception as exc:self.note("core","调度暂停 "+type(exc).__name__)
@@ -2447,7 +2470,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                     self.timers[name] = now + self.entries[name]["interval"]
                     for uid in self.lifecycle("on_timer", name):
                         self.emit("on_timer", uid, name)
-            if "on_online" in self.subs or "on_offline" in self.subs or "on_reconnect" in self.subs:
+            if "on_account_online" in self.subs or "on_account_offline" in self.subs or "on_online" in self.subs or "on_offline" in self.subs or "on_reconnect" in self.subs:
                 for uid, hub in list(self.p.hubs.items()):
                     online = uid in getattr(hub, "_connections", {})
                     if self.online.get(uid) != online:
@@ -2455,6 +2478,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                             self.emit("on_reconnect",uid)
                         self.online[uid] = online
                         self.emit("on_online" if online else "on_offline", uid)
+                        self.emit("on_account_online" if online else "on_account_offline", uid)
             await asyncio.sleep(2)
 
     async def warm(self):
@@ -2548,7 +2572,7 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
         return dict(execution=self.engine.report(),features=v4.FEATURES,providers=self.choices(),routes=self.routes,accounts=accounts,
                     nicknames=nicknames,items={str(k):v[0] for k,v in CATALOG.items()},
                     groups={u:sorted(self.groups(u)) for u in self.p._all_uins() if u.isdigit()},
-                    plugins=[dict(manifest=m,ui=self.panel_data.get(k,{}) if k in active else {},widget=self.widgets.get(k,"") if k in active else "",previous=(self.root/(k+".previous")).is_file(),panel=self.cards.get(k,""), queued=len(self.queues.get(k,())),
+                    plugins=[dict(manifest=m,ui=self.panel_data.get(k,{}) if k in active else {},widget=self.widgets.get(k,"") if k in active else "",previous=(self.root/(k+".previous")).is_file(),panel=self.cards.get(k,""), delivery=getattr(self,"delivery_progress",{}).get(k,""), queued=len(self.queues.get(k,())),
                                   busy=bool(k in self.runners and not self.runners[k].done()), config=view_config[k], stats=self.stats.get(k, {}),
                                   active=k in active, pending=k in self.pending_restart)
                              for k,m in view_entries.items()],
@@ -2628,6 +2652,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 if inheriting:
                     if "targets" in prev:
                         row["targets"]=prev["targets"]
+                    if prev.get("auto_accounts"):
+                        row.update(auto_accounts=True, seen_accounts=prev.get("seen_accounts",prev["accounts"]))
                     row["enabled"]=prev["enabled"]
                     row["mode"]=prev["mode"]
                 for k in ("accounts", "priority", "settings", "overrides"):
@@ -2679,7 +2705,8 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                 entries[name] = fresh
             elif action == "save":
                 options = body["config"]
-                require(set(options) <= {"enabled","priority","accounts","settings","overrides","mode","groups"})
+                require(set(options) <= {"enabled","priority","accounts","settings","overrides","mode","groups","auto_accounts"})
+                require(type(options.get("auto_accounts",False)) is bool)
                 if m.get("pond_ui") and body["action"]=="save":
                     require(not self.pond_running or options.get("enabled") is False,"查询中，请完成后再调整")
                     if options.get("enabled",row["enabled"]):
@@ -2693,12 +2720,15 @@ class Plugins(v4.Extensions,PluginAPI3,PluginJobs):
                         options["settings"] = values
                         options["overrides"] = {}
                 row.update(options)
+                if row.get("auto_accounts"):
+                    from .flow8.bundled import accounts as current_accounts
+                    row["seen_accounts"] = sorted(set(row.get("seen_accounts", [])) | set(current_accounts(self)))
                 if row["enabled"]:
                     require(body.get("confirm") == row["sha256"], "请确认授权")
                     fresh = await asyncio.to_thread(self.inspect, self.path(row).read_bytes())
                     require(fresh["sha256"] == row["sha256"])
                     entries[name] = m = fresh
-                self.validate(m, row)
+                self.validate(m, row, editing=body.get("_bundled") is not self)
                 if m["api_version"]==5 and row["enabled"] and "transfer_coins" in m["permissions"]:
                     row["targets"]={u:self.engine.target(u) for u in row["accounts"]}
             else:
@@ -2917,6 +2947,11 @@ class PluginMixin(v4.StrategyMixin):
     def _log_event(self, text, evt=None, **fields):
         result = super()._log_event(text, evt, **fields)
         p = getattr(self, "plugins", None)
+        if p and evt=="wave.verified" and (fields.get("layers") or 0)>3 and "on_rare_confirmed" in p.subs:
+            p.emit("on_rare_confirmed", self._current_uin(),layers=fields["layers"])
+        if p and evt in ("item.discard_done","item.discard_failed") and "on_item_result" in p.subs:
+            p.emit("on_item_result", str(fields.get("uin") or self._current_uin()),action="discard",
+                   item=str(fields.get("item","")),ok=evt!="item.discard_failed")
         if p and evt in OBSERVED and OBSERVED[evt] in p.subs:
             p.emit(OBSERVED[evt], str(fields.get("uin") or self._current_uin()))
         return result
@@ -2940,7 +2975,7 @@ class PluginMixin(v4.StrategyMixin):
             p.seen[key] = now
             p.record(uid,event,group,sender,mid,text)
             p.emit("on_message", uid, text=text, group=group, sender=sender)
-            if (sender == self.game_bot and group == self.group_b and "on_catch" in p.subs
+            if (sender == self.game_bot and group == self.group_b and ("on_catch" in p.subs or "on_reel_success" in p.subs)
                     and self._all_mentioned(event) == [uid] and re.search(r"成功钓到|钓到了|本次收获", text)):
                 p.emit("on_catch", uid)
         except Exception:

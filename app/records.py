@@ -290,6 +290,8 @@ class RecordsMixin(BagCollector):
 
         if expect == "wave":
             return parser.wave_check_layers(text, boxes)
+        if "on_ocr_result" in getattr(getattr(self,"plugins",None),"subs",{}):
+            self.plugins.emit("on_ocr_result",self._current_uin(),source=str(expect),text=text[:6000])
         return text, boxes, img_path
 
     async def _handle_image(self, comp: Image, expect: str | None = None,
@@ -401,6 +403,8 @@ class RecordsMixin(BagCollector):
             self._items = items
             self._state["items"] = items
             self._state["bag_page"] = page
+            if "on_inventory_update" in getattr(getattr(self,"plugins",None),"subs",{}):
+                self.plugins.emit("on_inventory_update",self._current_uin(),page=dict(page),items=items)
             if page.get("paging_disabled"):
                 self._log_event(f"[背包] 已关闭自动翻页，已读取 {page['current']} 页，只处理已识别的库存")
             elif page.get("merged"):

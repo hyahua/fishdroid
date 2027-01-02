@@ -15,11 +15,15 @@ from datetime import datetime, timezone, timedelta
 
 from .components import At
 
-CAPS = dict(workflows=1, service_calls=1, command_templates=1, resource_snapshot=1,
+CAPS = dict(rich_delivery=2, file_delivery=2, admin_mentions=2, delivery_receipt=2,
+            delivery_queue=1, file_manager=1, game_events=1, service_discovery=1,
+            workflows=1, service_calls=1, command_templates=1, resource_snapshot=1,
             shop_funding=1, task_checkpoint=1, game_domains=1, ledger=1,
             plugin_tools=1, extension_slots=1, web_requests=1)
-EVENTS = {"on_flow","on_service","on_result","on_signal","on_clock","on_transaction"}
-PERMS = {"workflow","replace_flow","command_template","automatic_confirmation","transfer_coins",
+EVENTS = {"on_cast_success","on_reel_success","on_inventory_update","on_item_result",
+          "on_stamina_change","on_account_online","on_account_offline","on_account_added",
+          "on_ocr_result","on_rare_confirmed","on_daily_reset","on_flow","on_service","on_result","on_signal","on_clock","on_transaction"}
+PERMS = {"manage_files","group_files","recall_own","send_file","mention_admins","workflow","replace_flow","command_template","automatic_confirmation","transfer_coins",
          "coordinate","provide_service","call_service","network","read_resources","consume_resources"}
 SLOTS = {"overview","account","items","stats","settings","navigation","tasks","notice"}
 KEY = re.compile(r"[a-z][a-z0-9_]{0,39}")
@@ -53,6 +57,18 @@ def validate(m):
     need(tuple(map(int,m.get("min_core_version","0").split("."))) >= (7,0,0), "API 5 最低版本 7.0.0")
     perms, events = set(m["permissions"]), set(m["events"])
     needs = m.get("requires_capabilities",{})
+    if "on_ocr_result" in events:
+        need({"shared_ocr","read_images"}<=perms,"复用 OCR 需要共享识别与图片读取权限")
+    if "on_inventory_update" in events:
+        need("read_bag" in perms,"库存事件需要读取背包权限")
+    if "on_stamina_change" in events:
+        need("read_resources" in perms,"资源事件需要读取资源权限")
+    if "group_files" in perms:
+        need({"send_group","send_file"}<=perms,"群文件管理需要群发送和文件权限")
+    if "send_file" in perms:
+        need("background_task" in perms and perms.intersection({"send_private","send_group"}),"发送文件需要后台任务和发送权限")
+    if "mention_admins" in perms:
+        need({"send_group","background_task"} <= perms,"提醒管理员需要后台任务和群发送权限")
     for k in names:
         x = m.setdefault(k,{})
         need(isinstance(x,dict) and len(x)<=40 and all(KEY.fullmatch(key) for key in x))
@@ -978,3 +994,13 @@ class Pipeline:
         if engine and engine.doc["pending"] and engine.receive(event):
             return
         return await super()._dispatch_received(event)
+
+
+def available_services(host,name,uid):
+    result={}
+    for alias,spec in host.entries[name].get("calls",{}).items():
+        target=spec["plugin"]
+        api=host.entries.get(target,{}).get("services",{}).get(spec["service"])
+        if api and uid and host.live(target,host.generation) and host.active(target,uid):
+            result[alias]=dict(version=api["version"],compatible=api["version"]>=spec["version"])
+    return result

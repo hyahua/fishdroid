@@ -1,5 +1,5 @@
 #!/bin/bash
-# FishAuto 8.0.7 - fresh Ubuntu 22.04 x86-64 only
+# FishAuto 8.1.0 - fresh Ubuntu 22.04 x86-64 only
 set -euo pipefail
 cd "$(dirname "$0")"
 test "$(id -u)" = 0
@@ -18,10 +18,10 @@ useradd --system --home-dir /opt/fishauto --shell /usr/sbin/nologin fishauto
 install -d -o root -g fishauto -m 750 /opt/fishauto
 install -d -o fishauto -g fishauto -m 750 /opt/fishauto/venv
 dpkg-deb -x linuxqq.deb /opt/fishauto/qq
-python3 -m zipfile -e fishauto-linux-8.0.7.zip /opt/fishauto
+python3 -m zipfile -e fishauto-linux-8.1.0.zip /opt/fishauto
 install -m 644 python-linux.lock /opt/fishauto/
 cd /opt/fishauto
-for dir in config logs data anchor-homes plugins plugin-data; do install -d -o fishauto -g fishauto -m 700 "$dir"; done
+for dir in .config config logs data anchor-homes plugins plugin-data; do install -d -o fishauto -g fishauto -m 700 "$dir"; done
 runuser -u fishauto -- python3 -m venv venv
 runuser -u fishauto -- venv/bin/pip install -i https://mirrors.aliyun.com/pypi/simple --only-binary=:all: -r python-linux.lock
 install -d -m 750 -o root -g fishauto /etc/fishauto

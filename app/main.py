@@ -36,7 +36,7 @@ from .auto_shop import ShopMixin
 from .plugin_api5 import Pipeline
 from .fast_events import Hubs
 
-VERSION = "8.0.7"
+VERSION = "8.1.0"
 
 # 旧安装器保留平台 schema，热更在内存中补上相同的账号字段。
 ACCOUNT_SCHEMA_ADDITIONS = {
@@ -216,6 +216,8 @@ class Main(Pipeline, ItemExtensionMixin, ShopMixin, PluginMixin, RuntimeMixin, C
         from .cloud_update import CloudUpdater, ROOT, atomic_json
         self.cloud_updater = CloudUpdater(self)
         from .flow8 import controls
+        from .flow8 import bundled
+        await bundled.initialize(self.plugins)
         self._background(controls.monitor(self))
         await self._start_webui()
         self.plugins.start()

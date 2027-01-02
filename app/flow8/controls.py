@@ -44,6 +44,8 @@ async def monitor(p):
             if uid not in entries:
                 p._qq_online.pop(uid, None)
         await asyncio.gather(*(check_login(p, uid) for uid in list(entries)))
+        from . import bundled
+        await bundled.sync(p.plugins)
         await asyncio.sleep(15)
 
 

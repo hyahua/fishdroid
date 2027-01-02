@@ -131,6 +131,8 @@ class RareEffectsMixin(WaveCheck):
             return
         if sent and sent != self._state.get("measured_cast"):
             self._state["measured_cast"] = sent
+            if getattr(self,"plugins",None) and "on_cast_success" in self.plugins.subs:
+                self.plugins.emit("on_cast_success",self._current_uin(),cast_at=sent,layers=parser.giant_wave_layers(text) if "巨浪" in text else 0)
             self._event("run", "抛竿已确认", cycle=self._state.get("cycle", 0))
             self._receipt_delay(sent)
         self._state["fault_streak"] = 0

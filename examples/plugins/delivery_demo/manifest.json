@@ -1,0 +1,7 @@
+{
+  "id":"delivery_demo","name":"出红文件接口示例","version":"1.0.0",
+  "scope":"account","mode":"enhance","api_version":5,"min_core_version":"8.1.0",
+  "events":["on_rare","on_delivery","on_task_error"],
+  "permissions":["background_task","send_private","send_file","panel"],
+  "requires_capabilities":{"rich_delivery":1,"file_delivery":1,"delivery_receipt":1}
+}

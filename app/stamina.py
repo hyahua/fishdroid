@@ -110,7 +110,10 @@ class StaminaMixin:
                 if source == "record":
                     self._state["stamina_max_record_locked"] = True
 
+        old_value = self._state.get("stamina")
         self._state["stamina"] = value
+        if old_value!=value and "on_stamina_change" in getattr(getattr(self,"plugins",None),"subs",{}):
+            self.plugins.emit("on_stamina_change",self._current_uin(),previous=old_value,value=value,source=source)
         self._state["stamina_ts"] = time.time()
 
         # 排期收紧：体力观测 ≥ 抛竿消耗而排期还很远时，重排为立即抛。
